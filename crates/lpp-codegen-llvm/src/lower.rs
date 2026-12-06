@@ -312,6 +312,17 @@ pub(crate) fn emit_llvm_ir_with_options(
         );
         imported_symbols.insert(ext.name.clone());
     }
+    for &decl in &plan.llvm_intrinsics {
+        let _ = writeln!(out, "{decl}");
+    }
+
+    // Zero-initialized static .bss buffers
+    for (&id, &bytes) in &plan.static_bufs {
+        let _ = writeln!(
+            out,
+            "@__lpp_sbuf_{id} = internal global [{bytes} x i8] zeroinitializer, align 64"
+        );
+    }
 
     // String globals (deduplicated per MirStringId)
     let mut string_ids = HashMap::new();
@@ -350,7 +361,17 @@ pub(crate) fn emit_llvm_ir_with_options(
     managed::emit_destructors_and_thunks(&mut out, program, types, &plan, options.pgo_fingerprint)?;
     dbg.emit_module_trailer(&mut out);
 
-    let mut exported_symbols: BTreeSet<String> = plan.export_names.values().cloned().collect();
+    let mut exported_symbols: BTreeSet<String> = plan
+        .export_names
+        .iter()
+        .filter_map(|(&mir_id, name)| {
+            let is_internal = program.function_attrs(mir_id).export_name.is_none()
+                && name.starts_with('_')
+                && name != "_start"
+                && !name.starts_with("__lpp_");
+            (!is_internal).then(|| name.clone())
+        })
+        .collect();
     for agg in &plan.destructors {
         let tag = match program.aggregate(*agg).expect("agg").kind {
             lpp_mir::MirAggregateKind::Struct => 's',

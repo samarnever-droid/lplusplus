@@ -178,3 +178,79 @@ fn pe_bss_starts_after_data() {
         0x3020
     );
 }
+
+#[test]
+fn pe_bare_main_routes_through_exit_process_stub() {
+    use object::write::{Object as WriteObject, StandardSection, Symbol, SymbolSection};
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+
+    fn build_coff_with_entry(sym_name: &str) -> Vec<u8> {
+        let mut obj =
+            WriteObject::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
+        let text = obj.section_id(StandardSection::Text);
+        // `mov eax, 42; ret` (6 bytes)
+        let offset = obj.append_section_data(text, &[0xB8, 42, 0, 0, 0, 0xC3], 16);
+        obj.add_symbol(Symbol {
+            name: sym_name.as_bytes().to_vec(),
+            value: offset,
+            size: 6,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Linkage,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+        obj.write().expect("write coff")
+    }
+
+    let tmp = std::env::temp_dir().join(format!("lpp_pe_stub_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Bare `main` must use the startup stub calling `main` then `ExitProcess`.
+    let coff_path = tmp.join("bare_main.obj");
+    let exe_path = tmp.join("bare_main.exe");
+    std::fs::write(&coff_path, build_coff_with_entry("main")).unwrap();
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Pe),
+        dynamic: DynamicMode::Force,
+        ..Default::default()
+    };
+    super::pe_writer::write_pe_with_options_t(&[coff_path], &exe_path, &opts)
+        .expect("link bare main PE");
+    let pe = std::fs::read(&exe_path).unwrap();
+    assert_eq!(&pe[0..2], b"MZ");
+    let opt = 0x80 + 24;
+    let entry_rva = u32::from_le_bytes(pe[opt + 16..opt + 20].try_into().unwrap());
+    // Text starts at RVA 0x1000; 6 bytes of `main` + 6-byte ExitProcess thunk = 0x100c.
+    assert!(
+        entry_rva > 0x1000,
+        "expected entry_rva past bare main (got 0x{entry_rva:x})"
+    );
+    let pe_obj = object::read::pe::PeFile64::parse(&*pe).expect("parse emitted PE");
+    use object::Object;
+    let text_sec = pe_obj
+        .section_by_name(".text")
+        .expect("emitted PE must have .text");
+    let text_data = object::ObjectSection::data(&text_sec).unwrap();
+    let stub_off = (entry_rva - 0x1000) as usize;
+    assert_eq!(
+        &text_data[stub_off..stub_off + 5],
+        &[0x48, 0x83, 0xEC, 0x28, 0xE8]
+    );
+    let call_main_disp =
+        i32::from_le_bytes(text_data[stub_off + 5..stub_off + 9].try_into().unwrap());
+    assert_eq!(entry_rva as i64 + 9 + call_main_disp as i64, 0x1000);
+    assert!(pe.windows(11).any(|w| w == b"ExitProcess"));
+
+    // 2. Explicit `mainCRTStartup` must remain direct (no stub inserted).
+    let crt_coff = tmp.join("crt_main.obj");
+    let crt_exe = tmp.join("crt_main.exe");
+    std::fs::write(&crt_coff, build_coff_with_entry("mainCRTStartup")).unwrap();
+    super::pe_writer::write_pe_with_options_t(&[crt_coff], &crt_exe, &opts)
+        .expect("link mainCRTStartup PE");
+    let crt_pe = std::fs::read(&crt_exe).unwrap();
+    let crt_entry_rva = u32::from_le_bytes(crt_pe[opt + 16..opt + 20].try_into().unwrap());
+    assert_eq!(crt_entry_rva, 0x1000);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

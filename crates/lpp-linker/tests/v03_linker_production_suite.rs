@@ -204,6 +204,7 @@ fn read_cstr(b: &[u8], off: usize) -> String {
     String::from_utf8_lossy(&b[off..end]).into_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_sym(
     obj: &mut WriteObject<'_>,
     name: &[u8],
@@ -265,7 +266,9 @@ fn build_ar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// Execute a linked Linux ELF binary and return its exit code (retrying ETXTBSY).
 fn exec_linux_binary(path: &Path) -> i32 {
-    assert!(cfg!(target_os = "linux"), "Linux-only execution helper");
+    if !cfg!(target_os = "linux") {
+        panic!("Linux-only execution helper");
+    }
     let mut attempts = 0;
     let status = loop {
         match Command::new(path).status() {
@@ -1957,7 +1960,7 @@ fn pe_subsystems_console_windows_native_and_dll() {
             subsystem: Some(sub),
             ..Default::default()
         };
-        link_typed(&[obj_main.clone()], &out, &opts).expect("PE link");
+        link_typed(std::slice::from_ref(&obj_main), &out, &opts).expect("PE link");
         let b = std::fs::read(&out).unwrap();
         assert_eq!(&b[0..2], b"MZ");
         let nt = le_u32(&b, 0x3c) as usize;
@@ -2140,7 +2143,7 @@ fn pe_bss_ordering_after_data_relocs_and_extra_imports() {
     // Check section RVAs: .text < .rdata < .data < .idata < .reloc, and .data VirtualSize >= 16 + 256
     let sec_rva = |name: &str| -> (u64, u64) {
         let s = parsed.sections().find(|s| s.name() == Ok(name)).unwrap();
-        (s.address() - 0x14000_0000, s.size())
+        (s.address() - 0x1_4000_0000, s.size())
     };
     let (text_rva, _) = sec_rva(".text");
     let (rdata_rva, _) = sec_rva(".rdata");
@@ -2172,7 +2175,7 @@ fn pe_bss_ordering_after_data_relocs_and_extra_imports() {
     // Verify ADDR64 in .data points to .rdata banner
     let data_sec = parsed.sections().find(|s| s.name() == Ok(".data")).unwrap();
     let banner_va = le_u64(data_sec.data().unwrap(), 0);
-    assert_eq!(banner_va, 0x14000_0000 + rdata_rva);
+    assert_eq!(banner_va, 0x1_4000_0000 + rdata_rva);
 
     // Verify DYNAMIC_BASE (0x0040) is set when .reloc is present
     let opt = le_u32(&bytes, 0x3c) as usize + 24;
@@ -2507,7 +2510,7 @@ fn macho_aarch64_with_system_library_and_policy_check() {
         machine: Some(Machine::Aarch64),
         ..Default::default()
     };
-    let err = link_typed(&[in_obj.clone()], &out, &opts_no_sys)
+    let err = link_typed(std::slice::from_ref(&in_obj), &out, &opts_no_sys)
         .expect_err("ARM64 Mach-O without libSystem must be rejected");
     assert!(err.message.contains("libSystem"));
 
@@ -2980,12 +2983,12 @@ fn format_sniffing_resolve_format_response_files_and_cli_wrappers() {
 
     // link_direct and link_with_options wrappers
     let out_direct = td.out("direct_elf");
-    link_direct(&[elf_p.clone()], &out_direct).expect("link_direct");
+    link_direct(std::slice::from_ref(&elf_p), &out_direct).expect("link_direct");
     assert!(out_direct.exists());
 
     let out_opts = td.out("opts_elf");
     link_with_options(
-        &[elf_p.clone()],
+        std::slice::from_ref(&elf_p),
         &out_opts,
         &LinkOptions {
             format: Some(OutputFormat::Elf),

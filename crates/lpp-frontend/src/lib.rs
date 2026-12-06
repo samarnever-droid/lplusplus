@@ -171,4 +171,16 @@ mod tests {
         assert_eq!(error_code("from foo Bar\n"), "E1120");
         assert_eq!(error_code("const VALUE\n"), "E1107");
     }
+
+    #[test]
+    fn allows_turbofish_double_colon_in_control_headers_and_expressions() {
+        assert!(
+            parse_source(
+                FileId::from_raw(0),
+                "def f():\n    evaluate::<Item>(it, 10)\n    match evaluate::<Item>(it, 10):\n        _:\n            return\n",
+            )
+            .is_ok()
+        );
+        assert_eq!(error_code("def f():\n    if yes: continue\n"), "E1104");
+    }
 }

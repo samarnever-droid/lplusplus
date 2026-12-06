@@ -1,10 +1,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use lpp_hir::{DefId, LocalId, OriginId, Symbol, VariantId};
+use lpp_hir::{ArenaId, DefId, HirPackage, LocalId, OriginId, Symbol, VariantId};
 
 use crate::ids::{InferVarId, TypeId};
-use crate::interner::TypeInternerExhausted;
+use crate::interner::{TypeInterner, TypeInternerExhausted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InferenceLevel(u32);
@@ -367,6 +367,123 @@ impl fmt::Display for TypeError {
                 formatter,
                 "[E3205] invalid capability attribute `{attribute}`; valid capabilities are: fs, net, exec, env, io, ffi, unsafe, spawn, time, rand, gui, sys"
             ),
+        }
+    }
+}
+
+impl TypeError {
+    /// Formats the type error using human-readable type and symbol names when available.
+    #[must_use]
+    pub fn display_with(&self, interner: &TypeInterner, package: Option<&HirPackage>) -> String {
+        let ty = |id: TypeId| interner.display_type(id, package);
+        let def_name = |def: DefId| -> String {
+            package
+                .and_then(|pkg| pkg.names.definitions.get(def))
+                .and_then(|d| package.and_then(|pkg| pkg.names.symbols.resolve(d.name)))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Type#{}", def.raw()))
+        };
+        let sym_name = |sym: Symbol| -> String {
+            package
+                .and_then(|pkg| pkg.names.symbols.resolve(sym))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("<symbol:{}>", sym.index()))
+        };
+        let variant_name = |variant: VariantId| -> String {
+            package
+                .and_then(|pkg| pkg.variants.get(variant))
+                .and_then(|v| package.and_then(|pkg| pkg.names.symbols.resolve(v.name)))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Variant#{}", variant.raw()))
+        };
+        let local_name = |local: LocalId| -> String {
+            package
+                .and_then(|pkg| pkg.locals.get(local))
+                .and_then(|l| package.and_then(|pkg| pkg.names.symbols.resolve(l.name)))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("local#{}", local.raw()))
+        };
+
+        match self {
+            Self::Mismatch { expected, actual } => {
+                format!(
+                    "type mismatch: expected `{}`, found `{}`",
+                    ty(*expected),
+                    ty(*actual)
+                )
+            }
+            Self::OccursCheck { variable, within } => {
+                format!(
+                    "infinite type: ?T{} occurs within `{}`",
+                    variable.raw(),
+                    ty(*within)
+                )
+            }
+            Self::TypeAliasCycle { definition } => {
+                format!("cyclic type alias `{}`", def_name(*definition))
+            }
+            Self::UnknownField { definition, field } => {
+                format!(
+                    "unknown field `{}` on `{}`",
+                    sym_name(*field),
+                    def_name(*definition)
+                )
+            }
+            Self::UnknownVariant {
+                definition,
+                variant,
+            } => {
+                format!(
+                    "unknown variant `{}` on enum `{}`",
+                    sym_name(*variant),
+                    def_name(*definition)
+                )
+            }
+            Self::InvalidAggregateBase { actual } => {
+                format!("type `{}` is not a struct or enum", ty(*actual))
+            }
+            Self::InvalidMatchSubject { actual } => {
+                format!("match subject `{}` is not an enum", ty(*actual))
+            }
+            Self::MatchBindingArity {
+                variant,
+                expected,
+                actual,
+            } => {
+                format!(
+                    "match variant `{}` binds {actual} values but declares {expected} payloads",
+                    variant_name(*variant)
+                )
+            }
+            Self::InvalidTryCarrier { actual } => {
+                format!("try operand `{}` is not a supported enum", ty(*actual))
+            }
+            Self::InvalidTryReturn {
+                carrier,
+                function_result,
+            } => {
+                format!(
+                    "try carrier `{}` cannot propagate through function result `{}`",
+                    ty(*carrier),
+                    ty(*function_result)
+                )
+            }
+            Self::SpawnCaptureMutation { local } => {
+                format!(
+                    "Cannot mutate captured variable `{}` inside a spawned closure: this would cause a data race",
+                    local_name(*local)
+                )
+            }
+            Self::InvalidTryResidual { variant } => {
+                format!(
+                    "try residual payloads for variant `{}` do not match the function result",
+                    variant_name(*variant)
+                )
+            }
+            Self::InvalidCast { from, to } => {
+                format!("[E3202] invalid cast from `{}` to `{}`", ty(*from), ty(*to))
+            }
+            other => other.to_string(),
         }
     }
 }

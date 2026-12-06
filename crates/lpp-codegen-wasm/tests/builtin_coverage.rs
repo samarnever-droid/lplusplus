@@ -67,6 +67,7 @@ const WASM_LOWERED: &[&str] = &[
     "str_split",
     "str_trim",
     "str_lower",
+    "str_to_lower",
     "str_upper",
     "str_to_int",
     "str_to_u64",
@@ -257,6 +258,8 @@ const KNOWN_GAPS: &[&str] = &[
     "int_to_float",
     "parse_int",
     "slice_to_str",
+    "str_join",
+    "str_lines",
     "str_slice_to_str",
     // clock, rng and time
     "clock_advance",

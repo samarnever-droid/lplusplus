@@ -178,6 +178,11 @@ fn clang_object(
         if target == Target::X86_64None {
             cmd.arg("-mno-red-zone");
         }
+    } else if matches!(opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::O4)
+        && cfg!(target_os = "linux")
+        && matches!(target, Target::X86_64 | Target::Aarch64)
+    {
+        cmd.arg("-fno-semantic-interposition");
     }
 
     let output = cmd

@@ -196,6 +196,8 @@ pub enum CompileError {
     Optimize(String),
     /// Ownership planning or its independent proofs failed.
     Ownership(String),
+    /// Strict MIR interpreter execution detected undefined behavior or runtime error.
+    Interpret(String),
     /// The selected backend cannot emit the requested target.
     Target(String),
     /// The backend rejected the program (e.g. an unsupported construct).
@@ -215,6 +217,7 @@ impl std::fmt::Display for CompileError {
             Self::Mir(error) => write!(formatter, "MIR: {error}"),
             Self::Optimize(error) => write!(formatter, "MIR optimization: {error}"),
             Self::Ownership(error) => write!(formatter, "ownership: {error}"),
+            Self::Interpret(error) => write!(formatter, "miri: {error}"),
             Self::Target(error) => write!(formatter, "target: {error}"),
             Self::Codegen(error) => write!(formatter, "codegen: {error}"),
             Self::Io(error) => write!(formatter, "i/o: {error}"),
@@ -292,65 +295,80 @@ pub(crate) fn discover_package_dependencies(entry: &Path, package_name: &str) ->
     };
 
     let mut search_dir = abs_entry.parent().map(Path::to_path_buf);
-    for _ in 0..8 {
+    for _ in 0..16 {
         let Some(dir) = search_dir else { break };
         let pkgs_dir = dir.join(".lpp_packages");
-        if pkgs_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&pkgs_dir) {
-                let mut sorted: Vec<_> = entries.flatten().collect();
-                sorted.sort_by_key(|e| e.file_name());
-                for entry in sorted {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.') || !seen_names.insert(name.clone()) {
-                        continue;
-                    }
-                    let mut source_root = path.join("src");
-                    if let Ok(toml_text) = std::fs::read_to_string(path.join("lpp.toml")) {
-                        for line in toml_text.lines() {
-                            let trimmed = line.trim();
-                            if let Some(rest) = trimmed.strip_prefix("entry") {
-                                let rest = rest.trim_start();
-                                if let Some(rest) = rest.strip_prefix('=') {
-                                    let val = rest.trim().trim_matches('"').trim_matches('\'');
-                                    let entry_path = path.join(val);
-                                    if let Some(parent) = entry_path.parent()
-                                        && parent.is_dir()
-                                    {
-                                        source_root = parent.to_path_buf();
-                                    }
+        if pkgs_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&pkgs_dir)
+        {
+            let mut sorted: Vec<_> = entries.flatten().collect();
+            sorted.sort_by_key(|e| e.file_name());
+            for entry in sorted {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || !seen_names.insert(name.clone()) {
+                    continue;
+                }
+                let mut source_root = path.join("src");
+                if let Ok(toml_text) = std::fs::read_to_string(path.join("lpp.toml")) {
+                    for line in toml_text.lines() {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("entry") {
+                            let rest = rest.trim_start();
+                            if let Some(rest) = rest.strip_prefix('=') {
+                                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                                let entry_path = path.join(val);
+                                if let Some(parent) = entry_path.parent()
+                                    && parent.is_dir()
+                                {
+                                    source_root = parent.to_path_buf();
                                 }
                             }
                         }
                     }
-                    if !source_root.is_dir() {
-                        source_root = path;
-                    }
-                    deps.push(PackageSpec::new(name, source_root));
                 }
+                if !source_root.is_dir() {
+                    source_root = path;
+                }
+                deps.push(PackageSpec::new(name, source_root));
             }
-            break;
-        }
-        if dir.join("Keel.toml").is_file() {
-            break;
         }
         search_dir = dir.parent().map(Path::to_path_buf);
     }
     deps
 }
 
-/// Compile with explicit target and optimization choices. Every backend sees
-/// MIR only after structural verification, bounded optimization, and
-/// independent ownership-plan and balance proofs.
-pub fn compile_entry_with_options(
+struct PreparedMir {
+    graph: lpp_hir::PackageGraph,
+    package: lpp_hir::HirPackage,
+    inference: lpp_types::ShadowTypeOutput,
+    program: lpp_mir::MirProgram,
+    fingerprint: Option<u64>,
+}
+
+fn format_type_error(
+    package: &lpp_hir::HirPackage,
+    sources: &lpp_common::SourceMap,
+    error: &lpp_types::ShadowTypeError,
+) -> String {
+    if let Some(origin) = package.origins.get(error.origin)
+        && let Some(file) = sources.get(origin.span.file)
+        && let Ok((line, col)) = file.line_column(origin.span.start)
+    {
+        return format!("{}:{line}:{col}: {error}", file.name());
+    }
+    format!("{error}")
+}
+
+fn prepare_compiled_mir(
     entry: &Path,
     package_name: &str,
     backend: BackendChoice,
-    options: CompileOptions,
-) -> Result<CompiledModule, CompileError> {
+    options: &CompileOptions,
+) -> Result<PreparedMir, CompileError> {
     let codegen = backend.codegen();
     if !codegen.targets().contains(&options.target) {
         return Err(CompileError::Target(format!(
@@ -395,8 +413,9 @@ pub fn compile_entry_with_options(
         work_units,
         ..Default::default()
     };
-    let mut inference = infer_hir_package(&package, inference_options)
-        .map_err(|error| CompileError::Types(format!("{error}")))?;
+    let mut inference = infer_hir_package(&package, inference_options).map_err(|error| {
+        CompileError::Types(format_type_error(&package, &graph.sources, &error))
+    })?;
     if profile {
         eprintln!("[profile] Type check: {:?}", t1.elapsed());
     }
@@ -461,6 +480,11 @@ pub fn compile_entry_with_options(
         .map(|counts| select_hot_callees(&program, counts))
         .unwrap_or_default();
 
+    let effective_lto = options.lto
+        || matches!(
+            options.optimization,
+            OptimizationLevel::O2 | OptimizationLevel::O3
+        );
     if options.optimization != OptimizationLevel::O0 || options.lto || !hot_callees.is_empty() {
         verify_program(&program, &inference.interner, "after MIR construction")?;
         prove_ownership(&program, &inference.interner, "before optimization")?;
@@ -473,7 +497,7 @@ pub fn compile_entry_with_options(
             &mut program,
             &inference.interner,
             options.optimization,
-            options.lto,
+            effective_lto,
             hot_callees,
         )
         .map_err(|error| CompileError::Optimize(format!("{error:?}")))?;
@@ -487,6 +511,100 @@ pub fn compile_entry_with_options(
     if profile {
         eprintln!("[profile] Verify + ownership: {:?}", t5.elapsed());
     }
+    Ok(PreparedMir {
+        graph,
+        package,
+        inference,
+        program,
+        fingerprint,
+    })
+}
+
+/// Validate types, MIR invariants, and ownership proofs without running native codegen.
+pub fn check_entry_with_options(
+    entry: &Path,
+    package_name: &str,
+    backend: BackendChoice,
+    options: CompileOptions,
+) -> Result<(), CompileError> {
+    prepare_compiled_mir(entry, package_name, backend, &options).map(|_| ())
+}
+
+fn format_interpreter_error(
+    package: &lpp_hir::HirPackage,
+    sources: &lpp_common::SourceMap,
+    error: &lpp_mir::InterpreterError,
+) -> String {
+    if let Some(origin_id) = error.origin
+        && let Some(origin) = package.origins.get(origin_id)
+        && let Some(file) = sources.get(origin.span.file)
+        && let Ok((line, col)) = file.line_column(origin.span.start)
+    {
+        return format!(
+            "{}:{line}:{col}: [{}] {:?}",
+            file.name(),
+            error.code(),
+            error.kind
+        );
+    }
+    format!("[{}] {:?}", error.code(), error.kind)
+}
+
+/// Execute `main` under the brutal Miri-class strict MIR interpreter (`StrictConfig::brutal()`),
+/// catching memory safety UB, provenance/bounds/alignment/uninit errors, overflow, invalid casts,
+/// and ARC / raw-memory / collection-handle leaks.
+pub fn miri_entry_with_options(
+    entry: &Path,
+    package_name: &str,
+    options: CompileOptions,
+) -> Result<lpp_mir::ExecutionOutcome, CompileError> {
+    let prepared = prepare_compiled_mir(entry, package_name, BackendChoice::Cranelift, &options)?;
+    let entry_fn = prepared
+        .program
+        .functions()
+        .find(|(_, function)| {
+            function
+                .name
+                .as_ref()
+                .and_then(|sym| prepared.package.names.symbols.resolve(*sym))
+                == Some("main")
+        })
+        .map(|(id, _)| id)
+        .ok_or_else(|| CompileError::Interpret("missing entry `main` function".to_string()))?;
+    let ownership = compute_ownership_plan(&prepared.program, &prepared.inference.interner)
+        .map_err(|error| CompileError::Ownership(format!("{error:?}")))?;
+    let (result, leak_report) = lpp_mir::execute_mir_strict(
+        &prepared.program,
+        &prepared.inference.interner,
+        entry_fn,
+        &[],
+        lpp_mir::InterpreterLimits::default(),
+        lpp_mir::StrictConfig::brutal(),
+        &ownership.pinned_types(),
+    );
+    result.map_err(|error| {
+        let mut msg = format_interpreter_error(&prepared.package, &prepared.graph.sources, &error);
+        if let Some(report) = leak_report
+            && !report.is_empty()
+        {
+            msg.push_str(&format!(" ({} leaked heap node(s))", report.live()));
+        }
+        CompileError::Interpret(msg)
+    })
+}
+
+/// Compile with explicit target and optimization choices. Every backend sees
+/// MIR only after structural verification, bounded optimization, and
+/// independent ownership-plan and balance proofs.
+pub fn compile_entry_with_options(
+    entry: &Path,
+    package_name: &str,
+    backend: BackendChoice,
+    options: CompileOptions,
+) -> Result<CompiledModule, CompileError> {
+    let prepared = prepare_compiled_mir(entry, package_name, backend, &options)?;
+    let codegen = backend.codegen();
+    let profile = std::env::var("LPP_PROFILE").is_ok();
     let t6 = std::time::Instant::now();
 
     let backend_opt = match options.optimization {
@@ -497,21 +615,25 @@ pub fn compile_entry_with_options(
         OptimizationLevel::Os => OptLevel::Os,
         OptimizationLevel::Oz => OptLevel::Oz,
     };
-    let names = Names(&package.names.symbols);
+    let names = Names(&prepared.package.names.symbols);
     let dbg_resolver = options
         .debug_info
-        .then(|| OriginDebugResolver::from_package(&package, &graph.sources));
+        .then(|| OriginDebugResolver::from_package(&prepared.package, &prepared.graph.sources));
     let mut codegen_options = CodegenOptions::new(options.target, &names)
         .with_opt_level(backend_opt)
         .with_debug_info(options.debug_info)
         .with_debug_sources(dbg_resolver.as_ref().map(|r| r as &dyn DebugSourceResolver));
     if options.pgo_generate
-        && let Some(fingerprint) = fingerprint
+        && let Some(fingerprint) = prepared.fingerprint
     {
         codegen_options = codegen_options.with_pgo_fingerprint(fingerprint);
     }
     let compiled = codegen
-        .compile_module(&program, &inference.interner, &codegen_options)
+        .compile_module(
+            &prepared.program,
+            &prepared.inference.interner,
+            &codegen_options,
+        )
         .map_err(CompileError::Codegen)?;
     if profile {
         eprintln!("[profile] Cranelift codegen: {:?}", t6.elapsed());

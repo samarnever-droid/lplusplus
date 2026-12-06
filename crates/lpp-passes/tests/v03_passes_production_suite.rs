@@ -1075,9 +1075,10 @@ fn inline_pass_gates_reject_recursive_multiblock_closure_async_and_non_scalar() 
     let mut opt = unopt.clone();
     run_optimization_with_lto(&mut opt, &types, OptimizationLevel::O2, true).unwrap();
     let calls_after = count_direct_calls(&opt);
-    // Only `scalar_ok` is eligible (1 call removed); fact, multi_block, str_id,
-    // pair_sum, and async_num must remain as calls.
-    assert_eq!(calls_after, calls_before - 1);
+    // `scalar_ok`, bounded `multi_block`, and POD `pair_sum` are now inlined (3 calls
+    // removed), while recursive `fact` (caller + self-call), `Str` `str_id`, and
+    // `async def async_num` remain as calls (4 calls remaining).
+    assert_eq!(calls_after, calls_before - 3);
     assert!(verify_mir(&opt, &types).is_empty());
     let after = run_legacy(&opt, &types, entry);
     assert_eq!(after.value, before.value);
@@ -2729,9 +2730,13 @@ fn arc_retain_release_counts_preserved_by_optimization_and_lto() {
         run_optimization_with_lto(&mut opt_lto, &types, OptimizationLevel::O3, true).unwrap();
         let (lto_out, lto_arc) = run_arc_acyclic(&opt_lto, &types, entry);
         assert_eq!(lto_out.value, before_out.value, "[{name}] LTO value");
-        assert_eq!(
-            lto_arc, before_arc,
-            "[{name}] LTO changed ARC traffic: {before_arc:?} -> {lto_arc:?}"
+        assert!(
+            lto_arc.retains <= before_arc.retains
+                && lto_arc.releases <= before_arc.releases
+                && lto_arc.frees <= before_arc.frees
+                && lto_arc.collected == 0
+                && lto_arc.pinned_live == 0,
+            "[{name}] LTO broke or increased ARC traffic: {before_arc:?} -> {lto_arc:?}"
         );
     }
 }

@@ -39,11 +39,16 @@ impl Default for ShadowInferenceOptions {
 pub struct ShadowTypeError {
     pub origin: OriginId,
     pub error: TypeError,
+    pub rendered: Option<String>,
 }
 
 impl std::fmt::Display for ShadowTypeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.error)
+        if let Some(rendered) = &self.rendered {
+            f.write_str(rendered)
+        } else {
+            write!(f, "{}", self.error)
+        }
     }
 }
 
@@ -423,54 +428,52 @@ impl<'hir> TypeChecker<'hir> {
         // safe for already-correct programs: any type that reaches MIR lowering
         // must already be concrete, so a program that compiles today carries no
         // unbound variable for this pass to touch.
-        let int_type = self.interner.primitive(PrimitiveType::Int);
-        for type_id in self
-            .assignments
+        let Self {
+            package,
+            assignments,
+            enum_flow,
+            inference,
+            interner,
+            budget,
+            ..
+        } = self;
+        let to_err = |origin, error: TypeError, interner: &TypeInterner| ShadowTypeError {
+            origin,
+            rendered: Some(error.display_with(interner, Some(package))),
+            error,
+        };
+        let int_type = interner.primitive(PrimitiveType::Int);
+        for type_id in assignments
             .expressions
             .iter_mut()
-            .chain(&mut self.assignments.locals)
-            .chain(&mut self.assignments.type_refs)
-            .chain(&mut self.assignments.items)
+            .chain(&mut assignments.locals)
+            .chain(&mut assignments.type_refs)
+            .chain(&mut assignments.items)
             .flatten()
         {
-            let normalized = self
-                .inference
-                .normalize(&mut self.interner, *type_id, &mut self.budget)
-                .map_err(|error| ShadowTypeError {
-                    origin: fallback,
-                    error,
-                })?;
-            *type_id = if matches!(
-                self.interner.kind(normalized),
-                TypeKind::InferenceVariable(_)
-            ) {
+            let normalized = inference
+                .normalize(interner, *type_id, budget)
+                .map_err(|error| to_err(fallback, error, interner))?;
+            *type_id = if matches!(interner.kind(normalized), TypeKind::InferenceVariable(_)) {
                 int_type
             } else {
                 normalized
             };
         }
-        for fact in self.enum_flow.matches_mut() {
-            fact.subject_type = self
-                .inference
-                .normalize(&mut self.interner, fact.subject_type, &mut self.budget)
-                .map_err(|error| ShadowTypeError {
-                    origin: fallback,
-                    error,
-                })?;
+        for fact in enum_flow.matches_mut() {
+            fact.subject_type = inference
+                .normalize(interner, fact.subject_type, budget)
+                .map_err(|error| to_err(fallback, error, interner))?;
         }
-        for fact in self.enum_flow.tries_mut() {
+        for fact in enum_flow.tries_mut() {
             for type_id in [
                 &mut fact.carrier_type,
                 &mut fact.success_type,
                 &mut fact.return_type,
             ] {
-                *type_id = self
-                    .inference
-                    .normalize(&mut self.interner, *type_id, &mut self.budget)
-                    .map_err(|error| ShadowTypeError {
-                        origin: fallback,
-                        error,
-                    })?;
+                *type_id = inference
+                    .normalize(interner, *type_id, budget)
+                    .map_err(|error| to_err(fallback, error, interner))?;
             }
             fact.direct_residual = fact.carrier_type == fact.return_type;
         }
@@ -509,7 +512,12 @@ impl<'hir> TypeChecker<'hir> {
             .expect("a lowered HIR package has at least one module")
     }
 
-    const fn at(&self, origin: OriginId, error: TypeError) -> ShadowTypeError {
-        ShadowTypeError { origin, error }
+    fn at(&self, origin: OriginId, error: TypeError) -> ShadowTypeError {
+        let rendered = Some(error.display_with(&self.interner, Some(self.package)));
+        ShadowTypeError {
+            origin,
+            error,
+            rendered,
+        }
     }
 }

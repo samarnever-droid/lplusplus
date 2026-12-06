@@ -196,6 +196,235 @@ impl<'a> FnCtx<'a> {
                 let res = self.emit_raw_memcmp(&a, &b, &len);
                 Some((Val::I64, res))
             }
+            KernelIntrinsic::StackAlloc => {
+                let [Operand::Constant(Constant::Integer(bytes))] = arguments else {
+                    return Err(unsupported(self.mir_id, "stack_alloc non-constant size"));
+                };
+                let sz = (*bytes).max(1);
+                let slot = self.entry_alloca(&format!("[{sz} x i8]"), 16);
+                let r = self.fresh();
+                self.line(format!("{r} = ptrtoint ptr {slot} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::StaticZeroBuf => {
+                let [Operand::Constant(Constant::Integer(id)), _] = arguments else {
+                    return Err(unsupported(
+                        self.mir_id,
+                        "static_zero_buf non-constant args",
+                    ));
+                };
+                let r = self.fresh();
+                self.line(format!("{r} = ptrtoint ptr @__lpp_sbuf_{id} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::BitcastI64F64 => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let r = self.fresh();
+                self.line(format!("{r} = bitcast i64 {v} to double"));
+                Some((Val::F64, r))
+            }
+            KernelIntrinsic::BitcastF64I64 => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::F64, false);
+                let r = self.fresh();
+                self.line(format!("{r} = bitcast double {v} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::F32BitsToF64 => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let t32 = self.fresh();
+                let f32v = self.fresh();
+                let f64v = self.fresh();
+                self.line(format!("{t32} = trunc i64 {v} to i32"));
+                self.line(format!("{f32v} = bitcast i32 {t32} to float"));
+                self.line(format!("{f64v} = fpext float {f32v} to double"));
+                Some((Val::F64, f64v))
+            }
+            KernelIntrinsic::F64ToF32Bits => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::F64, false);
+                let f32v = self.fresh();
+                let i32v = self.fresh();
+                let i64v = self.fresh();
+                self.line(format!("{f32v} = fptrunc double {v} to float"));
+                self.line(format!("{i32v} = bitcast float {f32v} to i32"));
+                self.line(format!("{i64v} = zext i32 {i32v} to i64"));
+                Some((Val::I64, i64v))
+            }
+            KernelIntrinsic::Ctlz64 | KernelIntrinsic::Cttz64 => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let r = self.fresh();
+                let sym = if intrinsic == KernelIntrinsic::Ctlz64 {
+                    "llvm.ctlz.i64"
+                } else {
+                    "llvm.cttz.i64"
+                };
+                self.line(format!("{r} = call i64 @{sym}(i64 {v}, i1 false)"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Ctpop64 => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let r = self.fresh();
+                self.line(format!("{r} = call i64 @llvm.ctpop.i64(i64 {v})"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Bswap16Raw => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let t = self.fresh();
+                let b = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{t} = trunc i64 {v} to i16"));
+                self.line(format!("{b} = call i16 @llvm.bswap.i16(i16 {t})"));
+                self.line(format!("{r} = zext i16 {b} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Bswap32Raw => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let t = self.fresh();
+                let b = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{t} = trunc i64 {v} to i32"));
+                self.line(format!("{b} = call i32 @llvm.bswap.i32(i32 {t})"));
+                self.line(format!("{r} = zext i32 {b} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Bswap64Raw => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let r = self.fresh();
+                self.line(format!("{r} = call i64 @llvm.bswap.i64(i64 {v})"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Fshl32Raw | KernelIntrinsic::Fshr32Raw => {
+                let hi = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let lo = self.coerce(&arg_vals[1].1, arg_vals[1].0, Val::I64, false);
+                let sh = self.coerce(&arg_vals[2].1, arg_vals[2].0, Val::I64, false);
+                let h32 = self.fresh();
+                let l32 = self.fresh();
+                let s32 = self.fresh();
+                let f32r = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{h32} = trunc i64 {hi} to i32"));
+                self.line(format!("{l32} = trunc i64 {lo} to i32"));
+                self.line(format!("{s32} = trunc i64 {sh} to i32"));
+                let sym = if intrinsic == KernelIntrinsic::Fshl32Raw {
+                    "llvm.fshl.i32"
+                } else {
+                    "llvm.fshr.i32"
+                };
+                self.line(format!(
+                    "{f32r} = call i32 @{sym}(i32 {h32}, i32 {l32}, i32 {s32})"
+                ));
+                self.line(format!("{r} = zext i32 {f32r} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Fshl64Raw | KernelIntrinsic::Fshr64Raw => {
+                let hi = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, false);
+                let lo = self.coerce(&arg_vals[1].1, arg_vals[1].0, Val::I64, false);
+                let sh = self.coerce(&arg_vals[2].1, arg_vals[2].0, Val::I64, false);
+                let r = self.fresh();
+                let sym = if intrinsic == KernelIntrinsic::Fshl64Raw {
+                    "llvm.fshl.i64"
+                } else {
+                    "llvm.fshr.i64"
+                };
+                self.line(format!(
+                    "{r} = call i64 @{sym}(i64 {hi}, i64 {lo}, i64 {sh})"
+                ));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Smin64
+            | KernelIntrinsic::Smax64
+            | KernelIntrinsic::Umin64
+            | KernelIntrinsic::Umax64 => {
+                let a = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, true);
+                let b = self.coerce(&arg_vals[1].1, arg_vals[1].0, Val::I64, true);
+                let cc = match intrinsic {
+                    KernelIntrinsic::Smin64 => "slt",
+                    KernelIntrinsic::Smax64 => "sgt",
+                    KernelIntrinsic::Umin64 => "ult",
+                    _ => "ugt",
+                };
+                let c = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{c} = icmp {cc} i64 {a}, {b}"));
+                self.line(format!("{r} = select i1 {c}, i64 {a}, i64 {b}"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::Iabs64 => {
+                let a = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, true);
+                let r = self.fresh();
+                self.line(format!("{r} = call i64 @llvm.abs.i64(i64 {a}, i1 false)"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::UncheckedSdiv
+            | KernelIntrinsic::UncheckedUdiv
+            | KernelIntrinsic::UncheckedSrem
+            | KernelIntrinsic::UncheckedUrem => {
+                let signed = matches!(
+                    intrinsic,
+                    KernelIntrinsic::UncheckedSdiv | KernelIntrinsic::UncheckedSrem
+                );
+                let a = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, signed);
+                let b = self.coerce(&arg_vals[1].1, arg_vals[1].0, Val::I64, signed);
+                let op = match intrinsic {
+                    KernelIntrinsic::UncheckedSdiv => "sdiv",
+                    KernelIntrinsic::UncheckedUdiv => "udiv",
+                    KernelIntrinsic::UncheckedSrem => "srem",
+                    _ => "urem",
+                };
+                let r = self.fresh();
+                self.line(format!("{r} = {op} i64 {a}, {b}"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::UncheckedSdiv32
+            | KernelIntrinsic::UncheckedUdiv32
+            | KernelIntrinsic::UncheckedSrem32
+            | KernelIntrinsic::UncheckedUrem32 => {
+                let signed = matches!(
+                    intrinsic,
+                    KernelIntrinsic::UncheckedSdiv32 | KernelIntrinsic::UncheckedSrem32
+                );
+                let a = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::I64, signed);
+                let b = self.coerce(&arg_vals[1].1, arg_vals[1].0, Val::I64, signed);
+                let a32 = self.fresh();
+                let b32 = self.fresh();
+                let q32 = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{a32} = trunc i64 {a} to i32"));
+                self.line(format!("{b32} = trunc i64 {b} to i32"));
+                let (op, ext) = match intrinsic {
+                    KernelIntrinsic::UncheckedSdiv32 => ("sdiv", "sext"),
+                    KernelIntrinsic::UncheckedSrem32 => ("srem", "sext"),
+                    KernelIntrinsic::UncheckedUdiv32 => ("udiv", "zext"),
+                    _ => ("urem", "zext"),
+                };
+                self.line(format!("{q32} = {op} i32 {a32}, {b32}"));
+                self.line(format!("{r} = {ext} i32 {q32} to i64"));
+                Some((Val::I64, r))
+            }
+            KernelIntrinsic::SqrtF64
+            | KernelIntrinsic::FloorF64
+            | KernelIntrinsic::CeilF64
+            | KernelIntrinsic::FabsF64 => {
+                let v = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::F64, false);
+                let sym = match intrinsic {
+                    KernelIntrinsic::SqrtF64 => "llvm.sqrt.f64",
+                    KernelIntrinsic::FloorF64 => "llvm.floor.f64",
+                    KernelIntrinsic::CeilF64 => "llvm.ceil.f64",
+                    _ => "llvm.fabs.f64",
+                };
+                let r = self.fresh();
+                self.line(format!("{r} = call double @{sym}(double {v})"));
+                Some((Val::F64, r))
+            }
+            KernelIntrinsic::FmaF64 => {
+                let a = self.coerce(&arg_vals[0].1, arg_vals[0].0, Val::F64, false);
+                let b = self.coerce(&arg_vals[1].1, arg_vals[1].0, Val::F64, false);
+                let c = self.coerce(&arg_vals[2].1, arg_vals[2].0, Val::F64, false);
+                let r = self.fresh();
+                self.line(format!(
+                    "{r} = call double @llvm.fmuladd.f64(double {a}, double {b}, double {c})"
+                ));
+                Some((Val::F64, r))
+            }
             _ => unreachable!("handled by arch import table"),
         };
         Ok(res)
@@ -495,6 +724,10 @@ impl<'a> FnCtx<'a> {
             return self.lower_simd(builtin, name, args);
         }
 
+        if let Some(inlined) = self.lower_scalar_builtin_inline(name, args)? {
+            return Ok(Some(inlined));
+        }
+
         if !d.symbol.is_empty() {
             let sig = builtin_descriptor_sig(builtin);
             let mut call_args = Vec::with_capacity(args.len());
@@ -517,6 +750,145 @@ impl<'a> FnCtx<'a> {
         }
 
         Err(unsupported(self.mir_id, "unsupported builtin"))
+    }
+
+    fn lower_scalar_builtin_inline(
+        &mut self,
+        name: &str,
+        args: &[Operand],
+    ) -> Result<Option<(Val, String)>, CodegenError> {
+        let out = match name {
+            "abs" => {
+                let (t, v) = self.operand_value(&args[0])?;
+                let a = self.coerce(&v, t, Val::I64, true);
+                let r = self.fresh();
+                self.line(format!("{r} = call i64 @llvm.abs.i64(i64 {a}, i1 false)"));
+                Some((Val::I64, r))
+            }
+            "min" | "max" | "min_u" | "max_u" => {
+                let signed = matches!(name, "min" | "max");
+                let (ta, va) = self.operand_value(&args[0])?;
+                let (tb, vb) = self.operand_value(&args[1])?;
+                let a = self.coerce(&va, ta, Val::I64, signed);
+                let b = self.coerce(&vb, tb, Val::I64, signed);
+                let cc = match name {
+                    "min" => "slt",
+                    "max" => "sgt",
+                    "min_u" => "ult",
+                    _ => "ugt",
+                };
+                let c = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{c} = icmp {cc} i64 {a}, {b}"));
+                self.line(format!("{r} = select i1 {c}, i64 {a}, i64 {b}"));
+                Some((Val::I64, r))
+            }
+            "clz64" | "ctz64" | "popcount64" => {
+                let (t, v) = self.operand_value(&args[0])?;
+                let a = self.coerce(&v, t, Val::I64, false);
+                let r = self.fresh();
+                match name {
+                    "clz64" => {
+                        self.line(format!("{r} = call i64 @llvm.ctlz.i64(i64 {a}, i1 false)"))
+                    }
+                    "ctz64" => {
+                        self.line(format!("{r} = call i64 @llvm.cttz.i64(i64 {a}, i1 false)"))
+                    }
+                    _ => self.line(format!("{r} = call i64 @llvm.ctpop.i64(i64 {a})")),
+                }
+                Some((Val::I64, r))
+            }
+            "bswap16" => {
+                let (t, v) = self.operand_value(&args[0])?;
+                let a = self.coerce(&v, t, Val::I64, false);
+                let tr = self.fresh();
+                let bs = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{tr} = trunc i64 {a} to i16"));
+                self.line(format!("{bs} = call i16 @llvm.bswap.i16(i16 {tr})"));
+                self.line(format!("{r} = zext i16 {bs} to i64"));
+                Some((Val::I64, r))
+            }
+            "bswap32" => {
+                let (t, v) = self.operand_value(&args[0])?;
+                let a = self.coerce(&v, t, Val::I64, false);
+                let tr = self.fresh();
+                let bs = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{tr} = trunc i64 {a} to i32"));
+                self.line(format!("{bs} = call i32 @llvm.bswap.i32(i32 {tr})"));
+                self.line(format!("{r} = zext i32 {bs} to i64"));
+                Some((Val::I64, r))
+            }
+            "bswap64" => {
+                let (t, v) = self.operand_value(&args[0])?;
+                let a = self.coerce(&v, t, Val::I64, false);
+                let r = self.fresh();
+                self.line(format!("{r} = call i64 @llvm.bswap.i64(i64 {a})"));
+                Some((Val::I64, r))
+            }
+            "rotl32" | "rotr32" => {
+                let (ta, va) = self.operand_value(&args[0])?;
+                let (ts, vs) = self.operand_value(&args[1])?;
+                let a = self.coerce(&va, ta, Val::I64, false);
+                let s = self.coerce(&vs, ts, Val::I64, false);
+                let a32 = self.fresh();
+                let s32 = self.fresh();
+                let r32 = self.fresh();
+                let r = self.fresh();
+                self.line(format!("{a32} = trunc i64 {a} to i32"));
+                self.line(format!("{s32} = trunc i64 {s} to i32"));
+                let sym = if name == "rotl32" {
+                    "llvm.fshl.i32"
+                } else {
+                    "llvm.fshr.i32"
+                };
+                self.line(format!(
+                    "{r32} = call i32 @{sym}(i32 {a32}, i32 {a32}, i32 {s32})"
+                ));
+                self.line(format!("{r} = zext i32 {r32} to i64"));
+                Some((Val::I64, r))
+            }
+            "rotl64" | "rotr64" => {
+                let (ta, va) = self.operand_value(&args[0])?;
+                let (ts, vs) = self.operand_value(&args[1])?;
+                let a = self.coerce(&va, ta, Val::I64, false);
+                let s = self.coerce(&vs, ts, Val::I64, false);
+                let r = self.fresh();
+                let sym = if name == "rotl64" {
+                    "llvm.fshl.i64"
+                } else {
+                    "llvm.fshr.i64"
+                };
+                self.line(format!("{r} = call i64 @{sym}(i64 {a}, i64 {a}, i64 {s})"));
+                Some((Val::I64, r))
+            }
+            "sqrt" | "floor" | "ceil" | "sin" | "cos" => {
+                let (t, v) = self.operand_value(&args[0])?;
+                let f = self.coerce(&v, t, Val::F64, false);
+                let sym = match name {
+                    "sqrt" => "llvm.sqrt.f64",
+                    "floor" => "llvm.floor.f64",
+                    "ceil" => "llvm.ceil.f64",
+                    "sin" => "llvm.sin.f64",
+                    _ => "llvm.cos.f64",
+                };
+                let r = self.fresh();
+                self.line(format!("{r} = call double @{sym}(double {f})"));
+                Some((Val::F64, r))
+            }
+            "fmod" => {
+                let (ta, va) = self.operand_value(&args[0])?;
+                let (tb, vb) = self.operand_value(&args[1])?;
+                let a = self.coerce(&va, ta, Val::F64, false);
+                let b = self.coerce(&vb, tb, Val::F64, false);
+                let r = self.fresh();
+                self.line(format!("{r} = frem double {a}, {b}"));
+                Some((Val::F64, r))
+            }
+            _ => None,
+        };
+        Ok(out)
     }
 
     fn lower_list_mutation(

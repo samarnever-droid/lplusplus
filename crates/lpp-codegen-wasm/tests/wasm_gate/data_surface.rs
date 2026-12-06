@@ -638,7 +638,7 @@ fn parse_names_and_table(object: &[u8]) -> (BTreeMap<String, u32>, Option<u32>, 
             let mut _s = 0i64;
             let mut byte = payload[q] as i64;
             q += 1;
-            _s = (byte & 0x7f) as i64;
+            _s = byte & 0x7f;
             while payload[q - 1] & 0x80 != 0 {
                 byte = payload[q] as i64;
                 _s |= (byte & 0x7f) << 7;

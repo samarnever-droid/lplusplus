@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 use lpp_codegen_api::layout::tuple_layout;
 use lpp_codegen_api::{CodegenError, NameResolver};
 use lpp_mir::{
-    BasicBlockId, BinaryOperator, Constant, InstructionKind, MirFunction, MirFunctionId,
-    MirFunctionKind, MirLocalId, MirLocalKind, MirProgram, MirStringId, Operand, PlaceProjection,
-    Rvalue, Terminator, UnaryOperator,
+    BasicBlockId, BinaryOperator, Constant, InstructionKind, KernelIntrinsic, MirFunction,
+    MirFunctionId, MirFunctionKind, MirLocalId, MirLocalKind, MirProgram, MirStringId, Operand,
+    PlaceProjection, Rvalue, Terminator, UnaryOperator,
 };
 use lpp_types::{PrimitiveType, TypeInterner, TypeKind};
 
@@ -293,15 +293,42 @@ pub(crate) fn emit_function(
         .map(|(sp, _)| format!(" !dbg !{sp}"))
         .unwrap_or_default();
     let attrs = program.function_attrs(mir_id);
+    let linkage = if attrs.export_name.is_none()
+        && export_name.starts_with('_')
+        && export_name != "_start"
+        && !export_name.starts_with("__lpp_")
+    {
+        "internal "
+    } else {
+        ""
+    };
     let sec_attr = attrs
         .section
         .as_deref()
         .map(|s| format!(" section \"{s}\""))
         .unwrap_or_default();
+    let auto_cold_trap = linkage == "internal " && is_cold_trap_function(program, function);
+    let mut fn_hint_attrs = String::new();
+    if attrs.is_cold || auto_cold_trap {
+        fn_hint_attrs.push_str(" cold");
+    }
+    if attrs.is_noinline || auto_cold_trap {
+        fn_hint_attrs.push_str(" noinline");
+    } else if attrs.is_always_inline {
+        fn_hint_attrs.push_str(" alwaysinline");
+    } else if attrs.is_inline {
+        fn_hint_attrs.push_str(" inlinehint");
+    }
+    if auto_cold_trap {
+        fn_hint_attrs.push_str(" noreturn");
+    }
+    if attrs.is_guard_readonly {
+        fn_hint_attrs.push_str(" memory(read, inaccessiblemem: write)");
+    }
 
     let _ = writeln!(
         out,
-        "define {} @{name}({}){sec_attr}{dbg_fn_attr} {{",
+        "define {linkage}{} @{name}({}) nounwind{fn_hint_attrs}{sec_attr}{dbg_fn_attr} {{",
         ret_val.llvm(),
         params_str.join(", ")
     );
@@ -439,6 +466,74 @@ pub(crate) fn emit_function(
 
     let _ = writeln!(out, "{}{}}}", ctx.prologue, ctx.body);
     Ok(())
+}
+
+fn is_cold_trap_function(program: &MirProgram, function: &MirFunction) -> bool {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut saw_noreturn_op = false;
+    visited.insert(function.entry);
+    queue.push_back(function.entry);
+    while let Some(bb) = queue.pop_front() {
+        let Some(block) = program.block(bb) else {
+            continue;
+        };
+        let mut exits_before_term = false;
+        for &inst_id in program.block_instructions(block) {
+            let Some(instr) = program.instruction(inst_id) else {
+                continue;
+            };
+            let InstructionKind::Assign { value, .. } = &instr.kind else {
+                continue;
+            };
+            match value {
+                Rvalue::Builtin { builtin, .. } if builtin.descriptor().name == "exit" => {
+                    exits_before_term = true;
+                    saw_noreturn_op = true;
+                    break;
+                }
+                Rvalue::Intrinsic {
+                    intrinsic: KernelIntrinsic::CpuHlt,
+                    ..
+                } => {
+                    saw_noreturn_op = true;
+                }
+                _ => {}
+            }
+        }
+        if exits_before_term {
+            continue;
+        }
+        match block.terminator {
+            Terminator::Goto(t) => {
+                if visited.insert(t) {
+                    queue.push_back(t);
+                }
+            }
+            Terminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if visited.insert(then_block) {
+                    queue.push_back(then_block);
+                }
+                if visited.insert(else_block) {
+                    queue.push_back(else_block);
+                }
+            }
+            Terminator::SwitchEnum { targets, .. } => {
+                for &t in program.switch_targets(targets) {
+                    if visited.insert(t) {
+                        queue.push_back(t);
+                    }
+                }
+            }
+            Terminator::Return(_) => return false,
+            Terminator::Unreachable => {}
+        }
+    }
+    saw_noreturn_op
 }
 
 /// Collect blocks reachable from `function.entry` and all locals referenced by
@@ -1030,19 +1125,28 @@ impl<'a> FnCtx<'a> {
                 let agg_desc = self.program.aggregate(*aggregate).expect("agg");
                 let layout = self.plan.layouts[aggregate].clone();
                 let ord = self.program.variant(*variant).expect("var").ordinal;
-                let size = layout.total_size.max(8) as usize;
-                let is_pod_owned = !self.plan.shared_types.contains(&agg_desc.ty)
-                    && lpp_codegen_api::is_pod_aggregate(&layout, self.types);
-                let ptr = if is_pod_owned {
-                    self.arc_alloc_no_dtor(size)
+                let is_stack = self.plan.stack_locals.contains_key(&(self.mir_id, target));
+                let ptr = if is_stack {
+                    let slot = self.local_slots[&target].0.clone();
+                    let p = self.fresh();
+                    self.line(format!("{p} = load ptr, ptr {slot}, align 8"));
+                    p
                 } else {
-                    let dtor = format!("lpp_drop_e{}", aggregate.raw());
-                    self.arc_alloc(size, &dtor)
+                    let size = layout.total_size.max(8) as usize;
+                    let is_pod_owned = !self.plan.shared_types.contains(&agg_desc.ty)
+                        && lpp_codegen_api::is_pod_aggregate(&layout, self.types);
+                    let ptr = if is_pod_owned {
+                        self.arc_alloc_no_dtor(size)
+                    } else {
+                        let dtor = format!("lpp_drop_e{}", aggregate.raw());
+                        self.arc_alloc(size, &dtor)
+                    };
+                    if self.plan.shared_types.contains(&agg_desc.ty) {
+                        let trace = format!("lpp_trace_e{}", aggregate.raw());
+                        self.mark_collectible(&ptr, &trace);
+                    }
+                    ptr
                 };
-                if self.plan.shared_types.contains(&agg_desc.ty) {
-                    let trace = format!("lpp_trace_e{}", aggregate.raw());
-                    self.mark_collectible(&ptr, &trace);
-                }
                 self.line(format!("store i64 {ord}, ptr {ptr}, align 8"));
                 let slots = &layout.variant_fields[ord as usize];
                 let values = self.program.operands(*fields);
@@ -1058,7 +1162,11 @@ impl<'a> FnCtx<'a> {
                     ));
                     self.line(format!("store {} {stored}, ptr {gep}, align 1", fty.llvm()));
                 }
-                Some((Val::Ptr, ptr))
+                if is_stack {
+                    None
+                } else {
+                    Some((Val::Ptr, ptr))
+                }
             }
             Rvalue::Tuple(elements) => {
                 let (slots, total_size) = tuple_layout(self.types, target_ty)

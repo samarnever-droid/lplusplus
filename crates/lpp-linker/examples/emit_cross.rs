@@ -28,10 +28,12 @@ fn main() {
     std::fs::create_dir_all(&d).unwrap();
     // PE
     std::fs::write(d.join("in.obj"), minimal(BinaryFormat::Coff)).unwrap();
-    let mut po = LinkOptions::default();
-    po.format = Some(OutputFormat::Pe);
-    po.machine = Some(Machine::X86_64);
-    po.subsystem = Some(PeSubsystem::Console);
+    let po = LinkOptions {
+        format: Some(OutputFormat::Pe),
+        machine: Some(Machine::X86_64),
+        subsystem: Some(PeSubsystem::Console),
+        ..Default::default()
+    };
     let r = link_typed(&[d.join("in.obj")], &d.join("hello.exe"), &po).unwrap();
     println!(
         "PE   -> {} ({} bytes)",
@@ -40,9 +42,11 @@ fn main() {
     );
     // Mach-O
     std::fs::write(d.join("in.o"), minimal(BinaryFormat::MachO)).unwrap();
-    let mut mo = LinkOptions::default();
-    mo.format = Some(OutputFormat::Macho);
-    mo.machine = Some(Machine::X86_64);
+    let mo = LinkOptions {
+        format: Some(OutputFormat::Macho),
+        machine: Some(Machine::X86_64),
+        ..Default::default()
+    };
     let r = link_typed(&[d.join("in.o")], &d.join("hello.macho"), &mo).unwrap();
     println!(
         "MachO-> {} ({} bytes)",

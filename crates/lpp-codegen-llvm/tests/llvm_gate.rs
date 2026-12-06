@@ -643,3 +643,97 @@ def main() -> Int:
         "print_float stdout diverged from the reference oracle"
     );
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the experimental v0.1 LLVM object tier is gated on Linux"
+)]
+fn async_def_main_with_await_compiles_and_runs_without_spawn() {
+    if !llvm_compiler_available() {
+        eprintln!("skipping LLVM async main gate: no configured clang executable");
+        return;
+    }
+    let source = r#"
+async def double_val(x: Int) -> Int:
+    return x * 2
+
+async def main() -> Int:
+    a := double_val(10).await
+    b := double_val(11).await
+    print(a + b)
+    print_str("all_ok")
+    return 0
+"#;
+    let (program, types, package) = pipeline(source);
+    let names = Names(&package.names.symbols);
+    let module = compile(&program, &types, &names);
+    for sym in [
+        "lpp_tuple_alloc",
+        "lpp_task_new",
+        "lpp_task_await",
+        "lpp_task_destroy",
+    ] {
+        assert!(
+            module.imported_symbols.contains(sym),
+            "expected async main wrapper import {sym}"
+        );
+    }
+    let (stdout, status) = link_and_run(&module.object, "async_main_await");
+    assert_eq!(status, 0, "async main exited non-zero:\n{stdout}");
+    expect_success_markers(&stdout, "async_main_await");
+    assert!(stdout.starts_with("42\n"), "expected 42, got:\n{stdout}");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the experimental v0.1 LLVM object tier is gated on Linux"
+)]
+fn llvm_pod_enum_result_lowers_on_stack_with_zero_arc() {
+    if !llvm_compiler_available() {
+        eprintln!("skipping LLVM POD enum gate: no configured clang executable");
+        return;
+    }
+    let source = r#"
+enum Res:
+    Ok(v: Int)
+    Err(e: Int)
+
+def main() -> Int:
+    mut total := 0
+    for i in 1..4:
+        r := Res.Ok(i + 17)
+        match r:
+            Res.Ok(n):
+                total = total + n
+            Res.Err(_):
+                total = total - 1
+    print(total)
+    print_str("all_ok")
+    return 0
+"#;
+    let (program, types, package) = pipeline(source);
+    let names = Names(&package.names.symbols);
+    let ir = emit_llvm_ir(&program, &types, &names).expect("emit LLVM IR");
+    assert!(
+        ir.contains("alloca [16 x i8], align 8"),
+        "expected stack alloca [16 x i8] for POD enum Res:\n{ir}"
+    );
+    assert!(
+        !ir.contains("call ptr @lpp_arc_alloc_with_destructor"),
+        "POD enum Res should not call lpp_arc_alloc_with_destructor:\n{ir}"
+    );
+    let module = compile(&program, &types, &names);
+    assert!(
+        !module
+            .imported_symbols
+            .contains("lpp_arc_alloc_with_destructor"),
+        "POD enum Res should stack-allocate with zero heap ARC allocations: {:?}",
+        module.imported_symbols
+    );
+    let (stdout, status) = link_and_run(&module.object, "pod_enum_stack_zero_arc");
+    assert_eq!(status, 0, "binary exited non-zero:\n{stdout}");
+    expect_success_markers(&stdout, "pod_enum_stack_zero_arc");
+    assert!(stdout.starts_with("57\n"), "expected 57, got:\n{stdout}");
+}

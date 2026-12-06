@@ -275,6 +275,92 @@ pub enum InterpreterErrorKind {
         phantom: usize,
         closed: usize,
     },
+    /// Strict Miri-mode undefined behavior and sanitizer errors (`E4305`).
+    NullPointerDereference,
+    UseAfterFree,
+    UseAfterReturn,
+    DoubleFree,
+    InvalidFree,
+    PointerOutOfBounds {
+        offset: i64,
+        size: usize,
+        access: usize,
+    },
+    UnalignedPointerAccess {
+        addr: u64,
+        align: usize,
+    },
+    UninitializedMemoryRead {
+        offset: usize,
+    },
+    OverlappingMemoryCopy,
+    InvalidPointerProvenance {
+        addr: u64,
+    },
+    RawMemoryLeak {
+        allocations: usize,
+        bytes: usize,
+    },
+    ShiftOverflow {
+        shift: i64,
+    },
+    InvalidCharValue {
+        codepoint: i64,
+    },
+    InvalidFloatToIntCast,
+    CollectionUseAfterFree,
+    CollectionDoubleFree,
+    CollectionLeak {
+        live: usize,
+    },
+    UndefinedBehavior(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StrictConfig {
+    pub miri_memory: bool,
+    pub check_div_overflow: bool,
+    pub check_shift_overflow: bool,
+    pub check_arith_overflow: bool,
+    pub check_value_validity: bool,
+    pub check_collection_handles: bool,
+    pub check_raw_leaks: bool,
+}
+
+impl StrictConfig {
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            miri_memory: false,
+            check_div_overflow: false,
+            check_shift_overflow: false,
+            check_arith_overflow: false,
+            check_value_validity: false,
+            check_collection_handles: false,
+            check_raw_leaks: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn brutal() -> Self {
+        Self {
+            miri_memory: true,
+            check_div_overflow: true,
+            check_shift_overflow: true,
+            check_arith_overflow: true,
+            check_value_validity: true,
+            check_collection_handles: true,
+            check_raw_leaks: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn brutal_wrapping() -> Self {
+        Self {
+            check_arith_overflow: false,
+            ..Self::brutal()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +399,24 @@ impl InterpreterError {
             | InterpreterErrorKind::ReachedUnreachable => "E4303",
             InterpreterErrorKind::OwnershipUnderflow
             | InterpreterErrorKind::OwnershipLeak { .. } => "E4304",
+            InterpreterErrorKind::NullPointerDereference
+            | InterpreterErrorKind::UseAfterFree
+            | InterpreterErrorKind::UseAfterReturn
+            | InterpreterErrorKind::DoubleFree
+            | InterpreterErrorKind::InvalidFree
+            | InterpreterErrorKind::PointerOutOfBounds { .. }
+            | InterpreterErrorKind::UnalignedPointerAccess { .. }
+            | InterpreterErrorKind::UninitializedMemoryRead { .. }
+            | InterpreterErrorKind::OverlappingMemoryCopy
+            | InterpreterErrorKind::InvalidPointerProvenance { .. }
+            | InterpreterErrorKind::RawMemoryLeak { .. }
+            | InterpreterErrorKind::ShiftOverflow { .. }
+            | InterpreterErrorKind::InvalidCharValue { .. }
+            | InterpreterErrorKind::InvalidFloatToIntCast
+            | InterpreterErrorKind::CollectionUseAfterFree
+            | InterpreterErrorKind::CollectionDoubleFree
+            | InterpreterErrorKind::CollectionLeak { .. }
+            | InterpreterErrorKind::UndefinedBehavior(_) => "E4305",
         }
     }
 }
@@ -374,6 +478,54 @@ pub fn execute_mir_arc(
     execute_mir_arc_diagnosed(program, types, entry, arguments, limits, pinned).0
 }
 
+pub fn execute_mir_brutal(
+    program: &MirProgram,
+    types: &TypeInterner,
+    entry: MirFunctionId,
+    arguments: &[ExecutionValue],
+    limits: InterpreterLimits,
+) -> Result<ExecutionOutcome, InterpreterError> {
+    execute_mir_strict(
+        program,
+        types,
+        entry,
+        arguments,
+        limits,
+        StrictConfig::brutal(),
+        &[],
+    )
+    .0
+}
+
+pub fn execute_mir_strict(
+    program: &MirProgram,
+    types: &TypeInterner,
+    entry: MirFunctionId,
+    arguments: &[ExecutionValue],
+    limits: InterpreterLimits,
+    strict: StrictConfig,
+    pinned: &[TypeId],
+) -> (
+    Result<ExecutionOutcome, InterpreterError>,
+    Option<LeakReport>,
+) {
+    let diagnostics = verify_mir(program, types);
+    if !diagnostics.is_empty() {
+        return (
+            Err(InterpreterError {
+                function: None,
+                block: None,
+                origin: None,
+                kind: InterpreterErrorKind::InvalidMir {
+                    diagnostics: diagnostics.len(),
+                },
+            }),
+            None,
+        );
+    }
+    execute_arc_with_config(program, types, entry, arguments, limits, strict, pinned)
+}
+
 /// [`execute_mir_arc`], additionally returning a [`LeakReport`] when
 /// the end-of-execution balance proof finds surviving heap nodes:
 /// each survivor classified by recomputing refcounts from the heap
@@ -391,17 +543,42 @@ pub fn execute_mir_arc_diagnosed(
     Result<ExecutionOutcome, InterpreterError>,
     Option<LeakReport>,
 ) {
+    execute_arc_with_config(
+        program,
+        types,
+        entry,
+        arguments,
+        limits,
+        StrictConfig::off(),
+        pinned,
+    )
+}
+
+fn execute_arc_with_config(
+    program: &MirProgram,
+    types: &TypeInterner,
+    entry: MirFunctionId,
+    arguments: &[ExecutionValue],
+    limits: InterpreterLimits,
+    strict: StrictConfig,
+    pinned: &[TypeId],
+) -> (
+    Result<ExecutionOutcome, InterpreterError>,
+    Option<LeakReport>,
+) {
     let mut pinned_set = std::collections::BTreeSet::new();
     pinned_set.extend(pinned.iter().copied());
     let mut interpreter = Interpreter {
         program,
         types,
         limits,
+        strict,
         steps: 0,
         calls: 0,
         peak_call_depth: 0,
         aggregate_elements: 0,
         heap: Vec::new(),
+        memory: eval::memory::VirtualMemory::default(),
         string_cache: std::collections::BTreeMap::new(),
         output: Vec::new(),
         ext_collections: ExtCollections::default(),
@@ -431,6 +608,32 @@ pub fn execute_mir_arc_diagnosed(
             .as_mut()
             .and_then(|arc| arc.leak_report.take());
         return (Err(error), report);
+    }
+    if strict.check_raw_leaks
+        && let Err(kind) = interpreter.memory.check_leaks()
+    {
+        return (
+            Err(InterpreterError {
+                function: Some(entry),
+                block: None,
+                origin: None,
+                kind,
+            }),
+            None,
+        );
+    }
+    if strict.check_collection_handles
+        && let Err(kind) = interpreter.ext_collections.check_leaks()
+    {
+        return (
+            Err(InterpreterError {
+                function: Some(entry),
+                block: None,
+                origin: None,
+                kind,
+            }),
+            None,
+        );
     }
     // Collectible survivors after the final collection (zero on
     // success; survivors fail the balance proof above instead).
@@ -490,11 +693,13 @@ fn execute_with(
         program,
         types,
         limits,
+        strict: StrictConfig::off(),
         steps: 0,
         calls: 0,
         peak_call_depth: 0,
         aggregate_elements: 0,
         heap: Vec::new(),
+        memory: eval::memory::VirtualMemory::default(),
         string_cache: std::collections::BTreeMap::new(),
         output: Vec::new(),
         ext_collections: ExtCollections::default(),
@@ -563,11 +768,13 @@ struct Interpreter<'input> {
     program: &'input MirProgram,
     types: &'input TypeInterner,
     limits: InterpreterLimits,
+    strict: StrictConfig,
     steps: usize,
     calls: usize,
     peak_call_depth: usize,
     aggregate_elements: usize,
     heap: Vec<HeapNode>,
+    memory: eval::memory::VirtualMemory,
     string_cache: std::collections::BTreeMap<crate::MirStringId, HeapId>,
     output: Vec<String>,
     ext_collections: ExtCollections,
@@ -585,68 +792,133 @@ enum ExtSetKey {
 #[derive(Default)]
 struct ExtCollections {
     sets: Vec<Option<std::collections::HashSet<ExtSetKey>>>,
-    free_sets: Vec<usize>,
     deques: Vec<Option<std::collections::VecDeque<i64>>>,
-    free_deques: Vec<usize>,
 }
 
 impl ExtCollections {
     fn alloc_set(&mut self, value: std::collections::HashSet<ExtSetKey>) -> i64 {
-        if let Some(idx) = self.free_sets.pop() {
-            self.sets[idx] = Some(value);
-            (idx + 1) as i64
-        } else {
-            self.sets.push(Some(value));
-            self.sets.len() as i64
+        self.sets.push(Some(value));
+        self.sets.len() as i64
+    }
+
+    fn check_set(
+        &self,
+        handle: i64,
+    ) -> Result<&std::collections::HashSet<ExtSetKey>, InterpreterErrorKind> {
+        let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "invalid set handle",
+            ));
+        };
+        let Some(slot) = self.sets.get(idx) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "unknown set handle",
+            ));
+        };
+        slot.as_ref()
+            .ok_or(InterpreterErrorKind::CollectionUseAfterFree)
+    }
+
+    fn check_set_mut(
+        &mut self,
+        handle: i64,
+    ) -> Result<&mut std::collections::HashSet<ExtSetKey>, InterpreterErrorKind> {
+        let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "invalid set handle",
+            ));
+        };
+        let Some(slot) = self.sets.get_mut(idx) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "unknown set handle",
+            ));
+        };
+        slot.as_mut()
+            .ok_or(InterpreterErrorKind::CollectionUseAfterFree)
+    }
+
+    fn free_set_checked(&mut self, handle: i64) -> Result<(), InterpreterErrorKind> {
+        let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "invalid set handle",
+            ));
+        };
+        let Some(slot) = self.sets.get_mut(idx) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "unknown set handle",
+            ));
+        };
+        if slot.take().is_none() {
+            return Err(InterpreterErrorKind::CollectionDoubleFree);
         }
-    }
-
-    fn set(&self, handle: i64) -> Option<&std::collections::HashSet<ExtSetKey>> {
-        let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
-        self.sets.get(idx)?.as_ref()
-    }
-
-    fn set_mut(&mut self, handle: i64) -> Option<&mut std::collections::HashSet<ExtSetKey>> {
-        let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
-        self.sets.get_mut(idx)?.as_mut()
-    }
-
-    fn free_set(&mut self, handle: i64) {
-        if let Ok(idx) = usize::try_from(handle.saturating_sub(1))
-            && idx < self.sets.len()
-            && self.sets[idx].take().is_some()
-        {
-            self.free_sets.push(idx);
-        }
+        Ok(())
     }
 
     fn alloc_deque(&mut self) -> i64 {
-        if let Some(idx) = self.free_deques.pop() {
-            self.deques[idx] = Some(std::collections::VecDeque::new());
-            (idx + 1) as i64
-        } else {
-            self.deques.push(Some(std::collections::VecDeque::new()));
-            self.deques.len() as i64
+        self.deques.push(Some(std::collections::VecDeque::new()));
+        self.deques.len() as i64
+    }
+
+    fn check_deque(
+        &self,
+        handle: i64,
+    ) -> Result<&std::collections::VecDeque<i64>, InterpreterErrorKind> {
+        let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "invalid deque handle",
+            ));
+        };
+        let Some(slot) = self.deques.get(idx) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "unknown deque handle",
+            ));
+        };
+        slot.as_ref()
+            .ok_or(InterpreterErrorKind::CollectionUseAfterFree)
+    }
+
+    fn check_deque_mut(
+        &mut self,
+        handle: i64,
+    ) -> Result<&mut std::collections::VecDeque<i64>, InterpreterErrorKind> {
+        let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "invalid deque handle",
+            ));
+        };
+        let Some(slot) = self.deques.get_mut(idx) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "unknown deque handle",
+            ));
+        };
+        slot.as_mut()
+            .ok_or(InterpreterErrorKind::CollectionUseAfterFree)
+    }
+
+    fn free_deque_checked(&mut self, handle: i64) -> Result<(), InterpreterErrorKind> {
+        let Some(idx) = handle.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "invalid deque handle",
+            ));
+        };
+        let Some(slot) = self.deques.get_mut(idx) else {
+            return Err(InterpreterErrorKind::UndefinedBehavior(
+                "unknown deque handle",
+            ));
+        };
+        if slot.take().is_none() {
+            return Err(InterpreterErrorKind::CollectionDoubleFree);
         }
+        Ok(())
     }
 
-    fn deque(&self, handle: i64) -> Option<&std::collections::VecDeque<i64>> {
-        let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
-        self.deques.get(idx)?.as_ref()
-    }
-
-    fn deque_mut(&mut self, handle: i64) -> Option<&mut std::collections::VecDeque<i64>> {
-        let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
-        self.deques.get_mut(idx)?.as_mut()
-    }
-
-    fn free_deque(&mut self, handle: i64) {
-        if let Ok(idx) = usize::try_from(handle.saturating_sub(1))
-            && idx < self.deques.len()
-            && self.deques[idx].take().is_some()
-        {
-            self.free_deques.push(idx);
+    fn check_leaks(&self) -> Result<(), InterpreterErrorKind> {
+        let live = self.sets.iter().filter(|s| s.is_some()).count()
+            + self.deques.iter().filter(|d| d.is_some()).count();
+        if live > 0 {
+            return Err(InterpreterErrorKind::CollectionLeak { live });
         }
+        Ok(())
     }
 }
 

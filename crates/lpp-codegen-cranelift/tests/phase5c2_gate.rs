@@ -241,7 +241,7 @@ fn link_and_run(object: &[u8], test_name: &str) -> (String, i32) {
         .output()
         .unwrap_or_else(|e| panic!("run failed to start: {e}"));
     (
-        String::from_utf8_lossy(&run.stdout).into_owned(),
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
         run.status.code().unwrap_or(-1),
     )
 }

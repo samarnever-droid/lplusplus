@@ -10,7 +10,7 @@ use crate::ids::{
     BasicBlockId, InstructionId, MirAggregateId, MirExternalFunctionId, MirFieldId, MirFunctionId,
     MirLocalId, MirPlaceId, MirStringId, MirVariantId,
 };
-use crate::storage::{ListRange, ListStore};
+use crate::storage::{ListRange, ListStore, StorageExhausted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirLocalKind {
@@ -157,6 +157,40 @@ pub enum KernelIntrinsic {
     MemsetRaw,
     MemmoveRaw,
     MemcmpRaw,
+    StackAlloc,
+    StaticZeroBuf,
+    BitcastI64F64,
+    BitcastF64I64,
+    F32BitsToF64,
+    F64ToF32Bits,
+    Ctlz64,
+    Cttz64,
+    Ctpop64,
+    Bswap16Raw,
+    Bswap32Raw,
+    Bswap64Raw,
+    Fshl32Raw,
+    Fshr32Raw,
+    Fshl64Raw,
+    Fshr64Raw,
+    Smin64,
+    Smax64,
+    Umin64,
+    Umax64,
+    Iabs64,
+    UncheckedSdiv,
+    UncheckedUdiv,
+    UncheckedSrem,
+    UncheckedUrem,
+    UncheckedSdiv32,
+    UncheckedUdiv32,
+    UncheckedSrem32,
+    UncheckedUrem32,
+    SqrtF64,
+    FloorF64,
+    CeilF64,
+    FabsF64,
+    FmaF64,
     SetNew,
     SetAdd,
     SetHas,
@@ -228,6 +262,40 @@ impl KernelIntrinsic {
             "memset_raw" => Self::MemsetRaw,
             "memmove_raw" => Self::MemmoveRaw,
             "memcmp_raw" => Self::MemcmpRaw,
+            "stack_alloc" => Self::StackAlloc,
+            "static_zero_buf" => Self::StaticZeroBuf,
+            "bitcast_i64_f64" => Self::BitcastI64F64,
+            "bitcast_f64_i64" => Self::BitcastF64I64,
+            "f32_bits_to_f64" => Self::F32BitsToF64,
+            "f64_to_f32_bits" => Self::F64ToF32Bits,
+            "ctlz64" => Self::Ctlz64,
+            "cttz64" => Self::Cttz64,
+            "ctpop64" => Self::Ctpop64,
+            "bswap16_raw" => Self::Bswap16Raw,
+            "bswap32_raw" => Self::Bswap32Raw,
+            "bswap64_raw" => Self::Bswap64Raw,
+            "fshl32_raw" => Self::Fshl32Raw,
+            "fshr32_raw" => Self::Fshr32Raw,
+            "fshl64_raw" => Self::Fshl64Raw,
+            "fshr64_raw" => Self::Fshr64Raw,
+            "smin64" => Self::Smin64,
+            "smax64" => Self::Smax64,
+            "umin64" => Self::Umin64,
+            "umax64" => Self::Umax64,
+            "iabs64" => Self::Iabs64,
+            "unchecked_sdiv" => Self::UncheckedSdiv,
+            "unchecked_udiv" => Self::UncheckedUdiv,
+            "unchecked_srem" => Self::UncheckedSrem,
+            "unchecked_urem" => Self::UncheckedUrem,
+            "unchecked_sdiv32" => Self::UncheckedSdiv32,
+            "unchecked_udiv32" => Self::UncheckedUdiv32,
+            "unchecked_srem32" => Self::UncheckedSrem32,
+            "unchecked_urem32" => Self::UncheckedUrem32,
+            "sqrt_f64" => Self::SqrtF64,
+            "floor_f64" => Self::FloorF64,
+            "ceil_f64" => Self::CeilF64,
+            "fabs_f64" => Self::FabsF64,
+            "fma_f64" => Self::FmaF64,
             "set_new" => Self::SetNew,
             "set_add" => Self::SetAdd,
             "set_has" => Self::SetHas,
@@ -295,6 +363,11 @@ pub struct MirFunctionAttrs {
     pub is_unsafe: bool,
     pub is_naked: bool,
     pub is_interrupt: bool,
+    pub is_cold: bool,
+    pub is_noinline: bool,
+    pub is_inline: bool,
+    pub is_always_inline: bool,
+    pub is_guard_readonly: bool,
     pub export_name: Option<String>,
     pub section: Option<String>,
 }
@@ -818,6 +891,119 @@ impl MirProgram {
     #[must_use]
     pub fn unsafe_sites(&self) -> &[UnsafeSite] {
         &self.unsafe_sites
+    }
+
+    pub fn alloc_local(&mut self, local: MirLocal) -> Result<MirLocalId, StorageExhausted> {
+        self.locals.alloc(local).map_err(|_| StorageExhausted)
+    }
+
+    pub fn alloc_place(
+        &mut self,
+        root: MirLocalId,
+        projections: &[PlaceProjection],
+        ty: TypeId,
+        origin: OriginId,
+    ) -> Result<MirPlaceId, StorageExhausted> {
+        let proj_range = self.lists.projections.extend(projections)?;
+        self.places
+            .alloc(MirPlace {
+                root,
+                projections: proj_range,
+                ty,
+                origin,
+            })
+            .map_err(|_| StorageExhausted)
+    }
+
+    pub fn alloc_operands(
+        &mut self,
+        operands: &[Operand],
+    ) -> Result<ListRange<Operand>, StorageExhausted> {
+        self.lists.operands.extend(operands)
+    }
+
+    pub fn alloc_switch_targets(
+        &mut self,
+        targets: &[BasicBlockId],
+    ) -> Result<ListRange<BasicBlockId>, StorageExhausted> {
+        self.lists.switch_targets.extend(targets)
+    }
+
+    pub fn alloc_instruction(
+        &mut self,
+        instruction: Instruction,
+    ) -> Result<InstructionId, StorageExhausted> {
+        self.instructions
+            .alloc(instruction)
+            .map_err(|_| StorageExhausted)
+    }
+
+    pub fn alloc_block(
+        &mut self,
+        instructions: &[InstructionId],
+        terminator: Terminator,
+        origin: OriginId,
+    ) -> Result<BasicBlockId, StorageExhausted> {
+        let range = self.lists.instructions.extend(instructions)?;
+        self.blocks
+            .alloc(BasicBlock {
+                instructions: range,
+                terminator,
+                origin,
+            })
+            .map_err(|_| StorageExhausted)
+    }
+
+    pub fn set_block_instructions(
+        &mut self,
+        block_id: BasicBlockId,
+        instructions: &[InstructionId],
+    ) -> Result<(), StorageExhausted> {
+        let range = self.lists.instructions.extend(instructions)?;
+        if let Some(block) = self.blocks.get_mut(block_id) {
+            block.instructions = range;
+        }
+        Ok(())
+    }
+
+    pub fn extend_function_locals(
+        &mut self,
+        function_id: MirFunctionId,
+        extra: &[MirLocalId],
+    ) -> Result<(), StorageExhausted> {
+        if extra.is_empty() {
+            return Ok(());
+        }
+        let Some(existing_range) = self.functions.get(function_id).map(|f| f.locals) else {
+            return Ok(());
+        };
+        let mut combined = self.lists.locals.get(existing_range).to_vec();
+        combined.extend_from_slice(extra);
+        let new_range = self.lists.locals.extend(&combined)?;
+        if let Some(f) = self.functions.get_mut(function_id) {
+            f.locals = new_range;
+        }
+        Ok(())
+    }
+
+    pub fn extend_function_blocks(
+        &mut self,
+        function_id: MirFunctionId,
+        extra: &[BasicBlockId],
+    ) -> Result<(), StorageExhausted> {
+        if extra.is_empty() {
+            return Ok(());
+        }
+        let Some(existing_range) = self.functions.get(function_id).map(|f| f.blocks) else {
+            return Ok(());
+        };
+        let mut combined = self.lists.blocks.get(existing_range).to_vec();
+        combined.extend_from_slice(extra);
+        let new_range = self.lists.blocks.extend(&combined)?;
+        if let Some(f) = self.functions.get_mut(function_id) {
+            f.blocks = new_range;
+        }
+        Ok(())
     }
 }
 

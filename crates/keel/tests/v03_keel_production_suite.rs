@@ -105,7 +105,11 @@ fn setup_seeded_registry(root: &Path) -> PathBuf {
     run_git(&pub_dir, &["config", "user.name", "Publisher"]);
     run_git(&pub_dir, &["config", "user.email", "pub@lpp.invalid"]);
 
-    let packages: &[(&str, &[(&str, bool, &[u8], &[(&str, &str)])])] = &[
+    type PkgSpec<'a> = (
+        &'a str,
+        &'a [(&'a str, bool, &'a [u8], &'a [(&'a str, &'a str)])],
+    );
+    let packages: &[PkgSpec<'_>] = &[
         ("bytes", &[("1.0.0", false, b"bytes-1.0.0", &[])]),
         (
             "json",
@@ -1034,6 +1038,7 @@ fn workspace_members_graph_incremental_selective_build_and_tests() {
 // 6. Archive Creation, Determinism, Exclusions & Path-Traversal Rejection
 // ============================================================================
 
+#[allow(clippy::type_complexity)]
 fn build_hostile_tar_gz(entries: &[(&[u8], EntryType, Option<&str>, &[u8])]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     {

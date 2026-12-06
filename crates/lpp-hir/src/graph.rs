@@ -137,7 +137,9 @@ impl<'fs, Fs: FileSystem + ?Sized> GraphBuilder<'fs, Fs> {
         }
         let entry_name = request.entry.file_name().map(ToOwned::to_owned);
         let entry_path = self.filesystem.canonicalize(&request.entry)?;
-        if entry_path.file_name() != entry_name.as_deref() {
+        if entry_path.file_name() != entry_name.as_deref()
+            && !is_exact_cased_disk_path(&request.entry)
+        {
             return Err(GraphError::CaseMismatch {
                 requested: request.entry,
                 actual: entry_path,
@@ -375,7 +377,7 @@ impl<'fs, Fs: FileSystem + ?Sized> GraphBuilder<'fs, Fs> {
         let canonical = self.filesystem.canonicalize(candidate)?;
         let canonical_norm = canonical.to_string_lossy().replace('\\', "/");
         let requested_norm = requested_suffix.to_string_lossy().replace('\\', "/");
-        if !canonical_norm.ends_with(&requested_norm) {
+        if !canonical_norm.ends_with(&requested_norm) && !is_exact_cased_disk_path(candidate) {
             return Err(GraphError::CaseMismatch {
                 requested: candidate.to_owned(),
                 actual: canonical,
@@ -383,6 +385,40 @@ impl<'fs, Fs: FileSystem + ?Sized> GraphBuilder<'fs, Fs> {
         }
         Ok(Some(canonical))
     }
+}
+
+fn is_exact_cased_disk_path(path: &Path) -> bool {
+    if std::fs::metadata(path).is_err() {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(p) => prefix.push(p.as_os_str()),
+            std::path::Component::RootDir => prefix.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {
+                if prefix.as_os_str().is_empty() {
+                    prefix.push(".");
+                }
+            }
+            std::path::Component::ParentDir => prefix.push(".."),
+            std::path::Component::Normal(name) => {
+                let search_dir = if prefix.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    prefix.as_path()
+                };
+                let Ok(entries) = std::fs::read_dir(search_dir) else {
+                    return false;
+                };
+                if !entries.flatten().any(|entry| entry.file_name() == name) {
+                    return false;
+                }
+                prefix.push(name);
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug)]

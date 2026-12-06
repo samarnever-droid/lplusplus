@@ -371,10 +371,13 @@ fn path_dep_names(m: &Manifest) -> Vec<String> {
 /// segment (`crates/*`). Anything else → E6020.
 fn expand_members(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return Err(PmError::BadMemberPattern(pattern.to_string()));
-    }
-    if pattern.contains("**") {
+    if pattern.is_empty()
+        || pattern.contains("**")
+        || Path::new(pattern).is_absolute()
+        || Path::new(pattern)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(PmError::BadMemberPattern(pattern.to_string()));
     }
     let stars = pattern.matches('*').count();

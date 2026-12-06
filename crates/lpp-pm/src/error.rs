@@ -150,10 +150,17 @@ impl std::fmt::Display for PmError {
                 )
             }
             Self::BadMemberPattern(p) => {
-                write!(
-                    f,
-                    "E6020: unsupported members pattern '{p}' (one '*' per pattern)"
-                )
+                if p.contains("..") || std::path::Path::new(p).is_absolute() {
+                    write!(
+                        f,
+                        "E6020: workspace member '{p}' escapes the workspace root (only relative paths inside the workspace are allowed)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "E6020: unsupported members pattern '{p}' (use relative workspace paths with at most one '*')"
+                    )
+                }
             }
             Self::FingerprintStore(e) => write!(f, "E6021: fingerprint store error: {e}"),
             Self::LockedVersionGone { name, version } => write!(

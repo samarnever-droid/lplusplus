@@ -477,13 +477,12 @@ def machine(n: Int) -> Int:
         };
         assert_ne!(entry_next, func.entry);
         for &bb in blocks {
-            if let Terminator::Goto(t) = mir.block(bb).expect("bb").terminator {
-                if !mir
+            if let Terminator::Goto(t) = mir.block(bb).expect("bb").terminator
+                && !mir
                     .block_instructions(mir.block(t).expect("tgt"))
                     .is_empty()
-                {
-                    direct_gotos_past_header += 1;
-                }
+            {
+                direct_gotos_past_header += 1;
             }
         }
         assert!(direct_gotos_past_header >= 1);

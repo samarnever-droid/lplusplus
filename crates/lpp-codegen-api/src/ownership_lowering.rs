@@ -82,7 +82,9 @@ pub fn build_ownership_lowering_plan(
     let mut aggregate_sizes: BTreeMap<TypeId, u32> = BTreeMap::new();
     for (agg_id, agg) in program.aggregates() {
         let layout = aggregate_layout(program, types, agg_id);
-        if agg.kind == MirAggregateKind::Struct && is_pod_aggregate(&layout, types) {
+        if matches!(agg.kind, MirAggregateKind::Struct | MirAggregateKind::Enum)
+            && is_pod_aggregate(&layout, types)
+        {
             aggregate_sizes.insert(agg.ty, layout.total_size.max(8));
         }
     }
@@ -220,29 +222,17 @@ fn collect_rvalue_operand_locals(program: &MirProgram, rvalue: &Rvalue, out: &mu
 }
 
 /// Identifies candidate locals safe for stack allocation:
-/// 1. Constructor temporaries (`Temporary`, constructed directly, only ever moved
-///    via `Rvalue::Use(Copy(temp))` into same-typed candidate targets).
-/// 2. User/temp locals constructed directly or initialized exclusively from such
-///    constructor temporaries, accessed only through field/tuple-field projections.
+/// any non-escaping chain of POD struct/enum/tuple constructors (`ConstructStruct`,
+/// `ConstructVariant`, `Tuple`) and same-typed `Use(Copy(src))` moves whose only
+/// reads/writes are `Field` / `TupleField` / `Downcast` projections or `SwitchEnum`.
 fn select_stack_locals(
     program: &MirProgram,
     function: &MirFunction,
     candidates: &BTreeMap<MirLocalId, (TypeId, u32)>,
 ) -> Vec<MirLocalId> {
-    let mut temp_sources: BTreeMap<MirLocalId, Vec<MirLocalId>> = BTreeMap::new();
-    for &local in candidates.keys() {
-        if program
-            .local(local)
-            .is_some_and(|desc| desc.kind == MirLocalKind::Temporary)
-        {
-            temp_sources.insert(local, Vec::new());
-        }
-    }
-
-    let mut invalid_temp: BTreeSet<MirLocalId> = BTreeSet::new();
-    let mut escaped: BTreeSet<MirLocalId> = BTreeSet::new();
-    let mut user_deps: BTreeMap<MirLocalId, Vec<MirLocalId>> = BTreeMap::new();
-    let mut has_direct_construct: BTreeSet<MirLocalId> = BTreeSet::new();
+    let mut rejected: BTreeSet<MirLocalId> = BTreeSet::new();
+    let mut has_init: BTreeSet<MirLocalId> = BTreeSet::new();
+    let mut copy_edges: Vec<(MirLocalId, MirLocalId)> = Vec::new();
 
     for &block_id in program.function_blocks(function) {
         let Some(block) = program.block(block_id) else {
@@ -254,85 +244,66 @@ fn select_stack_locals(
             };
             match &inst.kind {
                 InstructionKind::Assign { target, value } => {
-                    let direct_construct =
-                        matches!(value, Rvalue::ConstructStruct { .. } | Rvalue::Tuple(_));
+                    let direct_construct = matches!(
+                        value,
+                        Rvalue::ConstructStruct { .. }
+                            | Rvalue::ConstructVariant { .. }
+                            | Rvalue::Tuple(_)
+                    );
                     let copy_src = match value {
                         Rvalue::Use(Operand::Copy(src)) => Some(*src),
                         _ => None,
                     };
 
-                    if candidates.contains_key(target) {
-                        if direct_construct {
-                            has_direct_construct.insert(*target);
-                        } else if let Some(src) = copy_src
+                    let valid_move_edge = copy_src.is_some_and(|src| {
+                        src != *target
+                            && candidates.contains_key(target)
                             && candidates
                                 .get(&src)
                                 .is_some_and(|(src_ty, _)| *src_ty == candidates[target].0)
-                            && temp_sources.contains_key(&src)
+                    });
+
+                    if candidates.contains_key(target) {
+                        if direct_construct {
+                            has_init.insert(*target);
+                        } else if let Some(src) = copy_src
+                            && valid_move_edge
                         {
-                            user_deps.entry(*target).or_default().push(src);
-                            temp_sources.entry(src).or_default().push(*target);
+                            has_init.insert(*target);
+                            copy_edges.push((src, *target));
                         } else {
-                            escaped.insert(*target);
-                            invalid_temp.insert(*target);
+                            rejected.insert(*target);
                         }
                     }
 
-                    // Any occurrence of a candidate in `Use(Copy(c))` where the assignment
-                    // target is also a same-typed candidate counts only as a temp->target move
-                    // handled above; every other operand/place use disqualifies it.
-                    let handled_move = copy_src.is_some_and(|src| {
-                        candidates.contains_key(target)
-                            && candidates
-                                .get(&src)
-                                .is_some_and(|(src_ty, _)| *src_ty == candidates[target].0)
-                            && temp_sources.contains_key(&src)
-                    });
-                    if !handled_move {
+                    if !valid_move_edge {
                         let mut mentions = Vec::new();
                         collect_rvalue_operand_locals(program, value, &mut mentions);
                         for m in mentions {
                             if candidates.contains_key(&m) {
-                                escaped.insert(m);
-                                invalid_temp.insert(m);
+                                rejected.insert(m);
                             }
                         }
-                    } else if let Some(src) = copy_src
-                        && *target == src
-                    {
-                        escaped.insert(src);
-                        invalid_temp.insert(src);
                     }
 
-                    // Temporaries acting as pure constructor sources must never even be projected.
                     if let Rvalue::Load(place_id) = value
                         && let Some(place) = program.place(*place_id)
+                        && candidates.contains_key(&place.root)
+                        && program.place_projections(place).is_empty()
                     {
-                        if temp_sources.contains_key(&place.root) {
-                            invalid_temp.insert(place.root);
-                        }
-                        if candidates.contains_key(&place.root)
-                            && program.place_projections(place).is_empty()
-                        {
-                            escaped.insert(place.root);
-                        }
+                        rejected.insert(place.root);
                     }
                 }
                 InstructionKind::Store { place, value } => {
                     if let Some(id) = operand_local(value)
                         && candidates.contains_key(&id)
                     {
-                        escaped.insert(id);
-                        invalid_temp.insert(id);
+                        rejected.insert(id);
                     }
-                    if let Some(p) = program.place(*place) {
-                        if temp_sources.contains_key(&p.root) {
-                            invalid_temp.insert(p.root);
-                        }
+                    if program.place(*place).is_some() {
                         for &cand in candidates.keys() {
                             if place_escapes_or_reads_whole_local(program, *place, cand) {
-                                escaped.insert(cand);
-                                invalid_temp.insert(cand);
+                                rejected.insert(cand);
                             }
                         }
                     }
@@ -341,40 +312,40 @@ fn select_stack_locals(
         }
         let term_op = match &block.terminator {
             Terminator::Branch { condition, .. } => Some(condition),
-            Terminator::SwitchEnum { subject, .. } => Some(subject),
             Terminator::Return(Some(op)) => Some(op),
-            Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => None,
+            // `SwitchEnum` only reads the tag word from the pointer; it never leaks it.
+            Terminator::SwitchEnum { .. }
+            | Terminator::Goto(_)
+            | Terminator::Return(None)
+            | Terminator::Unreachable => None,
         };
         if let Some(op) = term_op
             && let Some(id) = operand_local(op)
             && candidates.contains_key(&id)
         {
-            escaped.insert(id);
-            invalid_temp.insert(id);
+            rejected.insert(id);
         }
     }
 
-    // Iterate to fixed point: a user local is rejected if any of its temp sources is invalid,
-    // and a temp source is invalid if any of its destination locals was rejected/escaped.
-    let mut rejected: BTreeSet<MirLocalId> = escaped.clone();
+    // Any candidate never initialized by a direct constructor or candidate copy cannot live on stack.
+    for &local in candidates.keys() {
+        if !has_init.contains(&local) {
+            rejected.insert(local);
+        }
+    }
+
+    // Propagate rejection bidirectionally along `target = Use(Copy(src))` move edges so that
+    // stack-allocated buffers never alias or flow into heap-allocated locals or vice versa.
     loop {
         let mut changed = false;
-        for (&local, deps) in &user_deps {
-            if !rejected.contains(&local)
-                && deps
-                    .iter()
-                    .any(|src| invalid_temp.contains(src) || rejected.contains(src))
-            {
-                rejected.insert(local);
+        for &(src, dst) in &copy_edges {
+            let src_bad = rejected.contains(&src);
+            let dst_bad = rejected.contains(&dst);
+            if src_bad && !dst_bad {
+                rejected.insert(dst);
                 changed = true;
-            }
-        }
-        for (&tmp, dsts) in &temp_sources {
-            if !invalid_temp.contains(&tmp)
-                && (dsts.is_empty() || dsts.iter().any(|dst| rejected.contains(dst)))
-            {
-                invalid_temp.insert(tmp);
-                rejected.insert(tmp);
+            } else if dst_bad && !src_bad {
+                rejected.insert(src);
                 changed = true;
             }
         }
@@ -386,14 +357,6 @@ fn select_stack_locals(
     candidates
         .keys()
         .copied()
-        .filter(|local| {
-            let is_valid_temp = temp_sources.get(local).is_some_and(|dsts| {
-                !dsts.is_empty() && !invalid_temp.contains(local) && !rejected.contains(local)
-            });
-            let is_valid_dest = !temp_sources.contains_key(local)
-                && !rejected.contains(local)
-                && (has_direct_construct.contains(local) || user_deps.contains_key(local));
-            is_valid_temp || is_valid_dest
-        })
+        .filter(|local| !rejected.contains(local))
         .collect()
 }

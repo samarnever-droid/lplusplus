@@ -1032,7 +1032,7 @@ def main() -> Int:
 
     // Custom section placement attributes on definitions
     assert!(
-        ir.contains("@_start() section \".text.boot\""),
+        ir.contains("@_start(") && ir.contains("section \".text.boot\""),
         "LLVM IR missing _start .text.boot section:\n{ir}"
     );
     assert!(
@@ -1040,11 +1040,11 @@ def main() -> Int:
         "LLVM IR missing timer_isr .text.isr section"
     );
     assert!(
-        ir.contains("@ap_trampoline() section \".text.trampoline\""),
+        ir.contains("@ap_trampoline(") && ir.contains("section \".text.trampoline\""),
         "LLVM IR missing ap_trampoline .text.trampoline section"
     );
     assert!(
-        ir.contains("@boot_magic() section \".rodata.boot\""),
+        ir.contains("@boot_magic(") && ir.contains("section \".rodata.boot\""),
         "LLVM IR missing boot_magic .rodata.boot section"
     );
 

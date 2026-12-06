@@ -318,15 +318,15 @@ def main() -> Int:
     let (module, _) = compile_wasm_checked(src, "wasm_name_section");
     let mut found_fn_names = BTreeMap::new();
     for payload in wasmparser::Parser::new(0).parse_all(&module.object) {
-        if let wasmparser::Payload::CustomSection(custom) = payload.expect("valid wasm") {
-            if let wasmparser::KnownCustom::Name(reader) = custom.as_known() {
-                for subsection in reader {
-                    let sub = subsection.expect("valid name subsection (idx before name)");
-                    if let wasmparser::Name::Function(map) = sub {
-                        for entry in map {
-                            let naming = entry.expect("valid function naming entry");
-                            found_fn_names.insert(naming.index, naming.name.to_string());
-                        }
+        if let wasmparser::Payload::CustomSection(custom) = payload.expect("valid wasm")
+            && let wasmparser::KnownCustom::Name(reader) = custom.as_known()
+        {
+            for subsection in reader {
+                let sub = subsection.expect("valid name subsection (idx before name)");
+                if let wasmparser::Name::Function(map) = sub {
+                    for entry in map {
+                        let naming = entry.expect("valid function naming entry");
+                        found_fn_names.insert(naming.index, naming.name.to_string());
                     }
                 }
             }

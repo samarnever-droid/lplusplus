@@ -116,10 +116,12 @@ fn pe_image_is_well_formed() {
     let obj = write_input(&dir, "in.obj", &minimal_object(BinaryFormat::Coff));
     let out = dir.join("out.exe");
 
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Pe);
-    opts.machine = Some(Machine::X86_64);
-    opts.subsystem = Some(PeSubsystem::Console);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Pe),
+        machine: Some(Machine::X86_64),
+        subsystem: Some(PeSubsystem::Console),
+        ..Default::default()
+    };
 
     let report = link_typed(&[obj], &out, &opts).expect("PE link must succeed");
     assert_eq!(report.format, ResolvedFormat::Pe);
@@ -151,10 +153,12 @@ fn pe_import_populates_the_iat() {
     );
     let out = dir.join("out.exe");
 
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Pe);
-    opts.machine = Some(Machine::X86_64);
-    opts.subsystem = Some(PeSubsystem::Console);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Pe),
+        machine: Some(Machine::X86_64),
+        subsystem: Some(PeSubsystem::Console),
+        ..Default::default()
+    };
 
     link_typed(&[obj], &out, &opts).expect("PE link with import must succeed");
 
@@ -186,10 +190,12 @@ fn pe_objdump_agrees() {
     let dir = tmp_dir("pe_od");
     let obj = write_input(&dir, "in.obj", &minimal_object(BinaryFormat::Coff));
     let out = dir.join("out.exe");
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Pe);
-    opts.machine = Some(Machine::X86_64);
-    opts.subsystem = Some(PeSubsystem::Console);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Pe),
+        machine: Some(Machine::X86_64),
+        subsystem: Some(PeSubsystem::Console),
+        ..Default::default()
+    };
     link_typed(&[obj], &out, &opts).expect("PE link must succeed");
 
     match Command::new("objdump").arg("-f").arg(&out).output() {
@@ -217,9 +223,11 @@ fn macho_image_is_well_formed() {
     let obj = write_input(&dir, "in.o", &minimal_object(BinaryFormat::MachO));
     let out = dir.join("out.macho");
 
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Macho);
-    opts.machine = Some(Machine::X86_64);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Macho),
+        machine: Some(Machine::X86_64),
+        ..Default::default()
+    };
 
     let report = link_typed(&[obj], &out, &opts).expect("Mach-O link must succeed");
     assert_eq!(report.format, ResolvedFormat::Macho);
@@ -246,9 +254,11 @@ fn macho_import_binds_against_libsystem() {
     let obj = write_input(&dir, "in.o", &calling_object(BinaryFormat::MachO, "exit"));
     let out = dir.join("out.macho");
 
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Macho);
-    opts.machine = Some(Machine::X86_64);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Macho),
+        machine: Some(Machine::X86_64),
+        ..Default::default()
+    };
 
     link_typed(&[obj], &out, &opts).expect("Mach-O link with import must succeed");
 
@@ -273,9 +283,11 @@ fn malformed_input_is_a_clean_error_pe() {
     let dir = tmp_dir("pe_bad");
     let bad = write_input(&dir, "garbage.obj", b"not a real object file at all");
     let out = dir.join("out.exe");
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Pe);
-    opts.machine = Some(Machine::X86_64);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Pe),
+        machine: Some(Machine::X86_64),
+        ..Default::default()
+    };
     let err = link_typed(&[bad], &out, &opts).expect_err("garbage must fail, not panic");
     assert!(!err.message.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -286,9 +298,11 @@ fn malformed_input_is_a_clean_error_macho() {
     let dir = tmp_dir("mac_bad");
     let bad = write_input(&dir, "garbage.o", b"\x00\x01\x02\x03 still not an object");
     let out = dir.join("out.macho");
-    let mut opts = LinkOptions::default();
-    opts.format = Some(OutputFormat::Macho);
-    opts.machine = Some(Machine::X86_64);
+    let opts = LinkOptions {
+        format: Some(OutputFormat::Macho),
+        machine: Some(Machine::X86_64),
+        ..Default::default()
+    };
     let err = link_typed(&[bad], &out, &opts).expect_err("garbage must fail, not panic");
     assert!(!err.message.is_empty());
     let _ = std::fs::remove_dir_all(&dir);

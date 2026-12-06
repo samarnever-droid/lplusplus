@@ -21,6 +21,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sh64(
     name: u32,
     kind: u32,
@@ -130,8 +131,8 @@ fn hermetic_object_links_and_runs() {
     assert_eq!(sniff_format(&obj), "elf");
 
     let out = dir.join("exit42");
-    let report =
-        link_typed(&[obj.clone()], &out, &LinkOptions::default()).expect("link must succeed");
+    let report = link_typed(std::slice::from_ref(&obj), &out, &LinkOptions::default())
+        .expect("link must succeed");
     assert_eq!(report.format, ResolvedFormat::Elf);
     assert_eq!(report.object_count, 1);
     assert!(
@@ -157,8 +158,8 @@ fn link_is_deterministic() {
     let obj = x86_64_exit42_object(&dir);
     let a = dir.join("a.bin");
     let b = dir.join("b.bin");
-    link_typed(&[obj.clone()], &a, &LinkOptions::default()).unwrap();
-    link_typed(&[obj.clone()], &b, &LinkOptions::default()).unwrap();
+    link_typed(std::slice::from_ref(&obj), &a, &LinkOptions::default()).unwrap();
+    link_typed(std::slice::from_ref(&obj), &b, &LinkOptions::default()).unwrap();
     assert_eq!(
         std::fs::read(&a).unwrap(),
         std::fs::read(&b).unwrap(),
@@ -343,7 +344,7 @@ fn removed_symbol_survives_as_typed_error() {
     let ok_opts = LinkOptions::default();
     // Re-linking just the defined object still works.
     let out2 = dir.join("ok.bin");
-    link_typed(&[defined.clone()], &out2, &ok_opts).expect("defined object links");
+    link_typed(std::slice::from_ref(&defined), &out2, &ok_opts).expect("defined object links");
     assert_eq!(run_exit_code(&out2), 42);
 }
 

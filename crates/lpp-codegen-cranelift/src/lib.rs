@@ -193,21 +193,6 @@ const fn cranelift_opt_level(level: OptLevel) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod optimization_tests {
-    use super::{OptLevel, cranelift_opt_level};
-
-    #[test]
-    fn native_codegen_respects_o0_and_optimized_levels() {
-        assert_eq!(cranelift_opt_level(OptLevel::None), "none");
-        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3, OptLevel::O4] {
-            assert_eq!(cranelift_opt_level(level), "speed");
-        }
-        assert_eq!(cranelift_opt_level(OptLevel::Os), "speed_and_size");
-        assert_eq!(cranelift_opt_level(OptLevel::Oz), "speed_and_size");
-    }
-}
-
 /// The `BuiltinId`s of the 5C builtin subset (identity, not
 /// per-occurrence string matching). `assert_table_shape` at the top of
 /// every `compile_module` keeps each index in lockstep with the
@@ -230,4 +215,19 @@ fn assert_table_shape() {
         descriptor.name,
         descriptor.symbol,
     );
+}
+
+#[cfg(test)]
+mod optimization_tests {
+    use super::{OptLevel, cranelift_opt_level};
+
+    #[test]
+    fn native_codegen_respects_o0_and_optimized_levels() {
+        assert_eq!(cranelift_opt_level(OptLevel::None), "none");
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3, OptLevel::O4] {
+            assert_eq!(cranelift_opt_level(level), "speed");
+        }
+        assert_eq!(cranelift_opt_level(OptLevel::Os), "speed_and_size");
+        assert_eq!(cranelift_opt_level(OptLevel::Oz), "speed_and_size");
+    }
 }

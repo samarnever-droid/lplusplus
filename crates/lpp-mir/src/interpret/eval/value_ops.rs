@@ -103,7 +103,19 @@ impl Interpreter<'_> {
             (UnaryOperator::Not, RuntimeValue::Bool(value)) => Ok(RuntimeValue::Bool(!value)),
             (UnaryOperator::Not, RuntimeValue::Int(value)) => Ok(RuntimeValue::Bool(value == 0)),
             (UnaryOperator::Negate, RuntimeValue::Int(value)) => {
-                Ok(RuntimeValue::Int(value.wrapping_neg()))
+                if self.strict.check_arith_overflow {
+                    let Some(neg) = value.checked_neg() else {
+                        return Err(self.error(
+                            Some(function),
+                            Some(block),
+                            Some(origin),
+                            InterpreterErrorKind::IntegerOverflow,
+                        ));
+                    };
+                    Ok(RuntimeValue::Int(neg))
+                } else {
+                    Ok(RuntimeValue::Int(value.wrapping_neg()))
+                }
             }
             (UnaryOperator::Negate, RuntimeValue::FloatBits(value)) => {
                 Ok(RuntimeValue::FloatBits((-f64::from_bits(value)).to_bits()))
@@ -148,7 +160,12 @@ impl Interpreter<'_> {
         }
         let result = match (left, right) {
             (RuntimeValue::Int(left), RuntimeValue::Int(right)) => {
-                self.eval_integer(operator, left, right)
+                match self.eval_integer(operator, left, right) {
+                    Ok(val) => val,
+                    Err(kind) => {
+                        return Err(self.error(Some(function), Some(block), Some(origin), kind));
+                    }
+                }
             }
             (RuntimeValue::FloatBits(left), RuntimeValue::FloatBits(right)) => {
                 self.eval_float(operator, f64::from_bits(left), f64::from_bits(right))
@@ -362,15 +379,48 @@ impl Interpreter<'_> {
         operator: BinaryOperator,
         left: i64,
         right: i64,
-    ) -> Option<RuntimeValue> {
-        match operator {
-            BinaryOperator::Add => Some(RuntimeValue::Int(left.wrapping_add(right))),
-            BinaryOperator::Subtract => Some(RuntimeValue::Int(left.wrapping_sub(right))),
-            BinaryOperator::Multiply => Some(RuntimeValue::Int(left.wrapping_mul(right))),
+    ) -> Result<Option<RuntimeValue>, InterpreterErrorKind> {
+        Ok(match operator {
+            BinaryOperator::Add => {
+                if self.strict.check_arith_overflow {
+                    Some(RuntimeValue::Int(
+                        left.checked_add(right)
+                            .ok_or(InterpreterErrorKind::IntegerOverflow)?,
+                    ))
+                } else {
+                    Some(RuntimeValue::Int(left.wrapping_add(right)))
+                }
+            }
+            BinaryOperator::Subtract => {
+                if self.strict.check_arith_overflow {
+                    Some(RuntimeValue::Int(
+                        left.checked_sub(right)
+                            .ok_or(InterpreterErrorKind::IntegerOverflow)?,
+                    ))
+                } else {
+                    Some(RuntimeValue::Int(left.wrapping_sub(right)))
+                }
+            }
+            BinaryOperator::Multiply => {
+                if self.strict.check_arith_overflow {
+                    Some(RuntimeValue::Int(
+                        left.checked_mul(right)
+                            .ok_or(InterpreterErrorKind::IntegerOverflow)?,
+                    ))
+                } else {
+                    Some(RuntimeValue::Int(left.wrapping_mul(right)))
+                }
+            }
             BinaryOperator::Divide if right != 0 => {
+                if self.strict.check_div_overflow && left == i64::MIN && right == -1 {
+                    return Err(InterpreterErrorKind::IntegerOverflow);
+                }
                 Some(RuntimeValue::Int(left.wrapping_div(right)))
             }
             BinaryOperator::Modulo if right != 0 => {
+                if self.strict.check_div_overflow && left == i64::MIN && right == -1 {
+                    return Err(InterpreterErrorKind::IntegerOverflow);
+                }
                 Some(RuntimeValue::Int(left.wrapping_rem(right)))
             }
             BinaryOperator::Power => {
@@ -382,10 +432,22 @@ impl Interpreter<'_> {
                     let mut exp = right as u64;
                     while exp > 0 {
                         if (exp & 1) != 0 {
-                            res = res.wrapping_mul(base);
+                            res = if self.strict.check_arith_overflow {
+                                res.checked_mul(base)
+                                    .ok_or(InterpreterErrorKind::IntegerOverflow)?
+                            } else {
+                                res.wrapping_mul(base)
+                            };
                         }
-                        base = base.wrapping_mul(base);
                         exp >>= 1;
+                        if exp > 0 {
+                            base = if self.strict.check_arith_overflow {
+                                base.checked_mul(base)
+                                    .ok_or(InterpreterErrorKind::IntegerOverflow)?
+                            } else {
+                                base.wrapping_mul(base)
+                            };
+                        }
                     }
                     Some(RuntimeValue::Int(res))
                 }
@@ -393,8 +455,18 @@ impl Interpreter<'_> {
             BinaryOperator::BitAnd => Some(RuntimeValue::Int(left & right)),
             BinaryOperator::BitOr => Some(RuntimeValue::Int(left | right)),
             BinaryOperator::BitXor => Some(RuntimeValue::Int(left ^ right)),
-            BinaryOperator::ShiftLeft => Some(RuntimeValue::Int(left.wrapping_shl(right as u32))),
-            BinaryOperator::ShiftRight => Some(RuntimeValue::Int(left.wrapping_shr(right as u32))),
+            BinaryOperator::ShiftLeft => {
+                if self.strict.check_shift_overflow && !(0..64).contains(&right) {
+                    return Err(InterpreterErrorKind::ShiftOverflow { shift: right });
+                }
+                Some(RuntimeValue::Int(left.wrapping_shl(right as u32)))
+            }
+            BinaryOperator::ShiftRight => {
+                if self.strict.check_shift_overflow && !(0..64).contains(&right) {
+                    return Err(InterpreterErrorKind::ShiftOverflow { shift: right });
+                }
+                Some(RuntimeValue::Int(left.wrapping_shr(right as u32)))
+            }
             BinaryOperator::Equal => Some(RuntimeValue::Bool(left == right)),
             BinaryOperator::NotEqual => Some(RuntimeValue::Bool(left != right)),
             BinaryOperator::Less => Some(RuntimeValue::Bool(left < right)),
@@ -402,7 +474,7 @@ impl Interpreter<'_> {
             BinaryOperator::LessEqual => Some(RuntimeValue::Bool(left <= right)),
             BinaryOperator::GreaterEqual => Some(RuntimeValue::Bool(left >= right)),
             _ => None,
-        }
+        })
     }
 
     pub(super) fn eval_char(

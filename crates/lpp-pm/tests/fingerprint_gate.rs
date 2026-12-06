@@ -175,8 +175,10 @@ fn store_round_trips_and_prunes_removed_members() {
 
 #[test]
 fn store_file_parses_and_serializes() {
-    let mut f = FingerprintStoreFile::default();
-    f.version = 1;
+    let mut f = FingerprintStoreFile {
+        version: 1,
+        ..Default::default()
+    };
     f.entries.insert(
         "x|host".to_string(),
         lpp_pm::fingerprint::FingerprintEntry {

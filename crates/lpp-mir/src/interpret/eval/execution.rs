@@ -325,6 +325,7 @@ impl Interpreter<'_> {
                             }
                         }
                     }
+                    self.memory.pop_stack_frame(depth);
                     return Ok(value);
                 }
                 Terminator::Unreachable => {
@@ -609,12 +610,153 @@ impl Interpreter<'_> {
                     )),
                 }
             }
-            Rvalue::ExternalCall { .. } => Err(self.error(
-                Some(function),
-                Some(block),
-                Some(origin),
-                InterpreterErrorKind::UnsupportedExternalCall,
-            )),
+            Rvalue::ExternalCall {
+                function: ext_id,
+                arguments,
+            } => {
+                let ext_name = self
+                    .program
+                    .external_function(ext_id)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("");
+                if matches!(
+                    ext_name,
+                    "malloc"
+                        | "calloc"
+                        | "realloc"
+                        | "free"
+                        | "memcpy"
+                        | "memmove"
+                        | "memset"
+                        | "memcmp"
+                        | "strlen"
+                        | "abs"
+                        | "labs"
+                ) {
+                    let arg_vals = self.eval_operands(function, block, origin, arguments, frame)?;
+                    let arg_int = |idx: usize| -> i64 {
+                        match arg_vals.get(idx) {
+                            Some(RuntimeValue::Int(v)) => *v,
+                            _ => 0,
+                        }
+                    };
+                    let map_mem_err = |kind: InterpreterErrorKind| InterpreterError {
+                        function: Some(function),
+                        block: Some(block),
+                        origin: Some(origin),
+                        kind,
+                    };
+                    match ext_name {
+                        "malloc" => {
+                            let sz = usize::try_from(arg_int(0)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative malloc size",
+                                ))
+                            })?;
+                            let ptr = self.memory.alloc_heap(sz, false).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(ptr))
+                        }
+                        "calloc" => {
+                            let n = usize::try_from(arg_int(0)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative calloc count",
+                                ))
+                            })?;
+                            let sz = usize::try_from(arg_int(1)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative calloc size",
+                                ))
+                            })?;
+                            let total = n.checked_mul(sz).ok_or_else(|| {
+                                map_mem_err(InterpreterErrorKind::IntegerOverflow)
+                            })?;
+                            let ptr = self.memory.alloc_heap(total, true).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(ptr))
+                        }
+                        "realloc" => {
+                            let ptr = arg_int(0) as u64;
+                            let sz = usize::try_from(arg_int(1)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative realloc size",
+                                ))
+                            })?;
+                            let new_ptr = self.memory.realloc_heap(ptr, sz).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(new_ptr))
+                        }
+                        "free" => {
+                            self.memory
+                                .free_heap(arg_int(0) as u64)
+                                .map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Void)
+                        }
+                        "memcpy" => {
+                            let dst = arg_int(0) as u64;
+                            let src = arg_int(1) as u64;
+                            let n = usize::try_from(arg_int(2)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative memcpy size",
+                                ))
+                            })?;
+                            self.memory
+                                .memcpy(dst, src, n, false)
+                                .map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(dst as i64))
+                        }
+                        "memmove" => {
+                            let dst = arg_int(0) as u64;
+                            let src = arg_int(1) as u64;
+                            let n = usize::try_from(arg_int(2)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative memmove size",
+                                ))
+                            })?;
+                            self.memory.memcpy(dst, src, n, true).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(dst as i64))
+                        }
+                        "memset" => {
+                            let dst = arg_int(0) as u64;
+                            let val = arg_int(1) as u8;
+                            let n = usize::try_from(arg_int(2)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative memset size",
+                                ))
+                            })?;
+                            self.memory.memset(dst, val, n).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(dst as i64))
+                        }
+                        "memcmp" => {
+                            let a = arg_int(0) as u64;
+                            let b = arg_int(1) as u64;
+                            let n = usize::try_from(arg_int(2)).map_err(|_| {
+                                map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "negative memcmp size",
+                                ))
+                            })?;
+                            let cmp = self.memory.memcmp(a, b, n).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(i64::from(cmp)))
+                        }
+                        "strlen" => {
+                            let len = self.memory.strlen(arg_int(0) as u64).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(len as i64))
+                        }
+                        "abs" | "labs" => {
+                            let x = arg_int(0);
+                            if self.strict.check_arith_overflow && x == i64::MIN {
+                                return Err(map_mem_err(InterpreterErrorKind::IntegerOverflow));
+                            }
+                            Ok(RuntimeValue::Int(x.wrapping_abs()))
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    Err(self.error(
+                        Some(function),
+                        Some(block),
+                        Some(origin),
+                        InterpreterErrorKind::UnsupportedExternalCall,
+                    ))
+                }
+            }
             Rvalue::Builtin { builtin, arguments } => {
                 // The builtin half of the call contract: value arguments
                 // that a builtin stores move; receivers and indices are
@@ -681,6 +823,18 @@ impl Interpreter<'_> {
                         ) =>
                     {
                         let f = f64::from_bits(bits);
+                        if self.strict.check_value_validity
+                            && (!f.is_finite()
+                                || f < (i64::MIN as f64)
+                                || f >= 9223372036854775808.0)
+                        {
+                            return Err(self.error(
+                                Some(function),
+                                Some(block),
+                                Some(origin),
+                                InterpreterErrorKind::InvalidFloatToIntCast,
+                            ));
+                        }
                         Ok(RuntimeValue::Int(f as i64))
                     }
                     (RuntimeValue::Int(v), TypeKind::Primitive(PrimitiveType::Bool)) => {
@@ -689,7 +843,19 @@ impl Interpreter<'_> {
                     (RuntimeValue::Bool(b), _) => Ok(RuntimeValue::Int(i64::from(b))),
                     (RuntimeValue::Char(c), _) => Ok(RuntimeValue::Int(i64::from(c as u32))),
                     (RuntimeValue::Int(v), TypeKind::Primitive(PrimitiveType::Char)) => {
-                        Ok(RuntimeValue::Char(char::from_u32(v as u32).unwrap_or('\0')))
+                        if self.strict.check_value_validity {
+                            let Some(code) = u32::try_from(v).ok().and_then(char::from_u32) else {
+                                return Err(self.error(
+                                    Some(function),
+                                    Some(block),
+                                    Some(origin),
+                                    InterpreterErrorKind::InvalidCharValue { codepoint: v },
+                                ));
+                            };
+                            Ok(RuntimeValue::Char(code))
+                        } else {
+                            Ok(RuntimeValue::Char(char::from_u32(v as u32).unwrap_or('\0')))
+                        }
                     }
                     (other, _) => Ok(other),
                 }
@@ -699,72 +865,447 @@ impl Interpreter<'_> {
                 type_argument,
                 arguments,
             } => {
+                use crate::KernelIntrinsic as KI;
                 let arg_vals = self.eval_operands(function, block, origin, arguments, frame)?;
-                match intrinsic {
-                    crate::KernelIntrinsic::SizeOf | crate::KernelIntrinsic::AlignOf => {
-                        let (sz, al) =
-                            type_argument.map_or((8_i64, 8_i64), |ty| match self.types.kind(ty) {
-                                TypeKind::Primitive(
-                                    PrimitiveType::Bool | PrimitiveType::U8 | PrimitiveType::I8,
-                                ) => (1, 1),
-                                TypeKind::Primitive(PrimitiveType::U16 | PrimitiveType::I16) => {
-                                    (2, 2)
-                                }
-                                TypeKind::Primitive(
-                                    PrimitiveType::U32 | PrimitiveType::I32 | PrimitiveType::Char,
-                                ) => (4, 4),
-                                _ => (8, 8),
-                            });
-                        Ok(RuntimeValue::Int(
-                            if intrinsic == crate::KernelIntrinsic::SizeOf {
-                                sz
-                            } else {
-                                al
-                            },
-                        ))
+                let arg_int = |idx: usize| -> i64 {
+                    match arg_vals.get(idx) {
+                        Some(RuntimeValue::Int(v)) => *v,
+                        Some(RuntimeValue::Bool(b)) => i64::from(*b),
+                        Some(RuntimeValue::Char(c)) => i64::from(*c as u32),
+                        _ => 0,
                     }
-                    crate::KernelIntrinsic::PtrNull => Ok(RuntimeValue::Int(0)),
-                    crate::KernelIntrinsic::PtrIsNull => {
+                };
+                let arg_f64 = |idx: usize| -> f64 {
+                    match arg_vals.get(idx) {
+                        Some(RuntimeValue::FloatBits(bits)) => f64::from_bits(*bits),
+                        _ => 0.0,
+                    }
+                };
+                let map_mem_err = |kind: InterpreterErrorKind| InterpreterError {
+                    function: Some(function),
+                    block: Some(block),
+                    origin: Some(origin),
+                    kind,
+                };
+                match intrinsic {
+                    KI::SizeOf | KI::AlignOf => {
+                        let (sz, al) = type_argument.map_or((8_i64, 8_i64), |ty| {
+                            let (s, a) = static_type_size_align(self.program, self.types, ty);
+                            (i64::from(s), i64::from(a))
+                        });
+                        Ok(RuntimeValue::Int(if intrinsic == KI::SizeOf {
+                            sz
+                        } else {
+                            al
+                        }))
+                    }
+                    KI::PtrNull => Ok(RuntimeValue::Int(0)),
+                    KI::PtrIsNull => {
                         let is_null = matches!(arg_vals.first(), Some(RuntimeValue::Int(0)));
                         Ok(RuntimeValue::Bool(is_null))
                     }
-                    crate::KernelIntrinsic::PtrAdd => {
-                        let base = match arg_vals.first() {
-                            Some(RuntimeValue::Int(v)) => *v,
-                            _ => 0,
-                        };
-                        let off = match arg_vals.get(1) {
-                            Some(RuntimeValue::Int(v)) => *v,
-                            _ => 0,
-                        };
-                        Ok(RuntimeValue::Int(base.wrapping_add(off)))
+                    KI::PtrOffset => {
+                        let base = arg_int(0) as u64;
+                        let count = arg_int(1);
+                        let elem_size = type_argument.map_or(1_i64, |ty| {
+                            i64::from(static_type_size_align(self.program, self.types, ty).0)
+                        });
+                        let byte_delta = count
+                            .checked_mul(elem_size)
+                            .ok_or_else(|| map_mem_err(InterpreterErrorKind::IntegerOverflow))?;
+                        if self.strict.miri_memory {
+                            let next = self
+                                .memory
+                                .offset_ptr(base, byte_delta)
+                                .map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(next as i64))
+                        } else {
+                            Ok(RuntimeValue::Int((base as i64).wrapping_add(byte_delta)))
+                        }
                     }
-                    crate::KernelIntrinsic::MemoryBarrier => Ok(RuntimeValue::Void),
-                    crate::KernelIntrinsic::SetNew
-                    | crate::KernelIntrinsic::SetAdd
-                    | crate::KernelIntrinsic::SetHas
-                    | crate::KernelIntrinsic::SetRemove
-                    | crate::KernelIntrinsic::SetAddStr
-                    | crate::KernelIntrinsic::SetHasStr
-                    | crate::KernelIntrinsic::SetRemoveStr
-                    | crate::KernelIntrinsic::SetLen
-                    | crate::KernelIntrinsic::SetClear
-                    | crate::KernelIntrinsic::SetFree
-                    | crate::KernelIntrinsic::SetUnion
-                    | crate::KernelIntrinsic::SetIntersect
-                    | crate::KernelIntrinsic::DequeNew
-                    | crate::KernelIntrinsic::DequePushBack
-                    | crate::KernelIntrinsic::DequePushFront
-                    | crate::KernelIntrinsic::DequePopBack
-                    | crate::KernelIntrinsic::DequePopFront
-                    | crate::KernelIntrinsic::DequePeekFront
-                    | crate::KernelIntrinsic::DequePeekBack
-                    | crate::KernelIntrinsic::DequeGet
-                    | crate::KernelIntrinsic::DequeLen
-                    | crate::KernelIntrinsic::DequeClear
-                    | crate::KernelIntrinsic::DequeFree => {
-                        self.eval_collection_intrinsic(intrinsic, &arg_vals)
+                    KI::PtrAdd => {
+                        let base = arg_int(0) as u64;
+                        let off = arg_int(1);
+                        if self.strict.miri_memory {
+                            let next = self.memory.offset_ptr(base, off).map_err(map_mem_err)?;
+                            Ok(RuntimeValue::Int(next as i64))
+                        } else {
+                            Ok(RuntimeValue::Int((base as i64).wrapping_add(off)))
+                        }
                     }
+                    KI::PtrRead => {
+                        let addr = arg_int(0) as u64;
+                        let read_ty = type_argument.or(produced);
+                        let (width, align, signed, is_float, is_bool, is_char) =
+                            read_ty.map_or((8usize, 8usize, true, false, false, false), |ty| {
+                                match self.types.kind(ty) {
+                                    TypeKind::Primitive(PrimitiveType::Bool) => {
+                                        (1, 1, false, false, true, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::U8) => {
+                                        (1, 1, false, false, false, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::I8) => {
+                                        (1, 1, true, false, false, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::U16) => {
+                                        (2, 2, false, false, false, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::I16) => {
+                                        (2, 2, true, false, false, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::U32) => {
+                                        (4, 4, false, false, false, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::I32) => {
+                                        (4, 4, true, false, false, false)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::Char) => {
+                                        (4, 4, false, false, false, true)
+                                    }
+                                    TypeKind::Primitive(PrimitiveType::Float) => {
+                                        (8, 8, false, true, false, false)
+                                    }
+                                    _ => (8, 8, true, false, false, false),
+                                }
+                            });
+                        let check_align = if self.strict.miri_memory { align } else { 1 };
+                        let raw = self
+                            .memory
+                            .read_scalar_le(addr, width, check_align, signed)
+                            .map_err(map_mem_err)?;
+                        if is_float {
+                            Ok(RuntimeValue::FloatBits(raw as u64))
+                        } else if is_bool {
+                            if self.strict.check_value_validity && raw != 0 && raw != 1 {
+                                return Err(map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                    "invalid boolean byte representation in memory",
+                                )));
+                            }
+                            Ok(RuntimeValue::Bool(raw != 0))
+                        } else if is_char {
+                            let ch = u32::try_from(raw).ok().and_then(char::from_u32);
+                            match ch {
+                                Some(c) => Ok(RuntimeValue::Char(c)),
+                                None if self.strict.check_value_validity => {
+                                    Err(map_mem_err(InterpreterErrorKind::InvalidCharValue {
+                                        codepoint: raw,
+                                    }))
+                                }
+                                None => Ok(RuntimeValue::Char('\0')),
+                            }
+                        } else {
+                            Ok(RuntimeValue::Int(raw))
+                        }
+                    }
+                    KI::PtrWrite => {
+                        let addr = arg_int(0) as u64;
+                        let write_ty = type_argument;
+                        let (width, align) = write_ty.map_or((8usize, 8usize), |ty| {
+                            let (s, a) = type_size_align_primitive(self.types, ty);
+                            (s as usize, a as usize)
+                        });
+                        let check_align = if self.strict.miri_memory { align } else { 1 };
+                        let raw = match arg_vals.get(1) {
+                            Some(RuntimeValue::FloatBits(bits)) => *bits as i64,
+                            _ => arg_int(1),
+                        };
+                        self.memory
+                            .write_scalar_le(addr, width, check_align, raw)
+                            .map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Void)
+                    }
+                    KI::MmioRead8 | KI::MmioRead16 | KI::MmioRead32 | KI::MmioRead64 => {
+                        let addr = arg_int(0) as u64;
+                        let width = match intrinsic {
+                            KI::MmioRead8 => 1,
+                            KI::MmioRead16 => 2,
+                            KI::MmioRead32 => 4,
+                            _ => 8,
+                        };
+                        let align = if self.strict.miri_memory { width } else { 1 };
+                        let val = self
+                            .memory
+                            .read_scalar_le(addr, width, align, false)
+                            .map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Int(val))
+                    }
+                    KI::MmioWrite8 | KI::MmioWrite16 | KI::MmioWrite32 | KI::MmioWrite64 => {
+                        let addr = arg_int(0) as u64;
+                        let width = match intrinsic {
+                            KI::MmioWrite8 => 1,
+                            KI::MmioWrite16 => 2,
+                            KI::MmioWrite32 => 4,
+                            _ => 8,
+                        };
+                        let align = if self.strict.miri_memory { width } else { 1 };
+                        self.memory
+                            .write_scalar_le(addr, width, align, arg_int(1))
+                            .map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Void)
+                    }
+                    KI::StackAlloc => {
+                        let size = usize::try_from(arg_int(0)).map_err(|_| {
+                            map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                "negative stack_alloc size",
+                            ))
+                        })?;
+                        let ptr = self.memory.alloc_stack(size, depth).map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Int(ptr))
+                    }
+                    KI::StaticZeroBuf => {
+                        let id = arg_int(0);
+                        let size = usize::try_from(arg_int(1)).map_err(|_| {
+                            map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                "negative static_zero_buf size",
+                            ))
+                        })?;
+                        let ptr = self.memory.static_zero_buf(id, size).map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Int(ptr))
+                    }
+                    KI::MemcpyRaw => {
+                        let dst = arg_int(0) as u64;
+                        let src = arg_int(1) as u64;
+                        let len = usize::try_from(arg_int(2)).map_err(|_| {
+                            map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                "negative memcpy_raw length",
+                            ))
+                        })?;
+                        self.memory
+                            .memcpy(dst, src, len, false)
+                            .map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Void)
+                    }
+                    KI::MemmoveRaw => {
+                        let dst = arg_int(0) as u64;
+                        let src = arg_int(1) as u64;
+                        let len = usize::try_from(arg_int(2)).map_err(|_| {
+                            map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                "negative memmove_raw length",
+                            ))
+                        })?;
+                        self.memory
+                            .memcpy(dst, src, len, true)
+                            .map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Void)
+                    }
+                    KI::MemsetRaw => {
+                        let dst = arg_int(0) as u64;
+                        let byte = arg_int(1) as u8;
+                        let len = usize::try_from(arg_int(2)).map_err(|_| {
+                            map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                "negative memset_raw length",
+                            ))
+                        })?;
+                        self.memory.memset(dst, byte, len).map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Void)
+                    }
+                    KI::MemcmpRaw => {
+                        let a = arg_int(0) as u64;
+                        let b = arg_int(1) as u64;
+                        let len = usize::try_from(arg_int(2)).map_err(|_| {
+                            map_mem_err(InterpreterErrorKind::UndefinedBehavior(
+                                "negative memcmp_raw length",
+                            ))
+                        })?;
+                        let cmp = self.memory.memcmp(a, b, len).map_err(map_mem_err)?;
+                        Ok(RuntimeValue::Int(i64::from(cmp)))
+                    }
+                    KI::BitcastI64F64 => Ok(RuntimeValue::FloatBits(arg_int(0) as u64)),
+                    KI::BitcastF64I64 => Ok(RuntimeValue::Int(arg_f64(0).to_bits() as i64)),
+                    KI::F32BitsToF64 => {
+                        let f = f32::from_bits(arg_int(0) as u32);
+                        Ok(RuntimeValue::FloatBits(f64::from(f).to_bits()))
+                    }
+                    KI::F64ToF32Bits => {
+                        let f = arg_f64(0) as f32;
+                        Ok(RuntimeValue::Int(i64::from(f.to_bits())))
+                    }
+                    KI::Ctlz64 => Ok(RuntimeValue::Int(i64::from(
+                        (arg_int(0) as u64).leading_zeros(),
+                    ))),
+                    KI::Cttz64 => Ok(RuntimeValue::Int(i64::from(
+                        (arg_int(0) as u64).trailing_zeros(),
+                    ))),
+                    KI::Ctpop64 => Ok(RuntimeValue::Int(i64::from(
+                        (arg_int(0) as u64).count_ones(),
+                    ))),
+                    KI::Bswap16Raw => Ok(RuntimeValue::Int(i64::from(
+                        (arg_int(0) as u16).swap_bytes(),
+                    ))),
+                    KI::Bswap32Raw => Ok(RuntimeValue::Int(i64::from(
+                        (arg_int(0) as u32).swap_bytes(),
+                    ))),
+                    KI::Bswap64Raw => {
+                        Ok(RuntimeValue::Int((arg_int(0) as u64).swap_bytes() as i64))
+                    }
+                    KI::Fshl32Raw => {
+                        let a = arg_int(0) as u32;
+                        let b = arg_int(1) as u32;
+                        let c = (arg_int(2) as u32) & 31;
+                        let res = if c == 0 {
+                            a
+                        } else {
+                            (a << c) | (b >> (32 - c))
+                        };
+                        Ok(RuntimeValue::Int(i64::from(res)))
+                    }
+                    KI::Fshr32Raw => {
+                        let a = arg_int(0) as u32;
+                        let b = arg_int(1) as u32;
+                        let c = (arg_int(2) as u32) & 31;
+                        let res = if c == 0 {
+                            b
+                        } else {
+                            (a << (32 - c)) | (b >> c)
+                        };
+                        Ok(RuntimeValue::Int(i64::from(res)))
+                    }
+                    KI::Fshl64Raw => {
+                        let a = arg_int(0) as u64;
+                        let b = arg_int(1) as u64;
+                        let c = (arg_int(2) as u32) & 63;
+                        let res = if c == 0 {
+                            a
+                        } else {
+                            (a << c) | (b >> (64 - c))
+                        };
+                        Ok(RuntimeValue::Int(res as i64))
+                    }
+                    KI::Fshr64Raw => {
+                        let a = arg_int(0) as u64;
+                        let b = arg_int(1) as u64;
+                        let c = (arg_int(2) as u32) & 63;
+                        let res = if c == 0 {
+                            b
+                        } else {
+                            (a << (64 - c)) | (b >> c)
+                        };
+                        Ok(RuntimeValue::Int(res as i64))
+                    }
+                    KI::Smin64 => Ok(RuntimeValue::Int(arg_int(0).min(arg_int(1)))),
+                    KI::Smax64 => Ok(RuntimeValue::Int(arg_int(0).max(arg_int(1)))),
+                    KI::Umin64 => Ok(RuntimeValue::Int(
+                        (arg_int(0) as u64).min(arg_int(1) as u64) as i64,
+                    )),
+                    KI::Umax64 => Ok(RuntimeValue::Int(
+                        (arg_int(0) as u64).max(arg_int(1) as u64) as i64,
+                    )),
+                    KI::Iabs64 => {
+                        let x = arg_int(0);
+                        if self.strict.check_arith_overflow && x == i64::MIN {
+                            return Err(map_mem_err(InterpreterErrorKind::IntegerOverflow));
+                        }
+                        Ok(RuntimeValue::Int(x.wrapping_abs()))
+                    }
+                    KI::UncheckedSdiv => {
+                        let a = arg_int(0);
+                        let b = arg_int(1);
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        if self.strict.check_div_overflow && a == i64::MIN && b == -1 {
+                            return Err(map_mem_err(InterpreterErrorKind::IntegerOverflow));
+                        }
+                        Ok(RuntimeValue::Int(a.wrapping_div(b)))
+                    }
+                    KI::UncheckedUdiv => {
+                        let a = arg_int(0) as u64;
+                        let b = arg_int(1) as u64;
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        Ok(RuntimeValue::Int((a / b) as i64))
+                    }
+                    KI::UncheckedSrem => {
+                        let a = arg_int(0);
+                        let b = arg_int(1);
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        if self.strict.check_div_overflow && a == i64::MIN && b == -1 {
+                            return Err(map_mem_err(InterpreterErrorKind::IntegerOverflow));
+                        }
+                        Ok(RuntimeValue::Int(a.wrapping_rem(b)))
+                    }
+                    KI::UncheckedUrem => {
+                        let a = arg_int(0) as u64;
+                        let b = arg_int(1) as u64;
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        Ok(RuntimeValue::Int((a % b) as i64))
+                    }
+                    KI::UncheckedSdiv32 => {
+                        let a = arg_int(0) as i32;
+                        let b = arg_int(1) as i32;
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        if self.strict.check_div_overflow && a == i32::MIN && b == -1 {
+                            return Err(map_mem_err(InterpreterErrorKind::IntegerOverflow));
+                        }
+                        Ok(RuntimeValue::Int(i64::from(a.wrapping_div(b))))
+                    }
+                    KI::UncheckedUdiv32 => {
+                        let a = arg_int(0) as u32;
+                        let b = arg_int(1) as u32;
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        Ok(RuntimeValue::Int(i64::from(a / b)))
+                    }
+                    KI::UncheckedSrem32 => {
+                        let a = arg_int(0) as i32;
+                        let b = arg_int(1) as i32;
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        if self.strict.check_div_overflow && a == i32::MIN && b == -1 {
+                            return Err(map_mem_err(InterpreterErrorKind::IntegerOverflow));
+                        }
+                        Ok(RuntimeValue::Int(i64::from(a.wrapping_rem(b))))
+                    }
+                    KI::UncheckedUrem32 => {
+                        let a = arg_int(0) as u32;
+                        let b = arg_int(1) as u32;
+                        if b == 0 {
+                            return Err(map_mem_err(InterpreterErrorKind::DivisionByZero));
+                        }
+                        Ok(RuntimeValue::Int(i64::from(a % b)))
+                    }
+                    KI::SqrtF64 => Ok(RuntimeValue::FloatBits(arg_f64(0).sqrt().to_bits())),
+                    KI::FloorF64 => Ok(RuntimeValue::FloatBits(arg_f64(0).floor().to_bits())),
+                    KI::CeilF64 => Ok(RuntimeValue::FloatBits(arg_f64(0).ceil().to_bits())),
+                    KI::FabsF64 => Ok(RuntimeValue::FloatBits(arg_f64(0).abs().to_bits())),
+                    KI::FmaF64 => Ok(RuntimeValue::FloatBits(
+                        arg_f64(0).mul_add(arg_f64(1), arg_f64(2)).to_bits(),
+                    )),
+                    KI::MemoryBarrier => Ok(RuntimeValue::Void),
+                    KI::SetNew
+                    | KI::SetAdd
+                    | KI::SetHas
+                    | KI::SetRemove
+                    | KI::SetAddStr
+                    | KI::SetHasStr
+                    | KI::SetRemoveStr
+                    | KI::SetLen
+                    | KI::SetClear
+                    | KI::SetFree
+                    | KI::SetUnion
+                    | KI::SetIntersect
+                    | KI::DequeNew
+                    | KI::DequePushBack
+                    | KI::DequePushFront
+                    | KI::DequePopBack
+                    | KI::DequePopFront
+                    | KI::DequePeekFront
+                    | KI::DequePeekBack
+                    | KI::DequeGet
+                    | KI::DequeLen
+                    | KI::DequeClear
+                    | KI::DequeFree => self
+                        .eval_collection_intrinsic(function, block, origin, intrinsic, &arg_vals),
                     _ => Err(self.error(
                         Some(function),
                         Some(block),
@@ -934,6 +1475,9 @@ impl Interpreter<'_> {
 
     fn eval_collection_intrinsic(
         &mut self,
+        function: MirFunctionId,
+        block: BasicBlockId,
+        origin: OriginId,
         intrinsic: crate::KernelIntrinsic,
         args: &[RuntimeValue],
     ) -> Result<RuntimeValue, InterpreterError> {
@@ -952,149 +1496,261 @@ impl Interpreter<'_> {
                 _ => None,
             }
         };
+        let map_col_err = |kind: InterpreterErrorKind| InterpreterError {
+            function: Some(function),
+            block: Some(block),
+            origin: Some(origin),
+            kind,
+        };
+        let strict = self.strict.check_collection_handles;
         use super::super::ExtSetKey;
         use crate::KernelIntrinsic as KI;
         Ok(match intrinsic {
             KI::SetNew => RuntimeValue::Int(self.ext_collections.alloc_set(Default::default())),
-            KI::SetAdd => RuntimeValue::Bool(
-                self.ext_collections
-                    .set_mut(arg_int(0))
-                    .is_some_and(|s| s.insert(ExtSetKey::Int(arg_int(1)))),
-            ),
-            KI::SetHas => RuntimeValue::Bool(
-                self.ext_collections
-                    .set(arg_int(0))
-                    .is_some_and(|s| s.contains(&ExtSetKey::Int(arg_int(1)))),
-            ),
-            KI::SetRemove => RuntimeValue::Bool(
-                self.ext_collections
-                    .set_mut(arg_int(0))
-                    .is_some_and(|s| s.remove(&ExtSetKey::Int(arg_int(1)))),
-            ),
+            KI::SetAdd => match self.ext_collections.check_set_mut(arg_int(0)) {
+                Ok(s) => RuntimeValue::Bool(s.insert(ExtSetKey::Int(arg_int(1)))),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Bool(false),
+            },
+            KI::SetHas => match self.ext_collections.check_set(arg_int(0)) {
+                Ok(s) => RuntimeValue::Bool(s.contains(&ExtSetKey::Int(arg_int(1)))),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Bool(false),
+            },
+            KI::SetRemove => match self.ext_collections.check_set_mut(arg_int(0)) {
+                Ok(s) => RuntimeValue::Bool(s.remove(&ExtSetKey::Int(arg_int(1)))),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Bool(false),
+            },
             KI::SetAddStr => {
-                let added = arg_str(1).is_some_and(|k| {
-                    self.ext_collections
-                        .set_mut(arg_int(0))
-                        .is_some_and(|s| s.insert(ExtSetKey::Str(k)))
-                });
-                RuntimeValue::Bool(added)
+                let key = arg_str(1);
+                match self.ext_collections.check_set_mut(arg_int(0)) {
+                    Ok(s) => RuntimeValue::Bool(key.is_some_and(|k| s.insert(ExtSetKey::Str(k)))),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => RuntimeValue::Bool(false),
+                }
             }
             KI::SetHasStr => {
-                let has = arg_str(1).is_some_and(|k| {
-                    self.ext_collections
-                        .set(arg_int(0))
-                        .is_some_and(|s| s.contains(&ExtSetKey::Str(k)))
-                });
-                RuntimeValue::Bool(has)
+                let key = arg_str(1);
+                match self.ext_collections.check_set(arg_int(0)) {
+                    Ok(s) => {
+                        RuntimeValue::Bool(key.is_some_and(|k| s.contains(&ExtSetKey::Str(k))))
+                    }
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => RuntimeValue::Bool(false),
+                }
             }
             KI::SetRemoveStr => {
-                let removed = arg_str(1).is_some_and(|k| {
-                    self.ext_collections
-                        .set_mut(arg_int(0))
-                        .is_some_and(|s| s.remove(&ExtSetKey::Str(k)))
-                });
-                RuntimeValue::Bool(removed)
+                let key = arg_str(1);
+                match self.ext_collections.check_set_mut(arg_int(0)) {
+                    Ok(s) => RuntimeValue::Bool(key.is_some_and(|k| s.remove(&ExtSetKey::Str(k)))),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => RuntimeValue::Bool(false),
+                }
             }
-            KI::SetLen => RuntimeValue::Int(
-                self.ext_collections
-                    .set(arg_int(0))
-                    .map_or(0, |s| s.len() as i64),
-            ),
+            KI::SetLen => match self.ext_collections.check_set(arg_int(0)) {
+                Ok(s) => RuntimeValue::Int(s.len() as i64),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Int(0),
+            },
             KI::SetClear => {
-                if let Some(s) = self.ext_collections.set_mut(arg_int(0)) {
-                    s.clear();
+                match self.ext_collections.check_set_mut(arg_int(0)) {
+                    Ok(s) => s.clear(),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => {}
                 }
                 RuntimeValue::Void
             }
             KI::SetFree => {
-                self.ext_collections.free_set(arg_int(0));
+                if let Err(k) = self.ext_collections.free_set_checked(arg_int(0))
+                    && strict
+                {
+                    return Err(map_col_err(k));
+                }
                 RuntimeValue::Void
             }
             KI::SetUnion => {
-                let mut out = self
-                    .ext_collections
-                    .set(arg_int(0))
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(sb) = self.ext_collections.set(arg_int(1)) {
-                    out.extend(sb.iter().cloned());
-                }
+                let a = match self.ext_collections.check_set(arg_int(0)) {
+                    Ok(sa) => sa.clone(),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => Default::default(),
+                };
+                let b = match self.ext_collections.check_set(arg_int(1)) {
+                    Ok(sb) => sb.clone(),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => Default::default(),
+                };
+                let mut out = a;
+                out.extend(b);
                 RuntimeValue::Int(self.ext_collections.alloc_set(out))
             }
             KI::SetIntersect => {
-                let out = match (
-                    self.ext_collections.set(arg_int(0)),
-                    self.ext_collections.set(arg_int(1)),
-                ) {
-                    (Some(sa), Some(sb)) => sa.intersection(sb).cloned().collect(),
-                    _ => Default::default(),
+                let a = match self.ext_collections.check_set(arg_int(0)) {
+                    Ok(sa) => sa.clone(),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => Default::default(),
                 };
+                let b = match self.ext_collections.check_set(arg_int(1)) {
+                    Ok(sb) => sb.clone(),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => Default::default(),
+                };
+                let out = a.intersection(&b).cloned().collect();
                 RuntimeValue::Int(self.ext_collections.alloc_set(out))
             }
             KI::DequeNew => RuntimeValue::Int(self.ext_collections.alloc_deque()),
             KI::DequePushBack => {
-                if let Some(dq) = self.ext_collections.deque_mut(arg_int(0)) {
-                    dq.push_back(arg_int(1));
+                match self.ext_collections.check_deque_mut(arg_int(0)) {
+                    Ok(dq) => dq.push_back(arg_int(1)),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => {}
                 }
                 RuntimeValue::Void
             }
             KI::DequePushFront => {
-                if let Some(dq) = self.ext_collections.deque_mut(arg_int(0)) {
-                    dq.push_front(arg_int(1));
+                match self.ext_collections.check_deque_mut(arg_int(0)) {
+                    Ok(dq) => dq.push_front(arg_int(1)),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => {}
                 }
                 RuntimeValue::Void
             }
-            KI::DequePopBack => RuntimeValue::Int(
-                self.ext_collections
-                    .deque_mut(arg_int(0))
-                    .and_then(|dq| dq.pop_back())
-                    .unwrap_or(0),
-            ),
-            KI::DequePopFront => RuntimeValue::Int(
-                self.ext_collections
-                    .deque_mut(arg_int(0))
-                    .and_then(|dq| dq.pop_front())
-                    .unwrap_or(0),
-            ),
-            KI::DequePeekFront => RuntimeValue::Int(
-                self.ext_collections
-                    .deque(arg_int(0))
-                    .and_then(|dq| dq.front().copied())
-                    .unwrap_or(0),
-            ),
-            KI::DequePeekBack => RuntimeValue::Int(
-                self.ext_collections
-                    .deque(arg_int(0))
-                    .and_then(|dq| dq.back().copied())
-                    .unwrap_or(0),
-            ),
+            KI::DequePopBack => match self.ext_collections.check_deque_mut(arg_int(0)) {
+                Ok(dq) => RuntimeValue::Int(dq.pop_back().unwrap_or(0)),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Int(0),
+            },
+            KI::DequePopFront => match self.ext_collections.check_deque_mut(arg_int(0)) {
+                Ok(dq) => RuntimeValue::Int(dq.pop_front().unwrap_or(0)),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Int(0),
+            },
+            KI::DequePeekFront => match self.ext_collections.check_deque(arg_int(0)) {
+                Ok(dq) => RuntimeValue::Int(dq.front().copied().unwrap_or(0)),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Int(0),
+            },
+            KI::DequePeekBack => match self.ext_collections.check_deque(arg_int(0)) {
+                Ok(dq) => RuntimeValue::Int(dq.back().copied().unwrap_or(0)),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Int(0),
+            },
             KI::DequeGet => {
                 let idx = usize::try_from(arg_int(1)).ok();
-                RuntimeValue::Int(
-                    idx.and_then(|i| {
-                        self.ext_collections
-                            .deque(arg_int(0))
-                            .and_then(|dq| dq.get(i).copied())
-                    })
-                    .unwrap_or(0),
-                )
+                match self.ext_collections.check_deque(arg_int(0)) {
+                    Ok(dq) => RuntimeValue::Int(idx.and_then(|i| dq.get(i).copied()).unwrap_or(0)),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => RuntimeValue::Int(0),
+                }
             }
-            KI::DequeLen => RuntimeValue::Int(
-                self.ext_collections
-                    .deque(arg_int(0))
-                    .map_or(0, |dq| dq.len() as i64),
-            ),
+            KI::DequeLen => match self.ext_collections.check_deque(arg_int(0)) {
+                Ok(dq) => RuntimeValue::Int(dq.len() as i64),
+                Err(k) if strict => return Err(map_col_err(k)),
+                Err(_) => RuntimeValue::Int(0),
+            },
             KI::DequeClear => {
-                if let Some(dq) = self.ext_collections.deque_mut(arg_int(0)) {
-                    dq.clear();
+                match self.ext_collections.check_deque_mut(arg_int(0)) {
+                    Ok(dq) => dq.clear(),
+                    Err(k) if strict => return Err(map_col_err(k)),
+                    Err(_) => {}
                 }
                 RuntimeValue::Void
             }
             KI::DequeFree => {
-                self.ext_collections.free_deque(arg_int(0));
+                if let Err(k) = self.ext_collections.free_deque_checked(arg_int(0))
+                    && strict
+                {
+                    return Err(map_col_err(k));
+                }
                 RuntimeValue::Void
             }
             _ => unreachable!("filtered by caller"),
         })
     }
+}
+
+fn align_up_u32(value: u32, align: u32) -> u32 {
+    let a = align.max(1);
+    (value + a - 1) & !(a - 1)
+}
+
+fn type_size_align_primitive(types: &TypeInterner, ty: TypeId) -> (u32, u32) {
+    match types.kind(ty) {
+        TypeKind::Primitive(PrimitiveType::Void) => (0, 1),
+        TypeKind::Primitive(PrimitiveType::Bool | PrimitiveType::U8 | PrimitiveType::I8) => (1, 1),
+        TypeKind::Primitive(PrimitiveType::U16 | PrimitiveType::I16) => (2, 2),
+        TypeKind::Primitive(PrimitiveType::Char | PrimitiveType::U32 | PrimitiveType::I32) => {
+            (4, 4)
+        }
+        TypeKind::Slice(_) | TypeKind::Primitive(PrimitiveType::StrSlice) => (16, 8),
+        TypeKind::Primitive(PrimitiveType::VectorI64x2) => (16, 16),
+        TypeKind::Tuple(elements) => {
+            let mut offset = 0u32;
+            let mut agg_align = 1u32;
+            for &element in types.list(elements) {
+                let (sz, al) = type_size_align_primitive(types, element);
+                offset = align_up_u32(offset, al);
+                offset += sz;
+                agg_align = agg_align.max(al);
+            }
+            (align_up_u32(offset, agg_align), agg_align)
+        }
+        _ => (8, 8),
+    }
+}
+
+fn static_type_size_align(program: &MirProgram, types: &TypeInterner, ty: TypeId) -> (u32, u32) {
+    if matches!(types.kind(ty), TypeKind::Nominal { .. })
+        && let Some((agg_id, agg)) = program.aggregates().find(|(_, a)| a.ty == ty)
+    {
+        let attrs = program.aggregate_attrs(agg_id);
+        match agg.kind {
+            crate::MirAggregateKind::Struct => {
+                let mut offset = 0u32;
+                let mut agg_align = 1u32;
+                if let Some(forced) = attrs.align {
+                    agg_align = agg_align.max(forced.max(1));
+                }
+                for &fid in program.aggregate_fields(agg) {
+                    if let Some(field) = program.field(fid) {
+                        let (sz, nat_al) = type_size_align_primitive(types, field.ty);
+                        let al = if attrs.packed { 1 } else { nat_al };
+                        offset = align_up_u32(offset, al);
+                        offset += sz;
+                        if !attrs.packed {
+                            agg_align = agg_align.max(al);
+                        }
+                    }
+                }
+                let total = align_up_u32(offset, agg_align);
+                let out_align = attrs
+                    .align
+                    .map_or(if attrs.packed { 1 } else { 8 }, |a| a.max(1));
+                return (total, out_align);
+            }
+            crate::MirAggregateKind::Enum => {
+                let mut max_total = 8u32;
+                for &vid in program.aggregate_variants(agg) {
+                    if let Some(var) = program.variant(vid) {
+                        let mut offset = 8u32;
+                        let mut agg_align = 8u32;
+                        for &fid in program.variant_fields(var) {
+                            if let Some(field) = program.field(fid) {
+                                let (sz, al) = type_size_align_primitive(types, field.ty);
+                                offset = align_up_u32(offset, al);
+                                offset += sz;
+                                agg_align = agg_align.max(al);
+                            }
+                        }
+                        max_total = max_total.max(align_up_u32(offset, agg_align));
+                    }
+                }
+                let out_align = attrs
+                    .align
+                    .map_or(if attrs.packed { 1 } else { 8 }, |a| a.max(1));
+                return (max_total, out_align);
+            }
+        }
+    }
+    type_size_align_primitive(types, ty)
 }

@@ -225,6 +225,16 @@ impl<'input> MirBuilder<'input> {
                 fn_attrs.is_naked = true;
             } else if text == "interrupt" {
                 fn_attrs.is_interrupt = true;
+            } else if text == "cold" {
+                fn_attrs.is_cold = true;
+            } else if text == "noinline" {
+                fn_attrs.is_noinline = true;
+            } else if text == "inline" {
+                fn_attrs.is_inline = true;
+            } else if text == "inline(always)" {
+                fn_attrs.is_always_inline = true;
+            } else if text == "guard_readonly" {
+                fn_attrs.is_guard_readonly = true;
             } else if let Some(inner) = text
                 .strip_prefix("export_name(")
                 .and_then(|s| s.strip_suffix(')'))

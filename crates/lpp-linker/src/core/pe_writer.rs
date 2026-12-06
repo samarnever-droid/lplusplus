@@ -95,6 +95,46 @@ pub fn write_pe_with_options_t(
         ));
     }
 
+    let entry_candidates = [
+        "mainCRTStartup",
+        "WinMainCRTStartup",
+        "DllMain",
+        "main",
+        "_main",
+        "WinMain",
+        "wWinMain",
+        "lpp_main",
+        "_start",
+    ];
+    let entry_sym = if let Some(e) = &opts.entry {
+        merged
+            .syms
+            .get(e)
+            .ok_or_else(|| format!("entry symbol '{e}' not defined"))?
+    } else {
+        entry_candidates
+            .iter()
+            .find_map(|&n| merged.syms.get(n))
+            .ok_or_else(|| {
+                "required entry symbol ('mainCRTStartup', 'main', 'WinMain', or 'lpp_main') not found"
+                    .to_string()
+            })?
+    };
+    let entry_sym_name = entry_sym.name.clone();
+    let entry_sym_resolved = entry_sym.clone();
+    // Direct-to-`main` PE executables lack a CRT startup wrapper, so returning from
+    // `main` only exits the initial thread (`RtlExitUserThread`) and leaves
+    // runtime worker threads alive. Route bare `main` through a tiny RIP-relative
+    // startup stub that terminates the process cleanly with `ExitProcess(eax)`.
+    const PE_EXIT_STUB_LEN: usize = 24;
+    let need_pe_exit_stub = !opts.shared
+        && opts.entry.is_none()
+        && machine == Machine::X86_64
+        && matches!(entry_sym_name.as_str(), "main" | "_main" | "lpp_main");
+    if need_pe_exit_stub {
+        push_imp(&mut raw_imports, "ExitProcess");
+    }
+
     let refptr_data_off = merged.data.len();
     merged
         .data
@@ -124,7 +164,12 @@ pub fn write_pe_with_options_t(
 
     let text_rva = PE_SECTION_RVA;
     let thunks_len = raw_imports.len() * 6;
-    let total_text = merged.text.len() + thunks_len;
+    let stub_len = if need_pe_exit_stub {
+        PE_EXIT_STUB_LEN
+    } else {
+        0
+    };
+    let total_text = merged.text.len() + thunks_len + stub_len;
     let rdata_rva = pe_align(text_rva as usize + total_text, PE_SECT_ALIGN) as u32;
     let data_rva = pe_align(rdata_rva as usize + merged.rodata.len(), PE_SECT_ALIGN) as u32;
     let bss_rva = data_rva + merged.data.len() as u32;
@@ -180,6 +225,41 @@ pub fn write_pe_with_options_t(
             }
         }
     }
+
+    let pe_exit_stub_rva = if need_pe_exit_stub {
+        let stub_rva = text_rva + merged.text.len() as u32;
+        let main_rva = pe_sym_rva(
+            &entry_sym_resolved,
+            text_rva,
+            rdata_rva,
+            data_rva,
+            bss_rva,
+            tls_rva,
+        ) as i64;
+        let exit_thunk_rva = *thunk_rvas
+            .get("ExitProcess")
+            .ok_or("missing ExitProcess thunk for PE startup stub")?
+            as i64;
+        let call_main_disp = (main_rva - (stub_rva as i64 + 9)) as i32;
+        let call_exit_disp = (exit_thunk_rva - (stub_rva as i64 + 16)) as i32;
+        let mut stub = [0x90u8; PE_EXIT_STUB_LEN];
+        // sub rsp, 0x28
+        stub[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        // call rel32(main)
+        stub[4] = 0xE8;
+        stub[5..9].copy_from_slice(&call_main_disp.to_le_bytes());
+        // mov ecx, eax
+        stub[9..11].copy_from_slice(&[0x89, 0xC1]);
+        // call rel32(thunk_ExitProcess)
+        stub[11] = 0xE8;
+        stub[12..16].copy_from_slice(&call_exit_disp.to_le_bytes());
+        // ud2
+        stub[16..18].copy_from_slice(&[0x0F, 0x0B]);
+        merged.text.extend_from_slice(&stub);
+        Some(stub_rva)
+    } else {
+        None
+    };
 
     if let (Some(dir_off), Some(idx_off)) = (tls_dir_off, tls_index_off) {
         let start_va = image_base + tls_rva as u64;
@@ -474,32 +554,16 @@ pub fn write_pe_with_options_t(
     );
     put_u32(&mut pe, opt + 12, merged.bss_size as u32); // SizeOfUninitializedData
 
-    let entry_candidates = [
-        "mainCRTStartup",
-        "WinMainCRTStartup",
-        "DllMain",
-        "main",
-        "_main",
-        "WinMain",
-        "wWinMain",
-        "lpp_main",
-        "_start",
-    ];
-    let entry_sym = if let Some(e) = &opts.entry {
-        merged
-            .syms
-            .get(e)
-            .ok_or_else(|| format!("entry symbol '{e}' not defined"))?
-    } else {
-        entry_candidates
-            .iter()
-            .find_map(|&n| merged.syms.get(n))
-            .ok_or_else(|| {
-                "required entry symbol ('mainCRTStartup', 'main', 'WinMain', or 'lpp_main') not found"
-                    .to_string()
-            })?
-    };
-    let entry_rva = pe_sym_rva(entry_sym, text_rva, rdata_rva, data_rva, bss_rva, tls_rva) as u32;
+    let entry_rva = pe_exit_stub_rva.unwrap_or_else(|| {
+        pe_sym_rva(
+            &entry_sym_resolved,
+            text_rva,
+            rdata_rva,
+            data_rva,
+            bss_rva,
+            tls_rva,
+        ) as u32
+    });
     put_u32(&mut pe, opt + 16, entry_rva);
     put_u32(&mut pe, opt + 20, text_rva);
     put_u64(&mut pe, opt + 24, image_base);
@@ -703,7 +767,7 @@ pub fn write_pe_with_options_t(
             mp,
             &merged,
             &objects,
-            &entry_sym.name,
+            &entry_sym_name,
             image_base + entry_rva as u64,
         )?;
     }

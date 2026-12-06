@@ -250,6 +250,24 @@ void lpp_init_crash_handler(void) {
     signal(SIGILL,  lpp_signal_handler);
 }
 
+#if !defined(_WIN32)
+static void lpp_uaf_fault_handler(int sig) {
+    (void)sig;
+    static const char msg[] =
+        "c2lpp SAFETY TRAP: C2-SAFE-UAF: direct load/store on freed heap block\n";
+    ssize_t ignored = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    (void)ignored;
+    _exit(99);
+}
+#endif
+
+void lpp_install_uaf_trap(void) {
+#if !defined(_WIN32)
+    signal(SIGSEGV, lpp_uaf_fault_handler);
+    signal(SIGBUS, lpp_uaf_fault_handler);
+#endif
+}
+
 #if defined(_MSC_VER)
 #pragma section(".CRT$XCU", read)
 __declspec(allocate(".CRT$XCU")) static void (*p_lpp_init_crash_handler)(void) = lpp_init_crash_handler;

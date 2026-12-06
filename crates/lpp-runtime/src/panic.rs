@@ -46,3 +46,30 @@ pub fn runtime_panic(reason: &str) -> ! {
 pub extern "C" fn lpp_panic_div_zero() -> ! {
     runtime_panic("integer division by zero")
 }
+
+#[cfg(unix)]
+extern "C" fn uaf_fault_handler(_sig: libc::c_int) {
+    const MSG: &[u8] = b"c2lpp SAFETY TRAP: C2-SAFE-UAF: direct load/store on freed heap block\n";
+    unsafe {
+        let _ = libc::write(libc::STDOUT_FILENO, MSG.as_ptr().cast(), MSG.len());
+        libc::_exit(99);
+    }
+}
+
+/// Install a hardware fault handler (`SIGSEGV`/`SIGBUS`) that terminates
+/// with the c2lpp safety trap exit code (`99`) on `mprotect(PROT_NONE)`
+/// quarantined-page use-after-free faults.
+#[unsafe(no_mangle)]
+pub extern "C" fn lpp_install_uaf_trap() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGSEGV,
+            uaf_fault_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGBUS,
+            uaf_fault_handler as *const () as libc::sighandler_t,
+        );
+    }
+}

@@ -35,6 +35,7 @@ impl<'m> Lowering<'m> {
             lpp_main_id: None,
             lpp_main_function_id: None,
             emitted_strings: BTreeMap::new(),
+            static_bufs: BTreeMap::new(),
             debug_records: Vec::new(),
         }
     }

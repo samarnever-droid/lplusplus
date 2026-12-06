@@ -61,6 +61,8 @@ pub(crate) struct Plan {
     pub shared_types: BTreeSet<TypeId>,
     pub export_names: BTreeMap<MirFunctionId, String>,
     pub imports: BTreeMap<String, ImportSig>,
+    pub llvm_intrinsics: BTreeSet<&'static str>,
+    pub static_bufs: BTreeMap<i64, usize>,
     pub external_functions: Vec<MirExternalFunctionId>,
     pub destructors: Vec<MirAggregateId>,
     pub traces: Vec<MirAggregateId>,
@@ -306,6 +308,8 @@ pub(crate) fn pre_scan(
         shared_types: shared_types.clone(),
         export_names,
         imports: BTreeMap::new(),
+        llvm_intrinsics: BTreeSet::new(),
+        static_bufs: BTreeMap::new(),
         external_functions: Vec::new(),
         destructors: Vec::new(),
         traces: Vec::new(),
@@ -336,7 +340,10 @@ pub(crate) fn pre_scan(
         let mut has_managed_local = false;
         for &local in program.function_locals(function) {
             let desc = program.local(local).expect("validated MIR retains locals");
-            if is_managed(types, desc.ty) && !matches!(desc.kind, MirLocalKind::Capture) {
+            if is_managed(types, desc.ty)
+                && !matches!(desc.kind, MirLocalKind::Capture)
+                && !plan.stack_locals.contains_key(&(mir_id, local))
+            {
                 has_managed_local = true;
             }
             if !is_void_type(types, desc.ty) {
@@ -399,7 +406,8 @@ pub(crate) fn pre_scan(
                     InstructionKind::Assign { target, value } => {
                         record_rvalue_strings(program, value, &mut plan);
                         let target_ty = program.local(*target).expect("local").ty;
-                        if is_managed(types, target_ty) {
+                        let is_stack_target = plan.stack_locals.contains_key(&(mir_id, *target));
+                        if is_managed(types, target_ty) && !is_stack_target {
                             plan.ensure_import(IMP_ARC_RELEASE);
                         }
                         scan_rvalue(
@@ -407,6 +415,7 @@ pub(crate) fn pre_scan(
                             types,
                             mir_id,
                             target_ty,
+                            is_stack_target,
                             value,
                             &mut plan,
                             &mut seen_externals,
@@ -481,8 +490,18 @@ pub(crate) fn pre_scan(
     plan.task_thunks = seen_task_thunks.into_iter().collect();
     plan.closure_thunks = seen_closure_thunks.into_iter().collect();
 
-    if !plan.shared_types.is_empty() && plan.export_names.values().any(|n| n == "lpp_main") {
-        plan.ensure_import(IMP_ARC_COLLECT_CYCLES);
+    if let Some((&main_fn_id, _)) = plan.export_names.iter().find(|(_, n)| *n == "lpp_main") {
+        if !plan.shared_types.is_empty() {
+            plan.ensure_import(IMP_ARC_COLLECT_CYCLES);
+        }
+        if let Some(main_fn) = program.function(main_fn_id)
+            && matches!(main_fn.kind, MirFunctionKind::Async)
+        {
+            plan.ensure_import(IMP_TUPLE_ALLOC);
+            plan.ensure_import(IMP_TASK_NEW);
+            plan.ensure_import(IMP_TASK_AWAIT);
+            plan.ensure_import(IMP_TASK_DESTROY);
+        }
     }
 
     Ok(plan)
@@ -494,6 +513,7 @@ fn scan_rvalue(
     types: &TypeInterner,
     mir_id: MirFunctionId,
     target_ty: TypeId,
+    is_stack_target: bool,
     value: &Rvalue,
     plan: &mut Plan,
     seen_externals: &mut BTreeSet<MirExternalFunctionId>,
@@ -666,18 +686,22 @@ fn scan_rvalue(
             }
         }
         Rvalue::ConstructStruct { aggregate, .. } | Rvalue::ConstructVariant { aggregate, .. } => {
-            seen_dtors.insert(*aggregate);
-            plan.ensure_import(IMP_ARC_ALLOC);
-            let agg_desc = program.aggregate(*aggregate).expect("agg");
-            if plan.shared_types.contains(&agg_desc.ty) {
-                plan.ensure_import(IMP_ARC_MARK_COLLECTIBLE);
+            if !is_stack_target {
+                seen_dtors.insert(*aggregate);
+                plan.ensure_import(IMP_ARC_ALLOC);
+                let agg_desc = program.aggregate(*aggregate).expect("agg");
+                if plan.shared_types.contains(&agg_desc.ty) {
+                    plan.ensure_import(IMP_ARC_MARK_COLLECTIBLE);
+                }
             }
         }
         Rvalue::Tuple(_) => {
             seen_tuple_dtors.insert(target_ty);
-            plan.ensure_import(IMP_ARC_ALLOC);
-            if plan.shared_types.contains(&target_ty) {
-                plan.ensure_import(IMP_ARC_MARK_COLLECTIBLE);
+            if !is_stack_target {
+                plan.ensure_import(IMP_ARC_ALLOC);
+                if plan.shared_types.contains(&target_ty) {
+                    plan.ensure_import(IMP_ARC_MARK_COLLECTIBLE);
+                }
             }
         }
         Rvalue::MakeClosure {
@@ -714,9 +738,94 @@ fn scan_rvalue(
             plan.ensure_import(IMP_TASK_POLL);
             plan.ensure_import(IMP_TASK_DESTROY);
         }
-        Rvalue::Intrinsic { intrinsic, .. } => {
+        Rvalue::Intrinsic {
+            intrinsic,
+            arguments,
+            ..
+        } => {
             if let Some(sym) = intrinsic_arch_import(*intrinsic) {
                 plan.ensure_import(sym);
+            }
+            let ops = program.operands(*arguments);
+            if *intrinsic == KernelIntrinsic::StaticZeroBuf
+                && ops.len() >= 2
+                && let (
+                    Operand::Constant(Constant::Integer(id)),
+                    Operand::Constant(Constant::Integer(bytes)),
+                ) = (&ops[0], &ops[1])
+            {
+                let sz = usize::try_from((*bytes).max(1)).unwrap_or(64);
+                plan.static_bufs
+                    .entry(*id)
+                    .and_modify(|e| *e = (*e).max(sz))
+                    .or_insert(sz);
+            }
+            match intrinsic {
+                KernelIntrinsic::Ctlz64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.ctlz.i64(i64, i1)");
+                }
+                KernelIntrinsic::Cttz64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.cttz.i64(i64, i1)");
+                }
+                KernelIntrinsic::Ctpop64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.ctpop.i64(i64)");
+                }
+                KernelIntrinsic::Bswap16Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i16 @llvm.bswap.i16(i16)");
+                }
+                KernelIntrinsic::Bswap32Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i32 @llvm.bswap.i32(i32)");
+                }
+                KernelIntrinsic::Bswap64Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.bswap.i64(i64)");
+                }
+                KernelIntrinsic::Fshl32Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i32 @llvm.fshl.i32(i32, i32, i32)");
+                }
+                KernelIntrinsic::Fshr32Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i32 @llvm.fshr.i32(i32, i32, i32)");
+                }
+                KernelIntrinsic::Fshl64Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.fshl.i64(i64, i64, i64)");
+                }
+                KernelIntrinsic::Fshr64Raw => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.fshr.i64(i64, i64, i64)");
+                }
+                KernelIntrinsic::Iabs64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare i64 @llvm.abs.i64(i64, i1)");
+                }
+                KernelIntrinsic::SqrtF64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare double @llvm.sqrt.f64(double)");
+                }
+                KernelIntrinsic::FloorF64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare double @llvm.floor.f64(double)");
+                }
+                KernelIntrinsic::CeilF64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare double @llvm.ceil.f64(double)");
+                }
+                KernelIntrinsic::FabsF64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare double @llvm.fabs.f64(double)");
+                }
+                KernelIntrinsic::FmaF64 => {
+                    plan.llvm_intrinsics
+                        .insert("declare double @llvm.fmuladd.f64(double, double, double)");
+                }
+                _ => {}
             }
         }
         Rvalue::Builtin { builtin, arguments } => {
@@ -900,6 +1009,71 @@ fn scan_builtin(
         }
         "vec_i64_checksum" => plan.ensure_import(IMP_VEC_CHECKSUM),
         _ if name.starts_with("vec_") => {}
+        "abs" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.abs.i64(i64, i1)");
+        }
+        "min" | "max" | "min_u" | "max_u" | "fmod" => {}
+        "clz64" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.ctlz.i64(i64, i1)");
+        }
+        "ctz64" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.cttz.i64(i64, i1)");
+        }
+        "popcount64" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.ctpop.i64(i64)");
+        }
+        "bswap16" => {
+            plan.llvm_intrinsics
+                .insert("declare i16 @llvm.bswap.i16(i16)");
+        }
+        "bswap32" => {
+            plan.llvm_intrinsics
+                .insert("declare i32 @llvm.bswap.i32(i32)");
+        }
+        "bswap64" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.bswap.i64(i64)");
+        }
+        "rotl32" => {
+            plan.llvm_intrinsics
+                .insert("declare i32 @llvm.fshl.i32(i32, i32, i32)");
+        }
+        "rotr32" => {
+            plan.llvm_intrinsics
+                .insert("declare i32 @llvm.fshr.i32(i32, i32, i32)");
+        }
+        "rotl64" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.fshl.i64(i64, i64, i64)");
+        }
+        "rotr64" => {
+            plan.llvm_intrinsics
+                .insert("declare i64 @llvm.fshr.i64(i64, i64, i64)");
+        }
+        "sqrt" => {
+            plan.llvm_intrinsics
+                .insert("declare double @llvm.sqrt.f64(double)");
+        }
+        "floor" => {
+            plan.llvm_intrinsics
+                .insert("declare double @llvm.floor.f64(double)");
+        }
+        "ceil" => {
+            plan.llvm_intrinsics
+                .insert("declare double @llvm.ceil.f64(double)");
+        }
+        "sin" => {
+            plan.llvm_intrinsics
+                .insert("declare double @llvm.sin.f64(double)");
+        }
+        "cos" => {
+            plan.llvm_intrinsics
+                .insert("declare double @llvm.cos.f64(double)");
+        }
         _ => {
             if !d.symbol.is_empty() {
                 plan.ensure_custom_import(d.symbol, builtin_descriptor_sig(builtin));

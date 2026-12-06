@@ -195,6 +195,7 @@ pub fn install(reg: Option<&Registry>, dir: &Path) -> Result<(), String> {
     let lock = lpp_pm::Lock::from_resolved(&resolved);
     lock.save_atomic(&workspace.root.join("Keel.lock"))
         .map_err(|error| error.to_string())?;
+    crate::commands::build::stage_all_deps(&workspace, reg)?;
     println!(
         "installed 0 registry package(s); locked {} workspace package(s)",
         roots.len()

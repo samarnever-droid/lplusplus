@@ -317,12 +317,7 @@ impl Parser {
                 self.line_span(line),
             );
         }
-        if is_control(kind)
-            && line
-                .iter()
-                .position(|index| self.token_at(*index).kind == TokenKind::Colon)
-                != Some(line.len() - 1)
-        {
+        if is_control(kind) && self.first_top_level_single_colon(line) != Some(line.len() - 1) {
             return self.fail(
                 "E1104",
                 "a block header cannot contain an inline statement after ':'",
@@ -332,9 +327,7 @@ impl Parser {
         self.validate_variadic(line)?;
         self.validate_tuple_arity(line)?;
 
-        let has_colon = line
-            .iter()
-            .any(|index| self.token_at(*index).kind == TokenKind::Colon);
+        let has_colon = self.first_top_level_single_colon(line).is_some();
         let has_initializer = line.iter().any(|index| {
             matches!(
                 self.token_at(*index).kind,
@@ -691,6 +684,38 @@ impl Parser {
 
     fn token_text(&self, token: &Token) -> &str {
         token.text(&self.source)
+    }
+
+    fn first_top_level_single_colon(&self, line: &[usize]) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = 0;
+        while i < line.len() {
+            let tok = self.token_at(line[i]);
+            match tok.kind {
+                TokenKind::LeftParen | TokenKind::LeftBracket => {
+                    depth += 1;
+                }
+                TokenKind::RightParen | TokenKind::RightBracket => {
+                    depth = depth.saturating_sub(1);
+                }
+                TokenKind::Colon => {
+                    if let Some(&next_idx) = line.get(i + 1) {
+                        let next_tok = self.token_at(next_idx);
+                        if next_tok.kind == TokenKind::Colon && tok.span.end == next_tok.span.start
+                        {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
     }
 
     fn eof_span(&self) -> Span {

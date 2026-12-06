@@ -1,21 +1,26 @@
-//! A bounded whole-program MIR inliner for tiny pure scalar functions.
+//! Bounded whole-program MIR inliner & closure devirtualizer.
 //!
-//! This is the safe first LTO slice: all L++ modules are already present in a
-//! single `MirProgram`, so direct calls between them can be simplified before
-//! code generation. Only a one-block function with at most one pure scalar
-//! assignment is eligible. It creates no MIR entities and cannot duplicate
-//! ownership effects, calls, or stores. It is not object-file LTO and does not
-//! optimize the runtime or foreign libraries.
+//! All L++ modules are already present in a single `MirProgram`, so small
+//! direct calls and uniquely-resolved closure calls (including multi-block
+//! functions and POD struct/enum/tuple helpers) can be inlined directly into
+//! callers before ownership lowering. This unlocks stack (`Frame`) promotion
+//! of non-escaping POD structs/enums and lets LLVM/Cranelift scalarize them
+//! into registers with zero heap or ARC overhead.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lpp_mir::{
-    Constant, InstructionId, InstructionKind, MirFunctionId, MirInvariant, MirLocalId, MirProgram,
-    Operand, Rvalue, Terminator,
+    BasicBlockId, Constant, Instruction, InstructionId, InstructionKind, MirFunctionId,
+    MirFunctionKind, MirInvariant, MirLocal, MirLocalId, MirLocalKind, MirPlaceId, MirProgram,
+    Operand, PlaceProjection, Rvalue, Terminator,
 };
-use lpp_types::{PrimitiveType, TypeInterner, TypeKind};
+use lpp_types::{PrimitiveType, TypeId, TypeInterner, TypeKind};
 
 use crate::{MirPass, PassContext, PassFailure};
+
+const MAX_INLINE_BLOCKS: usize = 8;
+const MAX_INLINE_INSTRUCTIONS: usize = 32;
+const MAX_CALLER_BLOCKS: usize = 256;
 
 const IN_PLACE_PRESERVED: &[MirInvariant] = &[
     MirInvariant::References,
@@ -27,8 +32,9 @@ const IN_PLACE_PRESERVED: &[MirInvariant] = &[
     MirInvariant::OwnershipBalance,
 ];
 
-/// Inline tiny direct callees. `hot_callees = None` enables every eligible
-/// callee; `Some(ids)` restricts the pass to a profile-selected hot set.
+/// Inline small direct callees and devirtualized closure calls.
+/// `hot_callees = None` enables every eligible callee; `Some(ids)` restricts
+/// the pass to a profile-selected hot set.
 #[derive(Debug, Clone, Default)]
 pub struct InlinePass {
     hot_callees: Option<BTreeSet<MirFunctionId>>,
@@ -62,32 +68,61 @@ impl MirPass for InlinePass {
         program: &mut MirProgram,
         context: &PassContext<'_>,
     ) -> Result<(), PassFailure> {
+        let agg_pod_cache = build_agg_pod_cache(program, context.types);
         let callers: Vec<_> = program.functions().map(|(id, _)| id).collect();
+
         for caller_id in callers {
-            let Some(caller) = program.function(caller_id) else {
-                continue;
+            let mut worklist: VecDeque<BasicBlockId> = {
+                let Some(caller) = program.function(caller_id) else {
+                    continue;
+                };
+                program.function_blocks(caller).iter().copied().collect()
             };
-            let blocks = program.function_blocks(caller).to_vec();
-            for block_id in blocks {
+
+            let mut safety_iters = 0usize;
+            while let Some(block_id) = worklist.pop_front() {
+                safety_iters += 1;
+                if safety_iters > 2048 {
+                    break;
+                }
+                let caller_block_count = program
+                    .function(caller_id)
+                    .map_or(usize::MAX, |f| program.function_blocks(f).len());
+                if caller_block_count > MAX_CALLER_BLOCKS {
+                    break;
+                }
+
                 let Some(block) = program.block(block_id) else {
                     continue;
                 };
                 let instructions: Vec<InstructionId> = program.block_instructions(block).to_vec();
-                for instruction_id in instructions {
+                let mut mutated_block = false;
+
+                for (inst_idx, &instruction_id) in instructions.iter().enumerate() {
                     let Some(instruction) = program.instruction(instruction_id) else {
                         continue;
                     };
                     let InstructionKind::Assign {
                         target,
-                        value:
-                            Rvalue::Call {
-                                callee: Operand::Function(callee_id),
-                                arguments,
-                            },
+                        value: Rvalue::Call { callee, arguments },
                     } = instruction.kind
                     else {
                         continue;
                     };
+
+                    let arguments = program.operands(arguments).to_vec();
+
+                    let caller_facts = analyze_function_locals(program, caller_id);
+
+                    let resolved = match callee {
+                        Operand::Function(callee_id) => Some((callee_id, Vec::new())),
+                        Operand::Copy(fn_local) => resolve_unique_closure(&caller_facts, fn_local),
+                        _ => None,
+                    };
+                    let Some((callee_id, capture_args)) = resolved else {
+                        continue;
+                    };
+
                     if caller_id == callee_id
                         || self
                             .hot_callees
@@ -96,120 +131,721 @@ impl MirPass for InlinePass {
                     {
                         continue;
                     }
-                    let arguments = program.operands(arguments).to_vec();
-                    let Some(replacement) =
-                        inline_expression(program, context.types, callee_id, &arguments)
-                    else {
+
+                    if !is_eligible_callee(
+                        program,
+                        context.types,
+                        &agg_pod_cache,
+                        callee_id,
+                        &capture_args,
+                        &caller_facts,
+                    ) {
                         continue;
-                    };
-                    if let Some(instruction) = program.instruction_mut(instruction_id) {
-                        instruction.kind = InstructionKind::Assign {
-                            target,
-                            value: replacement,
-                        };
+                    }
+
+                    if let Some(next_block) = inline_call_site(
+                        program,
+                        caller_id,
+                        block_id,
+                        inst_idx,
+                        target,
+                        callee_id,
+                        &capture_args,
+                        &arguments,
+                        &caller_facts,
+                    )
+                    .map_err(|_| PassFailure {
+                        message: "MIR storage exhausted while inlining",
+                    })? {
+                        worklist.push_front(next_block);
+                        mutated_block = true;
+                        break;
+                    } else {
+                        // Single-block splice rewrote `block_id` in place; re-visit it so
+                        // subsequent instructions (or nested inlined calls) are processed.
+                        worklist.push_front(block_id);
+                        mutated_block = true;
+                        break;
                     }
                 }
+                let _ = mutated_block;
             }
         }
         Ok(())
     }
 }
 
-fn inline_expression(
-    program: &MirProgram,
-    types: &TypeInterner,
-    callee_id: MirFunctionId,
-    arguments: &[Operand],
-) -> Option<Rvalue> {
-    let callee = program.function(callee_id)?;
-    if callee.kind != lpp_mir::MirFunctionKind::Function
-        || !program.function_captures(callee).is_empty()
-        || !is_scalar(types, callee.return_type)
-    {
-        return None;
+struct FunctionLocalFacts {
+    assign_count: BTreeMap<MirLocalId, usize>,
+    store_count: BTreeMap<MirLocalId, usize>,
+    make_closure: BTreeMap<MirLocalId, (MirFunctionId, Vec<Operand>)>,
+    fn_alias: BTreeMap<MirLocalId, MirFunctionId>,
+    copy_alias: BTreeMap<MirLocalId, MirLocalId>,
+    place_roots: BTreeSet<MirLocalId>,
+}
+
+fn analyze_function_locals(program: &MirProgram, function_id: MirFunctionId) -> FunctionLocalFacts {
+    let mut assign_count = BTreeMap::new();
+    let mut store_count = BTreeMap::new();
+    let mut make_closure = BTreeMap::new();
+    let mut fn_alias = BTreeMap::new();
+    let mut copy_alias = BTreeMap::new();
+    let mut place_roots = BTreeSet::new();
+
+    let Some(function) = program.function(function_id) else {
+        return FunctionLocalFacts {
+            assign_count,
+            store_count,
+            make_closure,
+            fn_alias,
+            copy_alias,
+            place_roots,
+        };
+    };
+
+    for &param in program.function_parameters(function) {
+        *assign_count.entry(param).or_insert(0) += 1;
     }
-    let params = program.function_parameters(callee);
-    if params.len() != arguments.len()
-        || params.iter().any(|param| {
-            program
-                .local(*param)
-                .is_none_or(|local| !is_scalar(types, local.ty))
-        })
-    {
-        return None;
-    }
-    let blocks = program.function_blocks(callee);
-    if blocks.len() != 1 || blocks[0] != callee.entry {
-        return None;
-    }
-    let block = program.block(callee.entry)?;
-    let instructions = program.block_instructions(block);
-    match (instructions, block.terminator) {
-        ([], Terminator::Return(Some(returned))) => Some(Rvalue::Use(substitute_operand(
-            returned, params, arguments,
-        )?)),
-        ([instruction_id], Terminator::Return(Some(Operand::Copy(return_local)))) => {
-            let instruction = program.instruction(*instruction_id)?;
-            let InstructionKind::Assign { target, value } = instruction.kind else {
-                return None;
+
+    for &block_id in program.function_blocks(function) {
+        let Some(block) = program.block(block_id) else {
+            continue;
+        };
+        for &inst_id in program.block_instructions(block) {
+            let Some(inst) = program.instruction(inst_id) else {
+                continue;
             };
-            if target != return_local
-                || program.local(target).is_none_or(|local| {
-                    local.kind != lpp_mir::MirLocalKind::Temporary || !is_scalar(types, local.ty)
-                })
-            {
-                return None;
+            match inst.kind {
+                InstructionKind::Assign { target, value } => {
+                    *assign_count.entry(target).or_insert(0) += 1;
+                    match value {
+                        Rvalue::MakeClosure { function, captures } => {
+                            make_closure
+                                .insert(target, (function, program.operands(captures).to_vec()));
+                        }
+                        Rvalue::Use(Operand::Function(fn_id)) => {
+                            fn_alias.insert(target, fn_id);
+                        }
+                        Rvalue::Use(Operand::Copy(src)) => {
+                            copy_alias.insert(target, src);
+                        }
+                        Rvalue::Load(place_id) => {
+                            if let Some(p) = program.place(place_id) {
+                                place_roots.insert(p.root);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                InstructionKind::Store { place, .. } => {
+                    if let Some(p) = program.place(place) {
+                        *store_count.entry(p.root).or_insert(0) += 1;
+                        place_roots.insert(p.root);
+                    }
+                }
             }
-            substitute_rvalue(value, params, arguments)
         }
-        _ => None,
+    }
+
+    FunctionLocalFacts {
+        assign_count,
+        store_count,
+        make_closure,
+        fn_alias,
+        copy_alias,
+        place_roots,
     }
 }
 
-fn substitute_rvalue(
-    value: Rvalue,
-    params: &[MirLocalId],
+fn is_single_def_immutable(facts: &FunctionLocalFacts, local: MirLocalId) -> bool {
+    facts.assign_count.get(&local).copied().unwrap_or(0) == 1
+        && facts.store_count.get(&local).copied().unwrap_or(0) == 0
+}
+
+fn resolve_unique_closure(
+    facts: &FunctionLocalFacts,
+    start: MirLocalId,
+) -> Option<(MirFunctionId, Vec<Operand>)> {
+    let mut cur = start;
+    for _ in 0..8 {
+        if facts.assign_count.get(&cur).copied().unwrap_or(0) != 1
+            || facts.store_count.get(&cur).copied().unwrap_or(0) != 0
+        {
+            return None;
+        }
+        if let Some((cid, caps)) = facts.make_closure.get(&cur) {
+            return Some((*cid, caps.clone()));
+        }
+        if let Some(&fid) = facts.fn_alias.get(&cur) {
+            return Some((fid, Vec::new()));
+        }
+        cur = *facts.copy_alias.get(&cur)?;
+    }
+    None
+}
+
+fn build_agg_pod_cache(program: &MirProgram, types: &TypeInterner) -> BTreeMap<TypeId, bool> {
+    let mut out = BTreeMap::new();
+    for (agg_id, agg) in program.aggregates() {
+        let struct_pod = program
+            .aggregate_fields(agg)
+            .iter()
+            .all(|fid| program.field(*fid).is_some_and(|f| is_scalar(types, f.ty)));
+        let variant_pod = program.aggregate_variants(agg).iter().all(|vid| {
+            program.variant(*vid).is_some_and(|v| {
+                program
+                    .variant_fields(v)
+                    .iter()
+                    .all(|fid| program.field(*fid).is_some_and(|f| is_scalar(types, f.ty)))
+            })
+        });
+        let _ = agg_id;
+        out.insert(agg.ty, struct_pod && variant_pod);
+    }
+    out
+}
+
+fn is_inline_safe_type(
+    types: &TypeInterner,
+    agg_pod_cache: &BTreeMap<TypeId, bool>,
+    ty: TypeId,
+) -> bool {
+    if is_scalar(types, ty) {
+        return true;
+    }
+    match types.kind(ty) {
+        TypeKind::Never | TypeKind::Primitive(PrimitiveType::Void) => true,
+        TypeKind::Function { .. } => true,
+        TypeKind::Nominal { .. } => agg_pod_cache.get(&ty).copied().unwrap_or(false),
+        TypeKind::Tuple(elems) => types.list(elems).iter().all(|&e| is_scalar(types, e)),
+        _ => false,
+    }
+}
+
+fn is_eligible_callee(
+    program: &MirProgram,
+    types: &TypeInterner,
+    agg_pod_cache: &BTreeMap<TypeId, bool>,
+    callee_id: MirFunctionId,
+    capture_args: &[Operand],
+    caller_facts: &FunctionLocalFacts,
+) -> bool {
+    let Some(callee) = program.function(callee_id) else {
+        return false;
+    };
+    let attrs = program.function_attrs(callee_id);
+    if attrs.is_noinline || attrs.is_cold || attrs.is_naked || attrs.is_interrupt {
+        return false;
+    }
+    let callee_captures = program.function_captures(callee);
+    let callee_params = program.function_parameters(callee);
+    let capture_count = callee_captures.len();
+    if capture_count > callee_params.len() {
+        return false;
+    }
+    match callee.kind {
+        MirFunctionKind::Function => {
+            if !callee_captures.is_empty() || !capture_args.is_empty() {
+                return false;
+            }
+        }
+        MirFunctionKind::Closure => {
+            if capture_count != capture_args.len() {
+                return false;
+            }
+            for cap in capture_args {
+                match cap {
+                    Operand::Constant(c) if is_scalar_constant(*c) => {}
+                    Operand::Copy(local) if is_single_def_immutable(caller_facts, *local) => {}
+                    _ => return false,
+                }
+            }
+        }
+        MirFunctionKind::Async => return false,
+    }
+
+    if !is_inline_safe_type(types, agg_pod_cache, callee.return_type) {
+        return false;
+    }
+    for &local in program.function_locals(callee) {
+        let Some(desc) = program.local(local) else {
+            return false;
+        };
+        if !is_inline_safe_type(types, agg_pod_cache, desc.ty) {
+            return false;
+        }
+    }
+
+    let blocks = program.function_blocks(callee);
+    if blocks.is_empty() || blocks.len() > MAX_INLINE_BLOCKS {
+        return false;
+    }
+
+    let capture_set: BTreeSet<MirLocalId> =
+        callee_params[..capture_count].iter().copied().collect();
+    let mut inst_count = 0usize;
+    for &block_id in blocks {
+        let Some(block) = program.block(block_id) else {
+            return false;
+        };
+        let insts = program.block_instructions(block);
+        inst_count += insts.len();
+        if inst_count > MAX_INLINE_INSTRUCTIONS {
+            return false;
+        }
+        for &inst_id in insts {
+            let Some(inst) = program.instruction(inst_id) else {
+                return false;
+            };
+            match inst.kind {
+                InstructionKind::Assign { target, value } => {
+                    if capture_set.contains(&target) {
+                        return false;
+                    }
+                    match value {
+                        Rvalue::Await(_)
+                        | Rvalue::Spawn(_)
+                        | Rvalue::ExternalCall { .. }
+                        | Rvalue::MakeClosure { .. } => return false,
+                        Rvalue::Call {
+                            callee: Operand::Function(target_fn),
+                            ..
+                        } if target_fn == callee_id => return false,
+                        _ => {}
+                    }
+                }
+                InstructionKind::Store { place, .. } => {
+                    if let Some(p) = program.place(place)
+                        && capture_set.contains(&p.root)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_call_site(
+    program: &mut MirProgram,
+    caller_id: MirFunctionId,
+    block_id: BasicBlockId,
+    inst_idx: usize,
+    call_target: MirLocalId,
+    callee_id: MirFunctionId,
+    capture_args: &[Operand],
     arguments: &[Operand],
-) -> Option<Rvalue> {
-    Some(match value {
-        Rvalue::Use(operand) => Rvalue::Use(substitute_operand(operand, params, arguments)?),
+    caller_facts: &FunctionLocalFacts,
+) -> Result<Option<BasicBlockId>, lpp_mir::StorageExhausted> {
+    let callee_facts = analyze_function_locals(program, callee_id);
+
+    let (
+        callee_entry,
+        callee_blocks,
+        callee_params_all,
+        callee_captures,
+        callee_locals_all,
+        single_block_term,
+        caller_block_insts,
+        caller_block_term,
+        caller_block_origin,
+    ) = {
+        let callee = program.function(callee_id).expect("callee");
+        let blocks = program.function_blocks(callee).to_vec();
+        let params_all = program.function_parameters(callee).to_vec();
+        let captures = program.function_captures(callee).to_vec();
+        let locals_all = program.function_locals(callee).to_vec();
+        let sbt = if blocks.len() == 1 {
+            program.block(blocks[0]).map(|b| b.terminator)
+        } else {
+            None
+        };
+        let caller_block = program.block(block_id).expect("caller block");
+        (
+            callee.entry,
+            blocks,
+            params_all,
+            captures,
+            locals_all,
+            sbt,
+            program.block_instructions(caller_block).to_vec(),
+            caller_block.terminator,
+            caller_block.origin,
+        )
+    };
+    let call_origin = program
+        .instruction(caller_block_insts[inst_idx])
+        .expect("call inst")
+        .origin;
+
+    let capture_count = callee_captures.len();
+    let capture_params = &callee_params_all[..capture_count];
+    let user_params = &callee_params_all[capture_count..];
+    if user_params.len() != arguments.len() {
+        return Ok(None);
+    }
+
+    let mut local_map: BTreeMap<MirLocalId, MirLocalId> = BTreeMap::new();
+    let mut subst_ops: BTreeMap<MirLocalId, Operand> = BTreeMap::new();
+    let mut new_caller_locals: Vec<MirLocalId> = Vec::new();
+    let mut entry_inits: Vec<InstructionId> = Vec::new();
+
+    // Map captures and user parameters cleanly.
+    for (&callee_local, arg_op) in capture_params
+        .iter()
+        .zip(capture_args.iter())
+        .chain(user_params.iter().zip(arguments.iter()))
+    {
+        let local_desc = *program.local(callee_local).expect("param/cap local");
+        // Parameters start with assign_count == 1 (initial incoming binding); mutated
+        // parameters have assign_count > 1 or store_count > 0.
+        let is_mutated_in_callee = callee_facts
+            .assign_count
+            .get(&callee_local)
+            .copied()
+            .unwrap_or(0)
+            > 1
+            || callee_facts
+                .store_count
+                .get(&callee_local)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+        let is_place_root = callee_facts.place_roots.contains(&callee_local);
+
+        if !is_mutated_in_callee {
+            match arg_op {
+                Operand::Copy(caller_loc) if is_single_def_immutable(caller_facts, *caller_loc) => {
+                    local_map.insert(callee_local, *caller_loc);
+                    continue;
+                }
+                Operand::Constant(c) if is_scalar_constant(*c) && !is_place_root => {
+                    subst_ops.insert(callee_local, *arg_op);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let cloned_local = program.alloc_local(MirLocal {
+            ty: local_desc.ty,
+            source: None,
+            kind: MirLocalKind::Temporary,
+            mutable: local_desc.mutable,
+            origin: local_desc.origin,
+        })?;
+        new_caller_locals.push(cloned_local);
+        local_map.insert(callee_local, cloned_local);
+        let init_inst = program.alloc_instruction(Instruction {
+            kind: InstructionKind::Assign {
+                target: cloned_local,
+                value: Rvalue::Use(*arg_op),
+            },
+            origin: call_origin,
+        })?;
+        entry_inits.push(init_inst);
+    }
+
+    let param_set: BTreeSet<MirLocalId> = callee_params_all.iter().copied().collect();
+    for callee_local in callee_locals_all {
+        if param_set.contains(&callee_local) {
+            continue;
+        }
+        let local_desc = *program.local(callee_local).expect("callee local");
+        let cloned_local = program.alloc_local(MirLocal {
+            ty: local_desc.ty,
+            source: None,
+            kind: MirLocalKind::Temporary,
+            mutable: local_desc.mutable,
+            origin: local_desc.origin,
+        })?;
+        new_caller_locals.push(cloned_local);
+        local_map.insert(callee_local, cloned_local);
+    }
+
+    program.extend_function_locals(caller_id, &new_caller_locals)?;
+
+    // Neutralize the replaced call instruction in the arena so arena-wide scans
+    // (`direct_call_count` / LTO metrics) never see an orphaned `Rvalue::Call`.
+    let old_call_id = caller_block_insts[inst_idx];
+    if let Some(inst) = program.instruction_mut(old_call_id) {
+        inst.kind = InstructionKind::Assign {
+            target: call_target,
+            value: Rvalue::Use(Operand::Copy(call_target)),
+        };
+    }
+
+    // Fast path: 1-block callee ending in `Return` can be spliced directly into `block_id`.
+    if callee_blocks.len() == 1
+        && let Some(Terminator::Return(ret_opt)) = single_block_term
+    {
+        let callee_inst_ids = {
+            let b = program.block(callee_blocks[0]).expect("callee entry");
+            program.block_instructions(b).to_vec()
+        };
+        let mut spliced: Vec<InstructionId> = Vec::with_capacity(
+            caller_block_insts.len() + entry_inits.len() + callee_inst_ids.len() + 1,
+        );
+        spliced.extend_from_slice(&caller_block_insts[..inst_idx]);
+        spliced.extend_from_slice(&entry_inits);
+        for &cid in &callee_inst_ids {
+            spliced.push(clone_instruction(program, cid, &local_map, &subst_ops)?);
+        }
+        if let Some(ret_op) = ret_opt {
+            let mapped_ret = remap_operand(ret_op, &local_map, &subst_ops);
+            let assign_ret = program.alloc_instruction(Instruction {
+                kind: InstructionKind::Assign {
+                    target: call_target,
+                    value: Rvalue::Use(mapped_ret),
+                },
+                origin: call_origin,
+            })?;
+            spliced.push(assign_ret);
+        }
+        spliced.extend_from_slice(&caller_block_insts[inst_idx + 1..]);
+        program.set_block_instructions(block_id, &spliced)?;
+        return Ok(None);
+    }
+
+    // Multi-block path: split `block_id` at `inst_idx` -> `cloned_callee_blocks` -> `cont_block`.
+    let cont_block = program.alloc_block(
+        &caller_block_insts[inst_idx + 1..],
+        caller_block_term,
+        caller_block_origin,
+    )?;
+
+    let mut block_map: BTreeMap<BasicBlockId, BasicBlockId> = BTreeMap::new();
+    let mut new_blocks: Vec<BasicBlockId> = Vec::with_capacity(callee_blocks.len() + 1);
+    for &cb in &callee_blocks {
+        let cb_origin = program.block(cb).expect("callee block").origin;
+        let nb = program.alloc_block(&[], Terminator::Unreachable, cb_origin)?;
+        block_map.insert(cb, nb);
+        new_blocks.push(nb);
+    }
+    new_blocks.push(cont_block);
+
+    for &cb in &callee_blocks {
+        let (cb_insts, cb_term) = {
+            let b = program.block(cb).expect("callee block");
+            (program.block_instructions(b).to_vec(), b.terminator)
+        };
+        let mut cloned_insts = Vec::with_capacity(cb_insts.len() + 1);
+        for cid in cb_insts {
+            cloned_insts.push(clone_instruction(program, cid, &local_map, &subst_ops)?);
+        }
+        let cloned_term = match cb_term {
+            Terminator::Goto(t) => Terminator::Goto(block_map[&t]),
+            Terminator::Branch {
+                condition,
+                then_block,
+                else_block,
+            } => Terminator::Branch {
+                condition: remap_operand(condition, &local_map, &subst_ops),
+                then_block: block_map[&then_block],
+                else_block: block_map[&else_block],
+            },
+            Terminator::SwitchEnum {
+                subject,
+                aggregate,
+                targets,
+            } => {
+                let mapped_targets: Vec<BasicBlockId> = program
+                    .switch_targets(targets)
+                    .iter()
+                    .map(|t| block_map[t])
+                    .collect();
+                let new_targets = program.alloc_switch_targets(&mapped_targets)?;
+                Terminator::SwitchEnum {
+                    subject: remap_operand(subject, &local_map, &subst_ops),
+                    aggregate,
+                    targets: new_targets,
+                }
+            }
+            Terminator::Return(ret_opt) => {
+                if let Some(ret_op) = ret_opt {
+                    let mapped_ret = remap_operand(ret_op, &local_map, &subst_ops);
+                    let assign_ret = program.alloc_instruction(Instruction {
+                        kind: InstructionKind::Assign {
+                            target: call_target,
+                            value: Rvalue::Use(mapped_ret),
+                        },
+                        origin: call_origin,
+                    })?;
+                    cloned_insts.push(assign_ret);
+                }
+                Terminator::Goto(cont_block)
+            }
+            Terminator::Unreachable => Terminator::Unreachable,
+        };
+        let nb = block_map[&cb];
+        program.set_block_instructions(nb, &cloned_insts)?;
+        if let Some(b_mut) = program.block_mut(nb) {
+            b_mut.terminator = cloned_term;
+        }
+    }
+
+    let mut head_insts = Vec::with_capacity(inst_idx + entry_inits.len());
+    head_insts.extend_from_slice(&caller_block_insts[..inst_idx]);
+    head_insts.extend_from_slice(&entry_inits);
+    program.set_block_instructions(block_id, &head_insts)?;
+    if let Some(b_mut) = program.block_mut(block_id) {
+        b_mut.terminator = Terminator::Goto(block_map[&callee_entry]);
+    }
+    program.extend_function_blocks(caller_id, &new_blocks)?;
+
+    Ok(Some(cont_block))
+}
+
+fn clone_instruction(
+    program: &mut MirProgram,
+    inst_id: InstructionId,
+    local_map: &BTreeMap<MirLocalId, MirLocalId>,
+    subst_ops: &BTreeMap<MirLocalId, Operand>,
+) -> Result<InstructionId, lpp_mir::StorageExhausted> {
+    let inst = *program.instruction(inst_id).expect("instruction");
+    let kind = match inst.kind {
+        InstructionKind::Assign { target, value } => {
+            let new_target = local_map.get(&target).copied().unwrap_or(target);
+            let new_value = clone_rvalue(program, value, local_map, subst_ops)?;
+            InstructionKind::Assign {
+                target: new_target,
+                value: new_value,
+            }
+        }
+        InstructionKind::Store { place, value } => InstructionKind::Store {
+            place: clone_place(program, place, local_map, subst_ops)?,
+            value: remap_operand(value, local_map, subst_ops),
+        },
+    };
+    program.alloc_instruction(Instruction {
+        kind,
+        origin: inst.origin,
+    })
+}
+
+fn clone_place(
+    program: &mut MirProgram,
+    place_id: MirPlaceId,
+    local_map: &BTreeMap<MirLocalId, MirLocalId>,
+    subst_ops: &BTreeMap<MirLocalId, Operand>,
+) -> Result<MirPlaceId, lpp_mir::StorageExhausted> {
+    let place = *program.place(place_id).expect("place");
+    let new_root = local_map.get(&place.root).copied().unwrap_or(place.root);
+    let orig_projs = program.place_projections(&place).to_vec();
+    let new_projs: Vec<PlaceProjection> = orig_projs
+        .into_iter()
+        .map(|p| match p {
+            PlaceProjection::ListIndex(op) => {
+                PlaceProjection::ListIndex(remap_operand(op, local_map, subst_ops))
+            }
+            other => other,
+        })
+        .collect();
+    program.alloc_place(new_root, &new_projs, place.ty, place.origin)
+}
+
+fn clone_rvalue(
+    program: &mut MirProgram,
+    value: Rvalue,
+    local_map: &BTreeMap<MirLocalId, MirLocalId>,
+    subst_ops: &BTreeMap<MirLocalId, Operand>,
+) -> Result<Rvalue, lpp_mir::StorageExhausted> {
+    Ok(match value {
+        Rvalue::Use(op) => Rvalue::Use(remap_operand(op, local_map, subst_ops)),
         Rvalue::Unary { operator, operand } => Rvalue::Unary {
             operator,
-            operand: substitute_operand(operand, params, arguments)?,
+            operand: remap_operand(operand, local_map, subst_ops),
         },
         Rvalue::Binary {
             left,
             operator,
             right,
         } => Rvalue::Binary {
-            left: substitute_operand(left, params, arguments)?,
+            left: remap_operand(left, local_map, subst_ops),
             operator,
-            right: substitute_operand(right, params, arguments)?,
+            right: remap_operand(right, local_map, subst_ops),
         },
         Rvalue::Cast { value, target } => Rvalue::Cast {
-            value: substitute_operand(value, params, arguments)?,
+            value: remap_operand(value, local_map, subst_ops),
             target,
         },
-        _ => return None,
+        Rvalue::Tuple(ops) => Rvalue::Tuple(clone_operands(program, ops, local_map, subst_ops)?),
+        Rvalue::List(ops) => Rvalue::List(clone_operands(program, ops, local_map, subst_ops)?),
+        Rvalue::ConstructStruct { aggregate, fields } => Rvalue::ConstructStruct {
+            aggregate,
+            fields: clone_operands(program, fields, local_map, subst_ops)?,
+        },
+        Rvalue::ConstructVariant {
+            aggregate,
+            variant,
+            fields,
+        } => Rvalue::ConstructVariant {
+            aggregate,
+            variant,
+            fields: clone_operands(program, fields, local_map, subst_ops)?,
+        },
+        Rvalue::Load(place) => Rvalue::Load(clone_place(program, place, local_map, subst_ops)?),
+        Rvalue::ListLen(op) => Rvalue::ListLen(remap_operand(op, local_map, subst_ops)),
+        Rvalue::Call { callee, arguments } => Rvalue::Call {
+            callee: remap_operand(callee, local_map, subst_ops),
+            arguments: clone_operands(program, arguments, local_map, subst_ops)?,
+        },
+        Rvalue::Builtin { builtin, arguments } => Rvalue::Builtin {
+            builtin,
+            arguments: clone_operands(program, arguments, local_map, subst_ops)?,
+        },
+        Rvalue::Intrinsic {
+            intrinsic,
+            type_argument,
+            arguments,
+        } => Rvalue::Intrinsic {
+            intrinsic,
+            type_argument,
+            arguments: clone_operands(program, arguments, local_map, subst_ops)?,
+        },
+        Rvalue::ExternalCall { .. }
+        | Rvalue::MakeClosure { .. }
+        | Rvalue::Await(_)
+        | Rvalue::Spawn(_) => value,
     })
 }
 
-fn substitute_operand(
+fn clone_operands(
+    program: &mut MirProgram,
+    range: lpp_mir::ListRange<Operand>,
+    local_map: &BTreeMap<MirLocalId, MirLocalId>,
+    subst_ops: &BTreeMap<MirLocalId, Operand>,
+) -> Result<lpp_mir::ListRange<Operand>, lpp_mir::StorageExhausted> {
+    let remapped: Vec<Operand> = program
+        .operands(range)
+        .iter()
+        .map(|&op| remap_operand(op, local_map, subst_ops))
+        .collect();
+    program.alloc_operands(&remapped)
+}
+
+fn remap_operand(
     operand: Operand,
-    params: &[MirLocalId],
-    arguments: &[Operand],
-) -> Option<Operand> {
+    local_map: &BTreeMap<MirLocalId, MirLocalId>,
+    subst_ops: &BTreeMap<MirLocalId, Operand>,
+) -> Operand {
     match operand {
         Operand::Copy(local) => {
-            let index = params.iter().position(|parameter| *parameter == local)?;
-            arguments.get(index).copied()
+            if let Some(&sub) = subst_ops.get(&local) {
+                sub
+            } else if let Some(&mapped) = local_map.get(&local) {
+                Operand::Copy(mapped)
+            } else {
+                operand
+            }
         }
-        Operand::Constant(constant) if is_scalar_constant(constant) => Some(operand),
-        _ => None,
+        Operand::Constant(_) | Operand::Function(_) => operand,
     }
 }
 
-fn is_scalar(types: &TypeInterner, ty: lpp_types::TypeId) -> bool {
+fn is_scalar(types: &TypeInterner, ty: TypeId) -> bool {
     matches!(
         types.kind(ty),
         TypeKind::Primitive(

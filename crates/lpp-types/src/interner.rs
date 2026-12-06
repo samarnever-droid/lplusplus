@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use lpp_hir::{DefId, ModuleId, Symbol, TypeParamId};
+use lpp_hir::{ArenaId, DefId, HirPackage, ModuleId, Symbol, TypeParamId};
 
 use crate::ids::{InferVarId, TypeId, TypeListId};
 
@@ -296,6 +296,120 @@ impl TypeInterner {
     #[must_use]
     pub const fn empty_list(&self) -> TypeListId {
         self.empty_list
+    }
+
+    #[must_use]
+    pub fn display_type(&self, id: TypeId, package: Option<&HirPackage>) -> String {
+        self.display_type_inner(id, package, 0)
+    }
+
+    fn display_type_inner(&self, id: TypeId, package: Option<&HirPackage>, depth: usize) -> String {
+        if depth > 32 {
+            return "...".to_owned();
+        }
+        match self.kind(id) {
+            TypeKind::Error => "<error>".to_owned(),
+            TypeKind::Never => "Never".to_owned(),
+            TypeKind::Primitive(p) => match p {
+                PrimitiveType::Void => "Void",
+                PrimitiveType::Bool => "Bool",
+                PrimitiveType::Int => "Int",
+                PrimitiveType::Float => "Float",
+                PrimitiveType::String => "Str",
+                PrimitiveType::Char => "Char",
+                PrimitiveType::U8 => "U8",
+                PrimitiveType::U16 => "U16",
+                PrimitiveType::U32 => "U32",
+                PrimitiveType::U64 => "U64",
+                PrimitiveType::I8 => "I8",
+                PrimitiveType::I16 => "I16",
+                PrimitiveType::I32 => "I32",
+                PrimitiveType::USize => "USize",
+                PrimitiveType::ISize => "ISize",
+                PrimitiveType::RawPtr => "RawPtr",
+                PrimitiveType::StrSlice => "StrSlice",
+                PrimitiveType::VectorI64x2 => "VectorI64x2",
+            }
+            .to_owned(),
+            TypeKind::Tuple(list) => {
+                let elems: Vec<String> = self
+                    .list(list)
+                    .iter()
+                    .map(|&e| self.display_type_inner(e, package, depth + 1))
+                    .collect();
+                if elems.len() == 1 {
+                    format!("({},)", elems[0])
+                } else {
+                    format!("({})", elems.join(", "))
+                }
+            }
+            TypeKind::List(elem) => {
+                format!(
+                    "List[{}]",
+                    self.display_type_inner(elem, package, depth + 1)
+                )
+            }
+            TypeKind::Map { key, value } => format!(
+                "Map[{}, {}]",
+                self.display_type_inner(key, package, depth + 1),
+                self.display_type_inner(value, package, depth + 1)
+            ),
+            TypeKind::Slice(elem) => {
+                format!(
+                    "Slice[{}]",
+                    self.display_type_inner(elem, package, depth + 1)
+                )
+            }
+            TypeKind::Ptr(elem) => {
+                format!("Ptr[{}]", self.display_type_inner(elem, package, depth + 1))
+            }
+            TypeKind::Task(elem) => {
+                format!(
+                    "Task[{}]",
+                    self.display_type_inner(elem, package, depth + 1)
+                )
+            }
+            TypeKind::Function { parameters, result } => {
+                let params: Vec<String> = self
+                    .list(parameters)
+                    .iter()
+                    .map(|&p| self.display_type_inner(p, package, depth + 1))
+                    .collect();
+                let ret = self.display_type_inner(result, package, depth + 1);
+                format!("fn({}) -> {ret}", params.join(", "))
+            }
+            TypeKind::Nominal {
+                definition,
+                arguments,
+            } => {
+                let base = package
+                    .and_then(|pkg| pkg.names.definitions.get(definition))
+                    .and_then(|def| package.and_then(|pkg| pkg.names.symbols.resolve(def.name)))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Type#{}", definition.raw()));
+                let args = self.list(arguments);
+                if args.is_empty() {
+                    base
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|&a| self.display_type_inner(a, package, depth + 1))
+                        .collect();
+                    format!("{base}[{}]", rendered.join(", "))
+                }
+            }
+            TypeKind::GenericParameter(param) => package
+                .and_then(|pkg| pkg.type_parameters.get(param))
+                .and_then(|tp| package.and_then(|pkg| pkg.names.symbols.resolve(tp.name)))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("T{}", param.raw())),
+            TypeKind::BoundVariable(idx) => format!("T{idx}"),
+            TypeKind::InferenceVariable(var) => format!("?T{}", var.raw()),
+            TypeKind::UnresolvedName { name, .. } => package
+                .and_then(|pkg| pkg.names.symbols.resolve(name))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("<unresolved:{}>", name.index())),
+        }
     }
 }
 

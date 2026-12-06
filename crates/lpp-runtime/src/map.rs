@@ -39,6 +39,8 @@ struct LppMap {
     entries: *mut LppMapEntry,
     cap: i64,
     len: i64,
+    /// Number of non-empty slots (live + tombstone) so load factor checks stay O(1).
+    used_slots: i64,
     /// 1 = values are ARC-managed pointers; retain on insert, release on
     /// overwrite / remove / destroy.
     arc_values: i32,
@@ -100,6 +102,7 @@ unsafe extern "C" fn map_destroy(payload: *mut c_void) {
     m.entries = std::ptr::null_mut();
     m.cap = 0;
     m.len = 0;
+    m.used_slots = 0;
 }
 
 unsafe fn alloc_entries(cap: i64) -> *mut LppMapEntry {
@@ -122,6 +125,7 @@ unsafe fn new_with_mode(arc_values: i32) -> *mut c_void {
     let m = unsafe { &mut *(payload as *mut LppMap) };
     m.cap = 16;
     m.len = 0;
+    m.used_slots = 0;
     m.arc_values = arc_values;
     m.entries = unsafe { alloc_entries(m.cap) };
     if m.entries.is_null() {
@@ -160,7 +164,9 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
         runtime_panic("out of memory while rehashing map");
     }
     m.len = 0;
+    m.used_slots = 0;
 
+    let mask = m.cap - 1;
     for i in 0..old_cap {
         let src = unsafe { &*old_entries.add(i as usize) };
         if src.occupied == OCCUPIED_LIVE {
@@ -172,9 +178,9 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
             } else {
                 hash_int(key)
             };
-            let mut idx = (h % m.cap as u64) as i64;
+            let mut idx = (h as i64) & mask;
             while unsafe { &*entry_at(m, idx) }.occupied == OCCUPIED_LIVE {
-                idx = (idx + 1) % m.cap;
+                idx = (idx + 1) & mask;
             }
             let dst = unsafe { &mut *entry_at(m, idx) };
             dst.key = key;
@@ -182,6 +188,7 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
             dst.is_str_key = is_str;
             dst.occupied = OCCUPIED_LIVE;
             m.len += 1;
+            m.used_slots += 1;
         }
     }
     unsafe { free(old_entries.cast::<c_void>()) };
@@ -193,13 +200,7 @@ unsafe fn put_internal(m: *mut LppMap, key: i64, val: i64, is_str: i32) {
     }
     let m = unsafe { &mut *m };
 
-    let mut occupied_slots = 0i64;
-    for i in 0..m.cap {
-        if unsafe { &*entry_at(m, i) }.occupied != OCCUPIED_EMPTY {
-            occupied_slots += 1;
-        }
-    }
-    if occupied_slots * 10 >= m.cap * 7 {
+    if m.used_slots * 10 >= m.cap * 7 {
         let new_cap = if m.len * 100 < m.cap * 35 {
             m.cap
         } else {
@@ -209,12 +210,13 @@ unsafe fn put_internal(m: *mut LppMap, key: i64, val: i64, is_str: i32) {
         unsafe { rehash(m, new_cap) };
     }
 
+    let mask = m.cap - 1;
     let h = if is_str != 0 {
         hash_str(key as *const c_char)
     } else {
         hash_int(key)
     };
-    let mut idx = (h % m.cap as u64) as i64;
+    let mut idx = (h as i64) & mask;
     let mut first_tombstone: i64 = -1;
 
     loop {
@@ -242,10 +244,11 @@ unsafe fn put_internal(m: *mut LppMap, key: i64, val: i64, is_str: i32) {
         if e.occupied == OCCUPIED_TOMB && first_tombstone == -1 {
             first_tombstone = idx;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
     }
 
-    if first_tombstone != -1 {
+    let reused_tombstone = first_tombstone != -1;
+    if reused_tombstone {
         idx = first_tombstone;
     }
 
@@ -261,6 +264,9 @@ unsafe fn put_internal(m: *mut LppMap, key: i64, val: i64, is_str: i32) {
     e.is_str_key = is_str;
     e.occupied = OCCUPIED_LIVE;
     m.len += 1;
+    if !reused_tombstone {
+        m.used_slots += 1;
+    }
 }
 
 /// `map_put(m, int_key, int_val)`.
@@ -292,7 +298,8 @@ unsafe fn get_int(map: *mut c_void, key: i64) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mut idx = (hash_int(key) % m.cap as u64) as i64;
+    let mask = m.cap - 1;
+    let mut idx = (hash_int(key) as i64) & mask;
     let start = idx;
     loop {
         let e = unsafe { &*entry_at(m, idx) };
@@ -302,7 +309,7 @@ unsafe fn get_int(map: *mut c_void, key: i64) -> i64 {
         if e.occupied == OCCUPIED_LIVE && e.is_str_key == 0 && e.key == key {
             return e.val;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
         if idx == start {
             break;
         }
@@ -318,7 +325,8 @@ unsafe fn get_str(map: *mut c_void, key: *const c_char) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mut idx = (hash_str(key) % m.cap as u64) as i64;
+    let mask = m.cap - 1;
+    let mut idx = (hash_str(key) as i64) & mask;
     let start = idx;
     loop {
         let e = unsafe { &*entry_at(m, idx) };
@@ -331,7 +339,7 @@ unsafe fn get_str(map: *mut c_void, key: *const c_char) -> i64 {
         {
             return e.val;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
         if idx == start {
             break;
         }
@@ -373,7 +381,8 @@ pub unsafe extern "C" fn lpp_map_has(map: *mut c_void, key: i64) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mut idx = (hash_int(key) % m.cap as u64) as i64;
+    let mask = m.cap - 1;
+    let mut idx = (hash_int(key) as i64) & mask;
     let start = idx;
     loop {
         let e = unsafe { &*entry_at(m, idx) };
@@ -383,7 +392,7 @@ pub unsafe extern "C" fn lpp_map_has(map: *mut c_void, key: i64) -> i64 {
         if e.occupied == OCCUPIED_LIVE && e.is_str_key == 0 && e.key == key {
             return 1;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
         if idx == start {
             break;
         }
@@ -405,7 +414,8 @@ pub unsafe extern "C" fn lpp_map_has_str(map: *mut c_void, key: *const c_char) -
     if m.len == 0 {
         return 0;
     }
-    let mut idx = (hash_str(key) % m.cap as u64) as i64;
+    let mask = m.cap - 1;
+    let mut idx = (hash_str(key) as i64) & mask;
     let start = idx;
     loop {
         let e = unsafe { &*entry_at(m, idx) };
@@ -418,7 +428,7 @@ pub unsafe extern "C" fn lpp_map_has_str(map: *mut c_void, key: *const c_char) -
         {
             return 1;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
         if idx == start {
             break;
         }
@@ -453,7 +463,8 @@ pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
     if m.len == 0 {
         return;
     }
-    let mut idx = (hash_int(key) % m.cap as u64) as i64;
+    let mask = m.cap - 1;
+    let mut idx = (hash_int(key) as i64) & mask;
     let start = idx;
     loop {
         let e = unsafe { &mut *entry_at(m, idx) };
@@ -468,7 +479,7 @@ pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
             m.len -= 1;
             return;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
         if idx == start {
             break;
         }
@@ -489,7 +500,8 @@ pub unsafe extern "C" fn lpp_map_remove_str(map: *mut c_void, key: *const c_char
     if m.len == 0 {
         return;
     }
-    let mut idx = (hash_str(key) % m.cap as u64) as i64;
+    let mask = m.cap - 1;
+    let mut idx = (hash_str(key) as i64) & mask;
     let start = idx;
     loop {
         let e = unsafe { &mut *entry_at(m, idx) };
@@ -508,7 +520,7 @@ pub unsafe extern "C" fn lpp_map_remove_str(map: *mut c_void, key: *const c_char
             m.len -= 1;
             return;
         }
-        idx = (idx + 1) % m.cap;
+        idx = (idx + 1) & mask;
         if idx == start {
             break;
         }
@@ -673,12 +685,16 @@ pub unsafe extern "C" fn lpp_map_clear(map: *mut c_void) {
     }
     for i in 0..m.cap {
         let e = unsafe { &mut *entry_at(m, i) };
+        if e.occupied == OCCUPIED_LIVE && e.is_str_key != 0 {
+            unsafe { lpp_arc_release(e.key as *mut c_void) };
+        }
         e.key = 0;
         e.val = 0;
         e.is_str_key = 0;
         e.occupied = OCCUPIED_EMPTY;
     }
     m.len = 0;
+    m.used_slots = 0;
 }
 
 /// `map_capacity(m)` — the current entry-table size.
@@ -692,4 +708,68 @@ pub unsafe extern "C" fn lpp_map_capacity(map: *mut c_void) -> i64 {
         return 0;
     }
     unsafe { (*(map as *mut LppMap)).cap }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_o1_put_get_remove_rehash_and_clear() {
+        unsafe {
+            let m = lpp_map_new();
+            for i in 0..200 {
+                lpp_map_put(m, i, i * 7 + 3);
+            }
+            assert_eq!(lpp_map_len(m), 200);
+            for i in 0..200 {
+                assert_eq!(lpp_map_has(m, i), 1);
+                assert_eq!(lpp_map_get(m, i), i * 7 + 3);
+            }
+            for i in (0..200).step_by(2) {
+                lpp_map_remove(m, i);
+            }
+            assert_eq!(lpp_map_len(m), 100);
+            for i in 0..200 {
+                assert_eq!(lpp_map_has(m, i), if i % 2 == 0 { 0 } else { 1 });
+            }
+            // Re-insert into tombstones and trigger rehash cleanly.
+            for i in (0..400).step_by(2) {
+                lpp_map_put(m, i, i + 1000);
+            }
+            assert_eq!(lpp_map_len(m), 300);
+            assert_eq!(lpp_map_get(m, 0), 1000);
+            assert_eq!(lpp_map_get(m, 1), 10);
+            assert_eq!(lpp_map_get(m, 398), 1398);
+
+            lpp_map_clear(m);
+            assert_eq!(lpp_map_len(m), 0);
+            lpp_map_put(m, 42, 99);
+            assert_eq!(lpp_map_get(m, 42), 99);
+            lpp_arc_release(m);
+        }
+    }
+
+    #[test]
+    fn map_50k_inserts_and_lookups_scale_linearly() {
+        let start = std::time::Instant::now();
+        unsafe {
+            let m = lpp_map_new();
+            for i in 0..50_000i64 {
+                lpp_map_put(m, i, i ^ 0x55AA);
+            }
+            let mut sum = 0i64;
+            for i in 0..50_000i64 {
+                sum = sum.wrapping_add(lpp_map_get(m, i));
+            }
+            assert_eq!(lpp_map_len(m), 50_000);
+            assert_ne!(sum, 0);
+            lpp_arc_release(m);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "50k map inserts + lookups took {elapsed:?} (expected O(1) < 500ms)"
+        );
+    }
 }

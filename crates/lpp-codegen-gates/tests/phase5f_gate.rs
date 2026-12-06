@@ -501,10 +501,11 @@ fn deterministic_object_sizes() {
 
     // Each backend is compiled twice; the objects must be byte-identical and
     // non-empty. The recorded size is the deterministic size baseline.
-    let cases: &[(
-        &str,
+    type CompileCase<'a> = (
+        &'a str,
         fn(&MirProgram, &TypeInterner, &Names<'_>) -> CompiledModule,
-    )] = &[
+    );
+    let cases: &[CompileCase<'_>] = &[
         ("cranelift", compile_cranelift),
         ("llvm", compile_llvm),
         ("wasm", compile_wasm),
@@ -550,10 +551,11 @@ fn sanitizer_clean() {
 
     // The native backends are re-linked with ASan+UBSan and executed; a clean
     // exit with no sanitizer report is required.
-    let cases: &[(
-        &str,
+    type CompileCase<'a> = (
+        &'a str,
         fn(&MirProgram, &TypeInterner, &Names<'_>) -> CompiledModule,
-    )] = &[("cranelift", compile_cranelift), ("llvm", compile_llvm)];
+    );
+    let cases: &[CompileCase<'_>] = &[("cranelift", compile_cranelift), ("llvm", compile_llvm)];
     for (label, compile) in cases {
         let module = compile(&program, &types, &names);
         let dir = workdir(&format!("san_{label}"));

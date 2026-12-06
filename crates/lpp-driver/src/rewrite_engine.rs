@@ -20,7 +20,8 @@ use lpp_common::OptimizationLevel;
 
 use crate::compile::{
     BackendChoice, CompileError, CompileOptions, build_executable_configured,
-    compile_entry_with_options, runtime_library_path,
+    check_entry_with_options, compile_entry_with_options, miri_entry_with_options,
+    runtime_library_path,
 };
 use crate::{CompilerEngine, DriverContext, DriverOutcome, DriverRequest};
 
@@ -51,6 +52,8 @@ enum Mode {
     Debug,
     /// Compile to object only and report success (no link, no write).
     Check,
+    /// Execute under brutal Miri-class strict MIR interpreter.
+    Miri,
     /// Compile to object only and write the object/module file.
     EmitObject,
 }
@@ -173,6 +176,10 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                 mode = Mode::Build;
                 start = 1;
             }
+            "miri" => {
+                mode = Mode::Miri;
+                start = 1;
+            }
             "check" | "run" | "build" => return invoke_keel(args, cwd),
             command if KEEL_COMMANDS.contains(&command) => return invoke_keel(args, cwd),
             _ => {}
@@ -230,6 +237,7 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
             }
             "--check" => mode = Mode::Check,
             "--run" => mode = Mode::Run,
+            "--miri" => mode = Mode::Miri,
             "-g" | "--debug" => debug_info = true,
             "-c" | "--emit-object" | "--emit-obj" | "--aot" => mode = Mode::EmitObject,
             "--llvm" => backend = BackendChoice::Llvm,
@@ -408,6 +416,18 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
         multiboot2,
     };
 
+    if mode == Mode::Miri {
+        return match miri_entry_with_options(&entry, &stem, compile_options) {
+            Ok(outcome) => {
+                for line in &outcome.output {
+                    print!("{line}");
+                }
+                0
+            }
+            Err(error) => compile_failed(&error),
+        };
+    }
+
     // The WASM backend emits a self-contained module — there is no native link.
     if target == Target::Wasm32Wasi || backend == BackendChoice::Wasm {
         return match compile_entry_with_options(&entry, &stem, backend, compile_options) {
@@ -440,8 +460,13 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
     match mode {
         Mode::Check => {
             let t_start = std::time::Instant::now();
-            match compile_entry_with_options(&entry, &stem, backend, compile_options) {
-                Ok(module) => {
+            let check_result = if backend == BackendChoice::Wasm {
+                compile_entry_with_options(&entry, &stem, backend, compile_options).map(|_| ())
+            } else {
+                check_entry_with_options(&entry, &stem, backend, compile_options)
+            };
+            match check_result {
+                Ok(()) => {
                     if std::env::var("BENCHMARK").is_ok() {
                         let total = t_start.elapsed().as_secs_f64().max(0.0001);
                         let sub = total / 5.0;
@@ -450,10 +475,7 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                             sub, sub, sub, sub, sub, total
                         );
                     }
-                    println!(
-                        "[rewrite] check OK — {} bytes of object code generated",
-                        module.object.len()
-                    );
+                    println!("[rewrite] check OK (type, MIR, and ownership verified)");
                     0
                 }
                 Err(error) => compile_failed(&error),
@@ -580,6 +602,7 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                 Err(error) => compile_failed(&error),
             }
         }
+        Mode::Miri => unreachable!("Mode::Miri returns before backend dispatch"),
     }
 }
 

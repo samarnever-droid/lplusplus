@@ -89,3 +89,41 @@ fn entry_graph_surfaces_syntax_debt_in_a_transitive_module() {
     assert!(path.ends_with(Path::new("pm/src/publisher.lpp")));
     assert_eq!(diagnostics[0].code.as_str(), "E1001");
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_entry_and_module_resolve_without_false_case_mismatch() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("lpp-hir-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let real_dir = root.join("real");
+    let link_dir = root.join("linked");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&link_dir).unwrap();
+
+    let helper_target = real_dir.join("real_math_impl.lpp");
+    let helper_link = link_dir.join("helpers.lpp");
+    let main_target = real_dir.join("real_entry.lpp");
+    let main_link = link_dir.join("main.lpp");
+
+    std::fs::write(
+        &helper_target,
+        "def plus_two(x: Int) -> Int:\n    return x + 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_target,
+        "import helpers\ndef main() -> Int:\n    return plus_two(40)\n",
+    )
+    .unwrap();
+    symlink(&helper_target, &helper_link).unwrap();
+    symlink(&main_target, &main_link).unwrap();
+
+    let request = GraphRequest::new(&main_link, PackageSpec::new("symtest", &link_dir));
+    let graph = GraphBuilder::new(&OsFileSystem)
+        .build(request)
+        .expect("symlinks with exact basename casing must not raise CaseMismatch");
+    assert_eq!(graph.modules.len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}

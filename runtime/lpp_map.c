@@ -23,6 +23,7 @@ typedef struct LppMap {
     LppMapEntry *entries;
     int64_t cap;
     int64_t len;
+    int64_t used_slots;
     int arc_values; /* 1 = values are ARC-managed pointers; retain on insert, release on overwrite/remove/destroy */
 } LppMap;
 
@@ -62,6 +63,7 @@ static void lpp_map_destroy(void *payload) {
     m->entries = NULL;
     m->cap = 0;
     m->len = 0;
+    m->used_slots = 0;
 }
 
 static void *lpp_map_new_with_mode(int arc_values) {
@@ -69,6 +71,7 @@ static void *lpp_map_new_with_mode(int arc_values) {
     if (!m) return NULL;
     m->cap = 16;
     m->len = 0;
+    m->used_slots = 0;
     m->arc_values = arc_values;
     m->entries = (LppMapEntry *)calloc((size_t)m->cap, sizeof(LppMapEntry));
     if (!m->entries) lpp_panic("out of memory while allocating map");
@@ -93,6 +96,8 @@ static void lpp_map_rehash(LppMap *m, int64_t new_cap) {
         lpp_panic("out of memory while rehashing map");
     }
     m->len = 0;
+    m->used_slots = 0;
+    int64_t mask = m->cap - 1;
 
     for (int64_t i = 0; i < old_cap; i++) {
         if (old_entries[i].occupied == 1) {
@@ -100,15 +105,16 @@ static void lpp_map_rehash(LppMap *m, int64_t new_cap) {
             int64_t val = old_entries[i].val;
             int is_str = old_entries[i].is_str_key;
             uint64_t h = is_str ? lpp_hash_str((const char *)(uintptr_t)key) : lpp_hash_int(key);
-            int64_t idx = (int64_t)(h % (uint64_t)m->cap);
+            int64_t idx = (int64_t)h & mask;
             while (m->entries[idx].occupied == 1) {
-                idx = (idx + 1) % m->cap;
+                idx = (idx + 1) & mask;
             }
             m->entries[idx].key = key;
             m->entries[idx].val = val;
             m->entries[idx].is_str_key = is_str;
             m->entries[idx].occupied = 1;
             m->len++;
+            m->used_slots++;
         }
     }
     free(old_entries);
@@ -116,18 +122,15 @@ static void lpp_map_rehash(LppMap *m, int64_t new_cap) {
 
 static void lpp_map_put_internal(LppMap *m, int64_t key, int64_t val, int is_str) {
     if (!m) return;
-    int64_t occupied_slots = 0;
-    for (int64_t i = 0; i < m->cap; i++) {
-        if (m->entries[i].occupied != 0) occupied_slots++;
-    }
-    if (occupied_slots * 10 >= m->cap * 7) {
+    if (m->used_slots * 10 >= m->cap * 7) {
         int64_t new_cap = (m->len * 100 < m->cap * 35) ? m->cap : m->cap * 2;
         if (new_cap < 16) new_cap = 16;
         lpp_map_rehash(m, new_cap);
     }
 
+    int64_t mask = m->cap - 1;
     uint64_t h = is_str ? lpp_hash_str((const char *)(uintptr_t)key) : lpp_hash_int(key);
-    int64_t idx = (int64_t)(h % (uint64_t)m->cap);
+    int64_t idx = (int64_t)h & mask;
     int64_t first_tombstone = -1;
 
     while (m->entries[idx].occupied != 0) {
@@ -148,10 +151,11 @@ static void lpp_map_put_internal(LppMap *m, int64_t key, int64_t val, int is_str
         if (m->entries[idx].occupied == 2 && first_tombstone == -1) {
             first_tombstone = idx;
         }
-        idx = (idx + 1) % m->cap;
+        idx = (idx + 1) & mask;
     }
 
-    if (first_tombstone != -1) {
+    int reused_tomb = (first_tombstone != -1);
+    if (reused_tomb) {
         idx = first_tombstone;
     }
 
@@ -161,6 +165,7 @@ static void lpp_map_put_internal(LppMap *m, int64_t key, int64_t val, int is_str
     m->entries[idx].is_str_key = is_str;
     m->entries[idx].occupied = 1;
     m->len++;
+    if (!reused_tomb) m->used_slots++;
 }
 
 void lpp_map_put(void *map, int64_t key, int64_t val) {
@@ -382,6 +387,7 @@ void lpp_map_clear(void *map) {
     }
     memset(m->entries, 0, sizeof(LppMapEntry) * (size_t)m->cap);
     m->len = 0;
+    m->used_slots = 0;
 }
 
 int64_t lpp_map_capacity(void *map) {

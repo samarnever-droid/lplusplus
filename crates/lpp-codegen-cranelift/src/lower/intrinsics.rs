@@ -1,8 +1,11 @@
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, MemFlags, Type as CLType, Value, types as cltypes};
+use cranelift_codegen::ir::{
+    InstBuilder, MemFlags, StackSlotData, StackSlotKind, Type as CLType, Value, types as cltypes,
+};
 use cranelift_frontend::FunctionBuilder;
+use cranelift_module::{DataDescription, Linkage, Module};
 use lpp_codegen_api::CodegenError;
-use lpp_mir::{KernelIntrinsic, Operand};
+use lpp_mir::{Constant, KernelIntrinsic, Operand};
 use lpp_types::{PrimitiveType, TypeId, TypeKind};
 
 use super::{
@@ -326,6 +329,220 @@ impl<'m> Lowering<'m> {
                 let b = coerce_to(builder, args[1], cltypes::I64);
                 let len = coerce_to(builder, args[2], cltypes::I64);
                 Some(emit_memcmp_loop(builder, a, b, len))
+            }
+            KernelIntrinsic::StackAlloc => {
+                let [Operand::Constant(Constant::Integer(bytes))] = arguments else {
+                    return Err(unsupported(inst.mir_id, "stack_alloc non-constant size"));
+                };
+                let sz = u32::try_from((*bytes).max(1)).unwrap_or(16);
+                let slot = builder.func.create_sized_stack_slot(StackSlotData {
+                    kind: StackSlotKind::ExplicitSlot,
+                    size: sz,
+                    align_shift: 4,
+                });
+                Some(builder.ins().stack_addr(cltypes::I64, slot, 0))
+            }
+            KernelIntrinsic::StaticZeroBuf => {
+                let [
+                    Operand::Constant(Constant::Integer(id)),
+                    Operand::Constant(Constant::Integer(bytes)),
+                ] = arguments
+                else {
+                    return Err(unsupported(
+                        inst.mir_id,
+                        "static_zero_buf non-constant args",
+                    ));
+                };
+                let data_id = if let Some(&existing) = self.static_bufs.get(id) {
+                    existing
+                } else {
+                    let sym = format!("__lpp_sbuf_{id}");
+                    let did = self
+                        .module
+                        .declare_data(&sym, Linkage::Local, true, false)
+                        .map_err(|e| {
+                            unsupported(inst.mir_id, Box::leak(e.to_string().into_boxed_str()))
+                        })?;
+                    let sz = usize::try_from((*bytes).max(1)).unwrap_or(64);
+                    let mut desc = DataDescription::new();
+                    desc.define_zeroinit(sz);
+                    desc.set_align(64);
+                    self.module.define_data(did, &desc).map_err(|e| {
+                        unsupported(inst.mir_id, Box::leak(e.to_string().into_boxed_str()))
+                    })?;
+                    self.static_bufs.insert(*id, did);
+                    did
+                };
+                let local_id = self.module.declare_data_in_func(data_id, builder.func);
+                Some(builder.ins().symbol_value(cltypes::I64, local_id))
+            }
+            KernelIntrinsic::BitcastI64F64 => {
+                let v = coerce_to(builder, args[0], cltypes::I64);
+                Some(builder.ins().bitcast(cltypes::F64, MemFlags::new(), v))
+            }
+            KernelIntrinsic::BitcastF64I64 => Some(builder.ins().bitcast(
+                cltypes::I64,
+                MemFlags::new(),
+                args[0],
+            )),
+            KernelIntrinsic::F32BitsToF64 => {
+                let v = coerce_to(builder, args[0], cltypes::I32);
+                let f32v = builder.ins().bitcast(cltypes::F32, MemFlags::new(), v);
+                Some(builder.ins().fpromote(cltypes::F64, f32v))
+            }
+            KernelIntrinsic::F64ToF32Bits => {
+                let f32v = builder.ins().fdemote(cltypes::F32, args[0]);
+                let i32v = builder.ins().bitcast(cltypes::I32, MemFlags::new(), f32v);
+                Some(builder.ins().uextend(cltypes::I64, i32v))
+            }
+            KernelIntrinsic::Ctlz64 => {
+                let v = coerce_to(builder, args[0], cltypes::I64);
+                Some(builder.ins().clz(v))
+            }
+            KernelIntrinsic::Cttz64 => {
+                let v = coerce_to(builder, args[0], cltypes::I64);
+                Some(builder.ins().ctz(v))
+            }
+            KernelIntrinsic::Ctpop64 => {
+                let v = coerce_to(builder, args[0], cltypes::I64);
+                Some(builder.ins().popcnt(v))
+            }
+            KernelIntrinsic::Bswap16Raw => {
+                let v = coerce_to(builder, args[0], cltypes::I64);
+                let lo = builder.ins().band_imm(v, 255);
+                let hi_s = builder.ins().ishl_imm(lo, 8);
+                let shr = builder.ins().ushr_imm(v, 8);
+                let hi = builder.ins().band_imm(shr, 255);
+                Some(builder.ins().bor(hi_s, hi))
+            }
+            KernelIntrinsic::Bswap32Raw => {
+                let v = coerce_to(builder, args[0], cltypes::I32);
+                let b = builder.ins().bswap(v);
+                Some(builder.ins().uextend(cltypes::I64, b))
+            }
+            KernelIntrinsic::Bswap64Raw => {
+                let v = coerce_to(builder, args[0], cltypes::I64);
+                Some(builder.ins().bswap(v))
+            }
+            KernelIntrinsic::Fshl32Raw | KernelIntrinsic::Fshr32Raw => {
+                let hi = coerce_to(builder, args[0], cltypes::I32);
+                let lo = coerce_to(builder, args[1], cltypes::I32);
+                let sh = coerce_to(builder, args[2], cltypes::I32);
+                let s = builder.ins().band_imm(sh, 31);
+                let w32 = builder.ins().iconst(cltypes::I32, 32);
+                let inv = builder.ins().isub(w32, s);
+                let zero = builder.ins().iconst(cltypes::I32, 0);
+                let is_z = builder.ins().icmp(IntCC::Equal, s, zero);
+                let out32 = if intrinsic == KernelIntrinsic::Fshl32Raw {
+                    let p1 = builder.ins().ishl(hi, s);
+                    let p2 = builder.ins().ushr(lo, inv);
+                    let combined = builder.ins().bor(p1, p2);
+                    builder.ins().select(is_z, hi, combined)
+                } else {
+                    let p1 = builder.ins().ushr(lo, s);
+                    let p2 = builder.ins().ishl(hi, inv);
+                    let combined = builder.ins().bor(p1, p2);
+                    builder.ins().select(is_z, lo, combined)
+                };
+                Some(builder.ins().uextend(cltypes::I64, out32))
+            }
+            KernelIntrinsic::Fshl64Raw | KernelIntrinsic::Fshr64Raw => {
+                let hi = coerce_to(builder, args[0], cltypes::I64);
+                let lo = coerce_to(builder, args[1], cltypes::I64);
+                let sh = coerce_to(builder, args[2], cltypes::I64);
+                let s = builder.ins().band_imm(sh, 63);
+                let w64 = builder.ins().iconst(cltypes::I64, 64);
+                let inv = builder.ins().isub(w64, s);
+                let zero = builder.ins().iconst(cltypes::I64, 0);
+                let is_z = builder.ins().icmp(IntCC::Equal, s, zero);
+                let out = if intrinsic == KernelIntrinsic::Fshl64Raw {
+                    let p1 = builder.ins().ishl(hi, s);
+                    let p2 = builder.ins().ushr(lo, inv);
+                    let combined = builder.ins().bor(p1, p2);
+                    builder.ins().select(is_z, hi, combined)
+                } else {
+                    let p1 = builder.ins().ushr(lo, s);
+                    let p2 = builder.ins().ishl(hi, inv);
+                    let combined = builder.ins().bor(p1, p2);
+                    builder.ins().select(is_z, lo, combined)
+                };
+                Some(out)
+            }
+            KernelIntrinsic::Smin64 => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().smin(a, b))
+            }
+            KernelIntrinsic::Smax64 => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().smax(a, b))
+            }
+            KernelIntrinsic::Umin64 => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().umin(a, b))
+            }
+            KernelIntrinsic::Umax64 => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().umax(a, b))
+            }
+            KernelIntrinsic::Iabs64 => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                Some(builder.ins().iabs(a))
+            }
+            KernelIntrinsic::UncheckedSdiv => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().sdiv(a, b))
+            }
+            KernelIntrinsic::UncheckedUdiv => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().udiv(a, b))
+            }
+            KernelIntrinsic::UncheckedSrem => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().srem(a, b))
+            }
+            KernelIntrinsic::UncheckedUrem => {
+                let a = coerce_to(builder, args[0], cltypes::I64);
+                let b = coerce_to(builder, args[1], cltypes::I64);
+                Some(builder.ins().urem(a, b))
+            }
+            KernelIntrinsic::UncheckedSdiv32 => {
+                let a = coerce_to(builder, args[0], cltypes::I32);
+                let b = coerce_to(builder, args[1], cltypes::I32);
+                let q = builder.ins().sdiv(a, b);
+                Some(builder.ins().sextend(cltypes::I64, q))
+            }
+            KernelIntrinsic::UncheckedUdiv32 => {
+                let a = coerce_to(builder, args[0], cltypes::I32);
+                let b = coerce_to(builder, args[1], cltypes::I32);
+                let q = builder.ins().udiv(a, b);
+                Some(builder.ins().uextend(cltypes::I64, q))
+            }
+            KernelIntrinsic::UncheckedSrem32 => {
+                let a = coerce_to(builder, args[0], cltypes::I32);
+                let b = coerce_to(builder, args[1], cltypes::I32);
+                let q = builder.ins().srem(a, b);
+                Some(builder.ins().sextend(cltypes::I64, q))
+            }
+            KernelIntrinsic::UncheckedUrem32 => {
+                let a = coerce_to(builder, args[0], cltypes::I32);
+                let b = coerce_to(builder, args[1], cltypes::I32);
+                let q = builder.ins().urem(a, b);
+                Some(builder.ins().uextend(cltypes::I64, q))
+            }
+            KernelIntrinsic::SqrtF64 => Some(builder.ins().sqrt(args[0])),
+            KernelIntrinsic::FloorF64 => Some(builder.ins().floor(args[0])),
+            KernelIntrinsic::CeilF64 => Some(builder.ins().ceil(args[0])),
+            KernelIntrinsic::FabsF64 => Some(builder.ins().fabs(args[0])),
+            KernelIntrinsic::FmaF64 => {
+                let p = builder.ins().fmul(args[0], args[1]);
+                Some(builder.ins().fadd(p, args[2]))
             }
             _ => unreachable!("all remaining intrinsics handled via arch imports"),
         };

@@ -104,7 +104,7 @@ fn run_with_limits(source: &str, limits: InterpreterLimits) -> (ExecutionOutcome
     let collectible = plan.pinned_types();
     let outcome = execute_mir_arc(&program, &types, entry(&program), &[], limits, &collectible)
         .unwrap_or_else(|e| panic!("ARC run failed: code={} kind={:?}", e.code(), e.kind));
-    let arc = outcome.arc.clone().expect("ARC stats");
+    let arc = outcome.arc.expect("ARC stats");
     assert_eq!(arc.pinned_live, 0, "collectible survivors leaked");
     (outcome, arc, collectible.len())
 }

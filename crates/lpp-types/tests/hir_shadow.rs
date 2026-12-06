@@ -351,3 +351,37 @@ fn shadow_inference_enforces_a_global_work_bound() {
         lpp_types::TypeError::WorkLimitExceeded { .. }
     ));
 }
+
+#[test]
+fn type_mismatch_diagnostic_renders_human_type_names_without_type_ids() {
+    let filesystem = MemoryFileSystem::with_files(&[(
+        "/diag/main.lpp",
+        concat!(
+            "struct Widget:\n",
+            "    id: Int\n",
+            "\n",
+            "def main() -> Int:\n",
+            "    w := Widget(10)\n",
+            "    x: Int = \"oops\"\n",
+            "    return w.id + x\n",
+        ),
+    )]);
+    let graph = GraphBuilder::new(&filesystem)
+        .build(GraphRequest::new(
+            "/diag/main.lpp",
+            PackageSpec::new("diag", "/diag"),
+        ))
+        .unwrap();
+    let package = lower_package(&graph, ResolutionMode::Namespaced).unwrap();
+    let error = infer_hir_package(&package, ShadowInferenceOptions::default())
+        .expect_err("Int vs Str assignment should fail");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("Int") && rendered.contains("Str"),
+        "expected human type names Int/Str, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains("TypeId("),
+        "diagnostic must not leak internal TypeId(...): {rendered}"
+    );
+}

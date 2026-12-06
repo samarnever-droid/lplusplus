@@ -1,15 +1,18 @@
-# c2lpp v0.4.0 — Native-First C-to-L++ Translator & FFI Binder
+# c2lpp v0.11.0 — Native-First C-to-L++ Translator & Safety Compiler
 
-`c2lpp` maps C types, structs, and functions directly to L++'s native ABI types (`I8`–`I64`, `U8`–`U64`, `USize`, `ISize`, `Float`, `Bool`, `Ptr[T]`, `RawPtr`, `Str`, `@repr(C)` structs) with zero `Int` erasure and zero 64-byte fat handles.
+`c2lpp` translates C headers and full C implementations / amalgamations (via Clang LLVM IR, multi-file `llvm-link -S`, and streaming emission) into pure native L++ with exact C11 layout (`@repr(C)`), zero-shell `fork`/`execvp` subprocess invocation, optional `--freestanding` bare-metal output (`static_zero_buf` `.bss` + `cpu_hlt()`), and `--safety=true` deterministic bounds/UAF/double-free/CFI protection backed by a `.bss` L1 Bloom bitset and function-wide SSA safety proving.
 
-## Memory & Performance Model
-- **`CSpan` (16 bytes)**: `@repr(C) struct CSpan { base: RawPtr, len: USize }` — fits in 2 CPU registers, stack-placed in `Frame` with zero ARC traffic, single-branch bounds + null check before direct `ptr_read[T]` / `ptr_write[T]`.
-- **`FastHandle` (8 bytes)**: Packs `(index: 32-bit | generation: 32-bit)` into a single 64-bit register when generation-checked arena handles are needed.
-- **Direct `@repr(C)` Structs & `extern "C"`**: Zero marshaling overhead.
-
-## Usage
+## CLI Usage
 ```bash
-keel add c2lpp
-lpp packages/c2lpp/src/main.lpp --backend llvm -O3 --lto --run -- --selftest
-lpp packages/c2lpp/src/main.lpp --backend llvm -O3 --lto --run -- --bench
+# Full C implementation translation via LLVM IR (default for .c inputs, --full, --translate)
+c2lpp input.c -o output.lpp [--safety=true] [--freestanding] [--auto-deps] [-- <clang flags...>]
+c2lpp --full input.c -o output.lpp [--safety=true] [--freestanding] [--auto-deps] [-I...]
+c2lpp --from-ll input.ll -o output.lpp [--safety=true] [--freestanding]
+
+# C header binding generation
+c2lpp header.h -o bindings.lpp
+
+# Built-in self-test and benchmark
+c2lpp --selftest
+c2lpp --bench
 ```

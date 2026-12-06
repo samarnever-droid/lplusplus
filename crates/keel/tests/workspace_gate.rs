@@ -168,10 +168,7 @@ fn fetch_all_writes_one_lock_for_the_whole_workspace() {
     let root = temp("lock");
     diamond(&root);
     let bare = seed_bare(&root);
-    let reg = lpp_pm::Registry::new(
-        bare.to_string_lossy().as_ref(),
-        &root.join("registry-cache"),
-    );
+    let reg = lpp_pm::Registry::new(bare.to_string_lossy().as_ref(), root.join("registry-cache"));
 
     let res = keel::commands::registry::fetch_all(&reg, &root.join("apps/app"));
     assert!(res.is_ok(), "fetch_all should succeed: {res:?}");
@@ -247,5 +244,56 @@ fn a_cyclic_workspace_fails_the_build_with_e6016() {
     );
     let err = res.expect_err("cycle must fail");
     assert!(err.contains("E6016"), "typed cycle error: {err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn keel_install_stages_workspace_path_dependencies_and_rejects_parent_escape() {
+    let root = temp("install-stage");
+    std::fs::write(
+        root.join("Keel.toml"),
+        "[workspace]\nmembers = [\"../outside\"]\n",
+    )
+    .unwrap();
+    let escape_err = lpp_pm::Workspace::discover(&root)
+        .expect_err("parent escape should fail")
+        .to_string();
+    assert!(
+        escape_err.contains("E6020") && escape_err.contains("escapes the workspace root"),
+        "expected clearer E6020 escape message, got: {escape_err}"
+    );
+
+    std::fs::write(
+        root.join("Keel.toml"),
+        "[workspace]\nmembers = [\"libpkg\", \"app\"]\n",
+    )
+    .unwrap();
+    let lib_dir = root.join("libpkg");
+    let app_dir = root.join("app");
+    std::fs::create_dir_all(lib_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src")).unwrap();
+    std::fs::write(lib_dir.join("Keel.toml"), pkg_manifest("libpkg", "")).unwrap();
+    std::fs::write(
+        lib_dir.join("src/lib.lpp"),
+        "def answer() -> Int:\n    return 42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("Keel.toml"),
+        pkg_manifest("app", "[dependencies]\nlibpkg = { path = \"../libpkg\" }"),
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/main.lpp"),
+        "import libpkg\ndef main() -> Int:\n    return answer()\n",
+    )
+    .unwrap();
+
+    keel::commands::registry::install(None, &root).expect("keel install should succeed");
+    assert!(
+        root.join(".lpp_packages/libpkg/src/lib.lpp").is_file()
+            || root.join(".lpp_packages/libpkg/lpp.toml").is_file(),
+        "keel install must stage workspace dependencies into .lpp_packages"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

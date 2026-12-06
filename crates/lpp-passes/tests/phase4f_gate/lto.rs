@@ -110,3 +110,41 @@ def main() -> Int:
     assert_eq!(direct_call_count(&optimized), before_calls);
     assert!(verify_mir(&optimized, &types).is_empty());
 }
+
+#[test]
+fn lto_inlines_multiblock_pod_enum_and_devirtualizes_capturing_closure() {
+    let source = r#"
+enum Res:
+    Ok(v: Int)
+    Err(e: Int)
+
+def parse_even(x: Int) -> Res:
+    if (x & 1) == 0:
+        return Res.Ok(x * 2)
+    return Res.Err(-1)
+
+def apply(f: fn(Int) -> Int, v: Int) -> Int:
+    return f(v)
+
+def main() -> Int:
+    offset := 5
+    cls := fn(a: Int) -> Int: a + offset
+    val := apply(cls, 10)
+    match parse_even(val):
+        Res.Ok(n):
+            return n
+        Res.Err(e):
+            return e
+"#;
+    let (original, types) = executable(source);
+    let entry = entry_function(&original);
+    let before = run_legacy(&original, &types, entry);
+    assert_eq!(before.value, ExecutionValue::Int(-1));
+
+    let mut optimized = original.clone();
+    run_optimization_with_lto(&mut optimized, &types, OptimizationLevel::O2, true).unwrap();
+    assert_eq!(direct_call_count(&optimized), 0);
+    assert!(verify_mir(&optimized, &types).is_empty());
+    let after = run_legacy(&optimized, &types, entry);
+    assert_eq!(after.value, before.value);
+}

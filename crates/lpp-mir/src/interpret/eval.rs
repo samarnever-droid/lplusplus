@@ -13,6 +13,7 @@ use crate::{Constant, InstructionKind, MirPlaceId, Operand, PlaceProjection, Rva
 mod builtins;
 mod execution;
 mod heap;
+pub(in crate::interpret) mod memory;
 mod places;
 mod value_ops;
 

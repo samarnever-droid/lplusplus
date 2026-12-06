@@ -568,7 +568,13 @@ impl<'m> Lowering<'m> {
                     .variant(*variant)
                     .expect("validated MIR retains every variant")
                     .ordinal;
-                let ptr = self.arc_alloc(inst.types, builder, layout.total_size, *aggregate);
+                let is_stack = self.stack_locals.contains_key(&(inst.mir_id, target));
+                let ptr = if is_stack {
+                    let var = *inst.local_vars.get(&target).expect("stack local variable");
+                    builder.use_var(var)
+                } else {
+                    self.arc_alloc(inst.types, builder, layout.total_size, *aggregate)
+                };
                 let tag = builder.ins().iconst(cltypes::I64, ordinal as i64);
                 builder.ins().store(MemFlags::new(), tag, ptr, 0);
                 let slots = &layout.variant_fields[ordinal as usize];
@@ -587,7 +593,7 @@ impl<'m> Lowering<'m> {
                         .ins()
                         .store(MemFlags::new(), stored, ptr, slot.offset as i32);
                 }
-                Some(ptr)
+                if is_stack { None } else { Some(ptr) }
             }
             Rvalue::Builtin { builtin, arguments } => {
                 let args = inst.program.operands(*arguments);
