@@ -513,11 +513,25 @@ def ll_zero_ext_expr(ty: Str, expr: Str) -> Str:
 
 # Strip trailing metadata/comments like `, !dbg !123`, `, !llvm.loop !6`, `; ...` from an instruction
 def ll_strip_trailing_meta(line: Str) -> Str:
+    # Most instructions have no suffix. Find the first possible cut
+    # without allocating a one-byte string for every input byte.
+    semi := str_find(line, ";")
+    meta := str_find(line, ", !")
+    mut cut := semi
+    if cut < 0 || (meta >= 0 && meta < cut):
+        cut = meta
+    if cut < 0:
+        return str_trim(line)
+    quote := str_find(line, "\"")
+    if quote < 0 || cut < quote:
+        return str_trim(str_substr(line, 0, cut))
+
+    # A quoted string can contain either marker. Scan that case with the
+    # existing escape handling, starting at the first quote.
     mut s := line
-    # Remove `; ...` comments and `, !...` metadata outside strings
     n := str_len(s)
-    mut in_str := false
-    mut i := 0
+    mut in_str := true
+    mut i := quote + 1
     while i < n:
         ch := str_substr(s, i, 1)
         if in_str:
@@ -2060,10 +2074,11 @@ def ll_emit_bb_tree(m: LLModule, lo: Int, hi: Int, num_bbs: Int, body_lines: Lis
 
 # --- Function body emitter ---
 
-def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr):
+def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -> Int:
+    start := time_ns()
     info := ll_parse_func_header(hdr)
     if len(info) < 5:
-        return
+        return time_ns() - start
     # Reset per-function variable alias table
     m.cur_var_map = map_new()
     m.cur_var_list = list_new()
@@ -2111,7 +2126,9 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr):
     if ret_lpp != "Void":
         def_hdr = str_concat(def_hdr, str_concat(" -> ", ret_lpp))
     def_hdr = str_concat(def_hdr, ":\n    unsafe:\n")
+    mut analysis_ns := time_ns() - start
     fputs(def_hdr, fp)
+    body_analysis_started := time_ns()
 
     # Pass A: Split body_lines into basic blocks
     mut num_bbs := 1
@@ -2384,6 +2401,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr):
             idx = idx + 1
         bbi = bbi + 1
 
+    analysis_ns = analysis_ns + (time_ns() - body_analysis_started)
     # Cache global base once per function if referenced
     if uses_gb:
         fputs("        _gb := _gbase()\n", fp)
@@ -2418,6 +2436,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr):
         fputs(str_concat("        mut _tf", str_concat(int_to_str(tf), ": Float = 0.0\n")), fp)
         tf = tf + 1
 
+    cfg_started := time_ns()
     # CFG predecessor + dominator analysis for dominated check propagation
     mut pred_count := list_new()
     mut single_pred := list_new()
@@ -2494,6 +2513,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr):
         if num_bbs <= 256:
             idom = ll_compute_idom(num_bbs, bb_preds, bb_succs)
 
+    analysis_ns = analysis_ns + (time_ns() - cfg_started)
     # Pass C: Emit body (balanced binary tree for multi-block functions!)
     fn_no_free := is_leaf_fn || map_has(m.fn_no_free, sym)
     use_dg := m.safety_mode && m.freestanding && fn_no_free && !m.uses_pthreads
@@ -2516,6 +2536,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr):
     else:
         ll_emit_single_bb(m, 0, 1, body_lines, bb_starts, bb_ends, label_to_bb, alloca_offs, edge_phi_map, edge_phi_lists, cross_bb, frame_size, ret_lpp, known_stack_off, known_global_off, known_u_max, gep_base_sym, gep_base_off, stack_derived, fn_no_free, use_dg, single_pred, bb_preds, bb_has_call, idom, entry_checked, entry_checked_keys, entry_fast8, entry_fast8_keys, bb_exit_checked, bb_exit_keys, bb_exit_fast8, bb_exit_fast8_keys, fast8_next, "        ", fp)
     fputs("\n", fp)
+    return analysis_ns
 
 def ll_emit_edge_phis(from_bb: Int, to_bb: Int, edge_phi_map: Map[Str, Int], edge_phi_lists: List[List[Str]], ind: Str, fp: RawPtr):
     ekey := str_concat(int_to_str(from_bb), str_concat(":", int_to_str(to_bb)))
@@ -3067,7 +3088,9 @@ def ll_translate_file(ll_path: Str, out_path: Str, safety_mode: Bool) -> Int:
     return ll_translate_file_opts(ll_path, out_path, safety_mode, false)
 
 def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, freestanding: Bool) -> Int:
+    started := time_ns()
     lines := ll_read_all_lines(ll_path)
+    parsed := time_ns()
     n_lines := len(lines)
     if n_lines == 0:
         return 1
@@ -3348,6 +3371,8 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     stk_ch = true
                 si2 = si2 + 1
 
+    analysis_finished := time_ns()
+    mut function_analysis_ns := 0
     # Open output file
     fp := fopen(out_path, "w")
     unsafe:
@@ -3453,7 +3478,7 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             while i < n_lines && lines[i] != "}":
                 list_push(body, lines[i])
                 i = i + 1
-            ll_emit_function(m, hdr, body, fp)
+            function_analysis_ns = function_analysis_ns + ll_emit_function(m, hdr, body, fp)
             fn_count = fn_count + 1
         i = i + 1
 
@@ -3667,6 +3692,11 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 fputs("        exit(rc)\n\n", fp)
 
     fclose(fp)
+    finished := time_ns()
+    if env_get("BENCHMARK") == "1":
+        analysis_ns := (analysis_finished - parsed) + function_analysis_ns
+        emission_ns := (finished - analysis_finished) - function_analysis_ns
+        print_str("C2LPP_TIMING_JSON: {\"read_and_split_ns\": " + int_to_str(parsed - started) + ", \"analysis_ns\": " + int_to_str(analysis_ns) + ", \"emission_ns\": " + int_to_str(emission_ns) + ", \"total_ns\": " + int_to_str(finished - started) + "}")
     if !freestanding:
         print_str(str_concat("c2lpp --full: translated ", str_concat(int_to_str(fn_count), str_concat(" funcs, ", str_concat(int_to_str(len(m.global_names)), str_concat(" globals (", str_concat(int_to_str(m.global_total), str_concat(" B), ", str_concat(int_to_str(len(m.extern_names)), str_concat(" externs, ", str_concat(int_to_str(len(m.needed_ind_list)), " indirect dispatchers")))))))))))
         if safety_mode:

@@ -12,15 +12,15 @@ use lpp_types::{BuiltinId, PrimitiveType, TypeId, TypeInterner, TypeKind};
 
 use super::{
     ElementClass, IMP_ARC_ALLOC, IMP_ARC_COLLECT_CYCLES, IMP_ARC_MARK_COLLECTIBLE, IMP_ARC_RELEASE,
-    IMP_ARC_RETAIN, IMP_BOOL_TO_STR, IMP_CLOSURE_DESTROY, IMP_CLOSURE_TRACE, IMP_EMPTY_STR,
-    IMP_FLOAT_TO_STR, IMP_FMOD, IMP_INT_TO_STR, IMP_LIST_GET, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL,
-    IMP_LIST_GET_FLOAT, IMP_LIST_LEN, IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH,
-    IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET, IMP_LIST_SET_ARC,
-    IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PANIC_DIV_ZERO, IMP_PGO_FLUSH,
-    IMP_PGO_HIT, IMP_PRINT_BOOL, IMP_PRINT_FLOAT, IMP_PRINT_INT, IMP_PRINT_STR, IMP_STR_CONCAT,
-    IMP_STR_EQ, IMP_TASK_AWAIT, IMP_TASK_DESTROY, IMP_TASK_NEW, IMP_TASK_POLL, IMP_TASK_TRACE,
-    IMP_TRACE_VISIT, IMP_TUPLE_ALLOC, IMP_TUPLE_TRACE, IMP_VEC_CHECKSUM, Val, element_class,
-    is_managed, is_void_type, unsupported, user_parameters, val_of_type,
+    IMP_ARC_REPLACE_OWNED, IMP_ARC_RETAIN, IMP_BOOL_TO_STR, IMP_CLOSURE_DESTROY, IMP_CLOSURE_TRACE,
+    IMP_EMPTY_STR, IMP_FLOAT_TO_STR, IMP_FMOD, IMP_INT_TO_STR, IMP_LIST_GET, IMP_LIST_GET_ARC,
+    IMP_LIST_GET_BOOL, IMP_LIST_GET_FLOAT, IMP_LIST_LEN, IMP_LIST_NEW, IMP_LIST_NEW_ARC,
+    IMP_LIST_PUSH, IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET,
+    IMP_LIST_SET_ARC, IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PANIC_DIV_ZERO,
+    IMP_PGO_FLUSH, IMP_PGO_HIT, IMP_PRINT_BOOL, IMP_PRINT_FLOAT, IMP_PRINT_INT, IMP_PRINT_STR,
+    IMP_STR_CONCAT, IMP_STR_EQ, IMP_TASK_AWAIT, IMP_TASK_DESTROY, IMP_TASK_NEW, IMP_TASK_POLL,
+    IMP_TASK_TRACE, IMP_TRACE_VISIT, IMP_TUPLE_ALLOC, IMP_TUPLE_TRACE, IMP_VEC_CHECKSUM, Val,
+    element_class, is_managed, is_void_type, unsupported, user_parameters, val_of_type,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub(crate) enum PlaceStep {
     Field {
         offset: u32,
         ty: TypeId,
+        owner_ty: TypeId,
         managed: bool,
     },
     ListIndex {
@@ -103,6 +104,7 @@ pub(crate) fn core_import_sig(name: &str) -> ImportSig {
         IMP_PRINT_BOOL => sig(&[Val::I8], None),
         IMP_FMOD => sig(&[Val::F64, Val::F64], Some(Val::F64)),
         IMP_ARC_ALLOC => sig(&[Val::I64, Val::Ptr], Some(Val::Ptr)),
+        IMP_ARC_REPLACE_OWNED => sig(&[Val::Ptr, Val::I64, Val::Ptr], None),
         IMP_ARC_RETAIN | IMP_ARC_RELEASE => sig(&[Val::Ptr], None),
         IMP_ARC_MARK_COLLECTIBLE
         | IMP_TRACE_VISIT
@@ -399,8 +401,25 @@ pub(crate) fn pre_scan(
                                 ElementClass::Bool => plan.ensure_import(IMP_LIST_SET_BOOL),
                             }
                         }
-                        if let Some(PlaceStep::Field { managed: true, .. }) = res.steps.last() {
-                            plan.ensure_import(IMP_ARC_RELEASE);
+                        match res.steps.last() {
+                            Some(PlaceStep::Field {
+                                managed: true,
+                                owner_ty,
+                                ..
+                            }) => {
+                                if plan.shared_types.contains(owner_ty) {
+                                    plan.ensure_import(IMP_ARC_REPLACE_OWNED);
+                                } else {
+                                    plan.ensure_import(IMP_ARC_RELEASE);
+                                }
+                            }
+                            None if plan.shared_types.contains(&function.ty)
+                                && is_managed(types, res.ty)
+                                && program.function_captures(function).contains(&res.root) =>
+                            {
+                                plan.ensure_import(IMP_ARC_REPLACE_OWNED);
+                            }
+                            _ => {}
                         }
                     }
                     InstructionKind::Assign { target, value } => {
@@ -1155,6 +1174,7 @@ pub(crate) fn resolve_place(
                 steps.push(PlaceStep::Field {
                     offset: slot.offset,
                     ty: slot.ty,
+                    owner_ty: current_ty,
                     managed,
                 });
                 current_ty = slot.ty;
@@ -1190,6 +1210,7 @@ pub(crate) fn resolve_place(
                 steps.push(PlaceStep::Field {
                     offset,
                     ty: element,
+                    owner_ty: current_ty,
                     managed,
                 });
                 current_ty = element;

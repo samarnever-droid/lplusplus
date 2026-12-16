@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use lpp_codegen_api::{
     Backend, CodegenError, CodegenOptions, CompiledModule, DebugSourceResolver, NameResolver,
@@ -341,6 +342,37 @@ pub(crate) fn discover_package_dependencies(entry: &Path, package_name: &str) ->
     deps
 }
 
+#[derive(Default)]
+pub(crate) struct CompileTimings {
+    pub(crate) frontend: Duration,
+    pub(crate) mir: Duration,
+    pub(crate) aot: Option<Duration>,
+    pub(crate) link: Option<Duration>,
+    pub(crate) output: Option<Duration>,
+}
+
+impl CompileTimings {
+    pub(crate) fn report(&self, started: Instant) {
+        if std::env::var_os("BENCHMARK").is_none() {
+            return;
+        }
+        let total = started.elapsed().as_secs_f64();
+        let frontend = self.frontend.as_secs_f64();
+        let mir = self.mir.as_secs_f64();
+        print!("TIMING_JSON: {{\"frontend\": {frontend:.9}, \"mir\": {mir:.9}");
+        for (name, duration) in [
+            ("aot", self.aot),
+            ("link", self.link),
+            ("output", self.output),
+        ] {
+            if let Some(duration) = duration {
+                print!(", \"{name}\": {:.9}", duration.as_secs_f64());
+            }
+        }
+        println!(", \"total\": {total:.9}}}");
+    }
+}
+
 struct PreparedMir {
     graph: lpp_hir::PackageGraph,
     package: lpp_hir::HirPackage,
@@ -368,7 +400,9 @@ fn prepare_compiled_mir(
     package_name: &str,
     backend: BackendChoice,
     options: &CompileOptions,
+    timings: &mut CompileTimings,
 ) -> Result<PreparedMir, CompileError> {
+    let frontend_start = Instant::now();
     let codegen = backend.codegen();
     if !codegen.targets().contains(&options.target) {
         return Err(CompileError::Target(format!(
@@ -419,7 +453,8 @@ fn prepare_compiled_mir(
     if profile {
         eprintln!("[profile] Type check: {:?}", t1.elapsed());
     }
-    let t2 = std::time::Instant::now();
+    let t2 = Instant::now();
+    timings.frontend = t2.duration_since(frontend_start);
 
     let mir_options = MirBuildOptions {
         max_functions: package.items.len().max(100_000),
@@ -511,6 +546,7 @@ fn prepare_compiled_mir(
     if profile {
         eprintln!("[profile] Verify + ownership: {:?}", t5.elapsed());
     }
+    timings.mir = t2.elapsed();
     Ok(PreparedMir {
         graph,
         package,
@@ -527,7 +563,23 @@ pub fn check_entry_with_options(
     backend: BackendChoice,
     options: CompileOptions,
 ) -> Result<(), CompileError> {
-    prepare_compiled_mir(entry, package_name, backend, &options).map(|_| ())
+    check_entry_timed(
+        entry,
+        package_name,
+        backend,
+        options,
+        &mut CompileTimings::default(),
+    )
+}
+
+pub(crate) fn check_entry_timed(
+    entry: &Path,
+    package_name: &str,
+    backend: BackendChoice,
+    options: CompileOptions,
+    timings: &mut CompileTimings,
+) -> Result<(), CompileError> {
+    prepare_compiled_mir(entry, package_name, backend, &options, timings).map(|_| ())
 }
 
 fn format_interpreter_error(
@@ -558,7 +610,13 @@ pub fn miri_entry_with_options(
     package_name: &str,
     options: CompileOptions,
 ) -> Result<lpp_mir::ExecutionOutcome, CompileError> {
-    let prepared = prepare_compiled_mir(entry, package_name, BackendChoice::Cranelift, &options)?;
+    let prepared = prepare_compiled_mir(
+        entry,
+        package_name,
+        BackendChoice::Cranelift,
+        &options,
+        &mut CompileTimings::default(),
+    )?;
     let entry_fn = prepared
         .program
         .functions()
@@ -602,7 +660,23 @@ pub fn compile_entry_with_options(
     backend: BackendChoice,
     options: CompileOptions,
 ) -> Result<CompiledModule, CompileError> {
-    let prepared = prepare_compiled_mir(entry, package_name, backend, &options)?;
+    compile_entry_timed(
+        entry,
+        package_name,
+        backend,
+        options,
+        &mut CompileTimings::default(),
+    )
+}
+
+pub(crate) fn compile_entry_timed(
+    entry: &Path,
+    package_name: &str,
+    backend: BackendChoice,
+    options: CompileOptions,
+    timings: &mut CompileTimings,
+) -> Result<CompiledModule, CompileError> {
+    let prepared = prepare_compiled_mir(entry, package_name, backend, &options, timings)?;
     let codegen = backend.codegen();
     let profile = std::env::var("LPP_PROFILE").is_ok();
     let t6 = std::time::Instant::now();
@@ -635,8 +709,10 @@ pub fn compile_entry_with_options(
             &codegen_options,
         )
         .map_err(CompileError::Codegen)?;
+    let codegen_time = t6.elapsed();
+    timings.aot = Some(codegen_time);
     if profile {
-        eprintln!("[profile] Cranelift codegen: {:?}", t6.elapsed());
+        eprintln!("[profile] {} codegen: {codegen_time:?}", codegen.name());
     }
     Ok(compiled)
 }
@@ -860,6 +936,22 @@ pub fn link_executable_with_libraries(
     output: &Path,
     linker: Option<&str>,
 ) -> Result<(), CompileError> {
+    link_with_runtime_path(object, libraries, runtime_lib_dir, output, linker, false)
+}
+
+fn link_with_runtime_path(
+    object: &[u8],
+    libraries: &[String],
+    runtime_lib_dir: &Path,
+    output: &Path,
+    linker: Option<&str>,
+    relative_runtime: bool,
+) -> Result<(), CompileError> {
+    let runpath = if relative_runtime {
+        "$ORIGIN".to_string()
+    } else {
+        runtime_lib_dir.display().to_string()
+    };
     for library in libraries {
         if library.is_empty()
             || library.starts_with('-')
@@ -908,9 +1000,9 @@ pub fn link_executable_with_libraries(
         || (cfg!(target_os = "windows") && !libraries.is_empty() && !force_direct);
 
     let result = if force_cc {
-        link_executable_cc(&object_path, libraries, runtime_lib_dir, output)
+        link_executable_cc(&object_path, libraries, runtime_lib_dir, output, &runpath)
     } else {
-        match link_executable_direct(&object_path, libraries, runtime_lib_dir, output) {
+        match link_executable_direct(&object_path, libraries, runtime_lib_dir, output, &runpath) {
             Ok(()) => Ok(()),
             // A genuine input/user error (missing `main`, bad object, bad
             // arguments) is reported as-is. Fall back only for limitations,
@@ -923,7 +1015,7 @@ pub fn link_executable_with_libraries(
                         "[lpp-linker] warning: direct link hit a limitation ({}); falling back to cc",
                         err.message
                     );
-                    link_executable_cc(&object_path, libraries, runtime_lib_dir, output)
+                    link_executable_cc(&object_path, libraries, runtime_lib_dir, output, &runpath)
                 } else {
                     Err(CompileError::Link(err.message))
                 }
@@ -942,6 +1034,7 @@ fn link_executable_direct(
     libraries: &[String],
     runtime_lib_dir: &Path,
     output: &Path,
+    #[cfg_attr(target_os = "windows", allow(unused_variables))] runpath: &str,
 ) -> Result<(), lpp_linker::LinkError> {
     #[cfg(target_os = "windows")]
     use lpp_linker::OutputFormat;
@@ -967,7 +1060,7 @@ fn link_executable_direct(
         needed: vec!["liblpp_runtime.so".to_string()],
         search_paths: vec![runtime_lib_dir.to_path_buf()],
         // Find the runtime cdylib at run time without LD_LIBRARY_PATH.
-        rpath: vec![runtime_lib_dir.display().to_string()],
+        rpath: vec![runpath.to_string()],
         libraries: libraries.to_vec(),
         ..Default::default()
     };
@@ -997,9 +1090,10 @@ fn link_executable_cc(
     libraries: &[String],
     runtime_lib_dir: &Path,
     output: &Path,
+    runpath: &str,
 ) -> Result<(), CompileError> {
     let compiler = std::env::var("LPP_HOST_CC").unwrap_or_else(|_| "cc".to_string());
-    let rpath = format!("-Wl,-rpath,{}", runtime_lib_dir.display());
+    let rpath = format!("-Wl,-rpath,{runpath}");
     let mut link_cmd = Command::new(&compiler);
     link_cmd
         .arg(object_path)
@@ -1031,6 +1125,7 @@ fn link_executable_cc(
     libraries: &[String],
     runtime_lib_dir: &Path,
     output: &Path,
+    _runpath: &str,
 ) -> Result<(), CompileError> {
     let compiler = std::env::var("LPP_HOST_CC").unwrap_or_else(|_| "cl.exe".to_string());
     let import_library = ["lpp_runtime.dll.lib", "lpp_runtime.lib"]
@@ -1218,20 +1313,15 @@ pub fn build_executable_with_options(
     output: &Path,
     runtime_lib_dir: &Path,
 ) -> Result<(), CompileError> {
-    let debug_info = options.debug_info;
-    let module = compile_entry_with_options(entry, package_name, backend, options)?;
     let configured = std::env::var("LPP_LINKER").ok();
-    let effective = if debug_info && configured.as_deref() != Some("direct") {
-        Some("cc")
-    } else {
-        configured.as_deref()
-    };
-    link_executable_with_libraries(
-        &module.object,
-        &module.link_libraries,
-        runtime_lib_dir,
+    build_executable_configured(
+        entry,
+        package_name,
+        backend,
+        options,
         output,
-        effective,
+        runtime_lib_dir,
+        configured.as_deref(),
     )
 }
 
@@ -1246,17 +1336,32 @@ pub fn build_executable_configured(
 ) -> Result<(), CompileError> {
     let debug_info = options.debug_info;
     let module = compile_entry_with_options(entry, package_name, backend, options)?;
-    let effective = if debug_info && linker != Some("direct") {
+    link_compiled_executable(&module, output, runtime_lib_dir, linker, debug_info, false)
+}
+
+pub(crate) fn link_compiled_executable(
+    module: &CompiledModule,
+    output: &Path,
+    runtime_lib_dir: &Path,
+    linker: Option<&str>,
+    debug_info: bool,
+    relative_runtime: bool,
+) -> Result<(), CompileError> {
+    let effective = if debug_info && (cfg!(target_os = "linux") || linker != Some("direct")) {
+        if linker == Some("direct") {
+            eprintln!("[lpp-linker] using the host linker to preserve ELF debug sections");
+        }
         Some("cc")
     } else {
         linker
     };
-    link_executable_with_libraries(
+    link_with_runtime_path(
         &module.object,
         &module.link_libraries,
         runtime_lib_dir,
         output,
         effective,
+        relative_runtime,
     )
 }
 
@@ -1332,33 +1437,31 @@ pub fn default_runtime_lib_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("target/debug"))
 }
 
-/// Spawn a newly-linked executable with bounded retries if another thread's
-/// fork briefly holds a writable file descriptor (`ETXTBSY` on Linux).
+/// Spawn a newly-linked executable, retrying a transient ETXTBSY.
 pub fn exec_status_retry(exe: &Path) -> std::io::Result<std::process::ExitStatus> {
-    let mut attempt = 0u64;
-    loop {
-        match Command::new(exe).status() {
-            Ok(status) => return Ok(status),
-            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 12 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(attempt * 2));
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    retry_executable(|| Command::new(exe).status())
 }
 
-/// Capture stdout/stderr of a newly-linked executable with bounded `ETXTBSY` retries.
+/// Capture stdout/stderr of a newly-linked executable with bounded ETXTBSY retries.
 pub fn exec_output_retry(exe: &Path) -> std::io::Result<std::process::Output> {
+    retry_executable(|| Command::new(exe).output())
+}
+
+#[cfg(unix)]
+pub(crate) fn exec_replace_retry(exe: &Path) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    retry_executable::<()>(|| Err(Command::new(exe).exec())).unwrap_err()
+}
+
+fn retry_executable<T>(mut execute: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut attempt = 0u64;
     loop {
-        match Command::new(exe).output() {
-            Ok(output) => return Ok(output),
+        match execute() {
             Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 12 => {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(attempt * 2));
+                std::thread::sleep(Duration::from_millis(attempt * 2));
             }
-            Err(err) => return Err(err),
+            result => return result,
         }
     }
 }

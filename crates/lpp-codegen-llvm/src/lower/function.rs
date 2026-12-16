@@ -13,15 +13,15 @@ use lpp_types::{PrimitiveType, TypeInterner, TypeKind};
 use super::managed::emit_unbox_from_i64;
 use super::plan::{PlaceStep, Plan, ValueClass, operand_kind, resolve_place};
 use super::{
-    ElementClass, IMP_ARC_ALLOC, IMP_ARC_MARK_COLLECTIBLE, IMP_ARC_RELEASE, IMP_ARC_RETAIN,
-    IMP_BOOL_TO_STR, IMP_CLOSURE_DESTROY, IMP_CLOSURE_TRACE, IMP_EMPTY_STR, IMP_FLOAT_TO_STR,
-    IMP_INT_TO_STR, IMP_LIST_GET, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL, IMP_LIST_GET_FLOAT,
-    IMP_LIST_LEN, IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH, IMP_LIST_PUSH_ARC,
-    IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET, IMP_LIST_SET_ARC, IMP_LIST_SET_BOOL,
-    IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PANIC_DIV_ZERO, IMP_PGO_HIT, IMP_STR_CONCAT,
-    IMP_STR_EQ, IMP_TASK_AWAIT, IMP_TASK_DESTROY, IMP_TASK_NEW, IMP_TASK_POLL, IMP_TASK_TRACE,
-    IMP_TUPLE_ALLOC, IMP_TUPLE_TRACE, Val, element_class, is_managed, is_signed_integer_kind,
-    is_void_type, llvm_sym, unsupported, user_parameters, val_of_type,
+    ElementClass, IMP_ARC_ALLOC, IMP_ARC_MARK_COLLECTIBLE, IMP_ARC_RELEASE, IMP_ARC_REPLACE_OWNED,
+    IMP_ARC_RETAIN, IMP_BOOL_TO_STR, IMP_CLOSURE_DESTROY, IMP_CLOSURE_TRACE, IMP_EMPTY_STR,
+    IMP_FLOAT_TO_STR, IMP_INT_TO_STR, IMP_LIST_GET, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL,
+    IMP_LIST_GET_FLOAT, IMP_LIST_LEN, IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH,
+    IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET, IMP_LIST_SET_ARC,
+    IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PANIC_DIV_ZERO, IMP_PGO_HIT,
+    IMP_STR_CONCAT, IMP_STR_EQ, IMP_TASK_AWAIT, IMP_TASK_DESTROY, IMP_TASK_NEW, IMP_TASK_POLL,
+    IMP_TASK_TRACE, IMP_TUPLE_ALLOC, IMP_TUPLE_TRACE, Val, element_class, is_managed,
+    is_signed_integer_kind, is_void_type, llvm_sym, unsupported, user_parameters, val_of_type,
 };
 
 pub(crate) struct FnCtx<'a> {
@@ -734,6 +734,16 @@ impl<'a> FnCtx<'a> {
                 let env_slot = self.env_slot.clone().expect("closure env");
                 let env = self.fresh();
                 self.line(format!("{env} = load ptr, ptr {env_slot}, align 8"));
+                if is_managed(self.types, res.ty)
+                    && self.plan.shared_types.contains(&self.function.ty)
+                {
+                    let value = self.coerce(&stored, slot_ty, Val::Ptr, signed);
+                    self.line(format!(
+                        "call void @{IMP_ARC_REPLACE_OWNED}(ptr {env}, i64 {}, ptr {value})",
+                        8 * cap_idx
+                    ));
+                    return Ok(());
+                }
                 let gep = self.fresh();
                 self.line(format!(
                     "{gep} = getelementptr i8, ptr {env}, i64 {}",
@@ -754,10 +764,18 @@ impl<'a> FnCtx<'a> {
             PlaceStep::Field {
                 offset,
                 ty,
+                owner_ty,
                 managed,
             } => {
                 let base = self.place_chain_base(&res)?;
                 let (new_vty, new_val) = self.owned_value(value)?;
+                if *managed && self.plan.shared_types.contains(owner_ty) {
+                    let stored = self.coerce(&new_val, new_vty, Val::Ptr, false);
+                    self.line(format!(
+                        "call void @{IMP_ARC_REPLACE_OWNED}(ptr {base}, i64 {offset}, ptr {stored})"
+                    ));
+                    return Ok(());
+                }
                 let field_ty = val_of_type(self.types, *ty, self.mir_id)?;
                 let gep = self.fresh();
                 self.line(format!(
@@ -943,6 +961,7 @@ impl<'a> FnCtx<'a> {
                             offset,
                             ty,
                             managed,
+                            ..
                         } => {
                             let fty = val_of_type(self.types, *ty, self.mir_id)?;
                             let gep = self.fresh();

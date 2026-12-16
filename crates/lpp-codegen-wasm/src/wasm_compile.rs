@@ -891,9 +891,19 @@ pub(super) fn compile_module(
     let mut export_vec: Vec<(String, u32, u8)> = Vec::new(); // (name, index, kind)
     export_vec.push(("_start".to_string(), start_index, 0x00));
     export_vec.push(("memory".to_string(), 0, 0x02));
+    let mut exported_symbols = BTreeSet::from(["_start".to_string(), "memory".to_string()]);
     for (pos, f) in funcs.iter().enumerate().take(user_count as usize) {
         if let Some(name) = &f.name {
-            export_vec.push((name.clone(), base + pos as u32, 0x00));
+            let index = base + pos as u32;
+            let mut export_name = name.clone();
+            // Keep the historical spelling of unique exports. Trait methods
+            // and monomorphizations can share a source name. The suffix
+            // contains a character that cannot occur in a source identifier.
+            if !exported_symbols.insert(export_name.clone()) {
+                export_name = format!("{name}${index}");
+                exported_symbols.insert(export_name.clone());
+            }
+            export_vec.push((export_name, index, 0x00));
         }
     }
     let mut esec = Vec::new();
@@ -1024,15 +1034,6 @@ pub(super) fn compile_module(
         enc_section(&mut module, 0, &name_sec);
     }
 
-    // Symbol sets for the census.
-    let mut exported_symbols = BTreeSet::new();
-    exported_symbols.insert("_start".to_string());
-    exported_symbols.insert("memory".to_string());
-    for f in funcs.iter().take(user_count as usize) {
-        if let Some(name) = &f.name {
-            exported_symbols.insert(name.clone());
-        }
-    }
     let mut imported_symbols = BTreeSet::new();
     for field in &import_fields {
         imported_symbols.insert(format!("wasi_snapshot_preview1.{field}"));

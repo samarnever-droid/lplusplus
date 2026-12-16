@@ -159,20 +159,20 @@ dist := p1.magnitude()
 # Enums can carry payloads (Algebraic Data Types)
 enum WebEvent:
     PageLoad
-    KeyPress(Int)
-    Click(Int, Int)
-    Message(Str)
+    KeyPress(key: Int)
+    Click(x: Int, y: Int)
+    Message(text: Str)
 
 # Pattern matching is exhaustive
 def handle_event(evt: WebEvent):
     match evt:
-        WebEvent.PageLoad =>
+        PageLoad:
             print_str("Page loaded")
-        WebEvent.KeyPress(key) =>
+        KeyPress(key):
             print_str("Key pressed: " + int_to_str(key))
-        WebEvent.Click(x, y) =>
+        Click(x, y):
             print_str("Clicked at: " + int_to_str(x) + ", " + int_to_str(y))
-        WebEvent.Message(msg) =>
+        Message(msg):
             print_str("Message received: " + msg)
 ```
 

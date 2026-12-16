@@ -29,6 +29,7 @@ jobs:
           cargo --version
           cc --version
           clang --version
+          node --version
       - name: Verify frozen v1.2 compatibility fixtures
         run: python3 scripts/check_compatibility_freeze.py
       - name: Validate Phase 0 baseline metadata
@@ -53,6 +54,8 @@ jobs:
         run: |
           cargo build --locked -p lpp -p lpp-runtime
           bash scripts/corpus_correctness.sh run
+      - name: Native and WASI audit regressions
+        run: python3 tests/test_audit_cli.py target/debug/lpp target/debug/liblpp_runtime.so
       - name: Strict runtime C compilation
         run: cc -std=c11 -Wall -Wextra -Werror -c lpp_runtime.c -o /tmp/lpp_runtime.o -pthread
       - name: C / Cranelift AOT parity suite
@@ -84,6 +87,8 @@ jobs:
           cache-on-failure: true
       - name: Check all Cranelift target backends
         run: cargo check --locked --features all-arch
+      - name: Relocate a source install and run hello
+        run: sh tests/test_source_installer.sh
 
   king20-smoke:
     runs-on: ubuntu-latest

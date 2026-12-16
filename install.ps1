@@ -128,20 +128,25 @@ function Install-Source {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw "Cargo is required for source installation. Install Rust or use a published release asset."
     }
-    Write-Host "[1/3] Building L++ compiler, linker, and Keel package manager from source..." -ForegroundColor Yellow
+    Write-Host "[1/3] Building L++ compiler, linker, Keel, and Rust runtime from source..." -ForegroundColor Yellow
     Push-Location $ProjectDir
     try {
-        cargo build --release --locked --features all-arch --bin lpp --bin lpp-link
-        if ($LASTEXITCODE -ne 0) { throw "Cargo build failed." }
-        cargo build --release --locked -p keel --bin keel
-        if ($LASTEXITCODE -ne 0) { throw "Keel build failed." }
+        cargo build --release --locked --features all-arch -p lpp -p keel -p lpp-runtime
+        if ($LASTEXITCODE -ne 0) { throw "Compiler, Keel, or Rust runtime build failed." }
     } finally {
         Pop-Location
     }
-    Write-Host "[2/3] Packaging compiler, Keel, and runtime objects..." -ForegroundColor Yellow
-    Copy-Item "$ProjectDir\target\release\lpp.exe" "$BinDir\lpp.exe" -Force
-    Copy-Item "$ProjectDir\target\release\lpp-link.exe" "$BinDir\lpp-link.exe" -Force
-    Copy-Item "$ProjectDir\target\release\keel.exe" "$BinDir\keel.exe" -Force
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+    if (-not [System.IO.Path]::IsPathRooted($targetDir)) {
+        $targetDir = Join-Path $ProjectDir $targetDir
+    }
+    $artifacts = Join-Path $targetDir 'release'
+    Write-Host "[2/3] Packaging compiler, Keel, and runtimes..." -ForegroundColor Yellow
+    Copy-Item "$artifacts\lpp.exe" "$BinDir\lpp.exe" -Force -ErrorAction Stop
+    Copy-Item "$artifacts\lpp-link.exe" "$BinDir\lpp-link.exe" -Force -ErrorAction Stop
+    Copy-Item "$artifacts\keel.exe" "$BinDir\keel.exe" -Force -ErrorAction Stop
+    Copy-Item "$artifacts\lpp_runtime.dll" "$LibDir\lpp_runtime.dll" -Force -ErrorAction Stop
+    Get-ChildItem "$artifacts\*lpp_runtime*.lib" | Copy-Item -Destination $LibDir -Force -ErrorAction Stop
     Copy-Item "$ProjectDir\lpp_runtime.c" "$LibDir\lpp_runtime.c" -Force
     if (Test-Path "$ProjectDir\pm") { Remove-Item "$InstallDir\pm" -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item "$ProjectDir\pm" "$InstallDir\pm" -Recurse -Force }
     if (Test-Path "$ProjectDir\registry") { Remove-Item "$InstallDir\registry" -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item "$ProjectDir\registry" "$InstallDir\registry" -Recurse -Force }

@@ -651,8 +651,28 @@ fn check_store_shape(
             _ => {}
         }
     }
+    let guarded_store = match resolution.steps.last() {
+        Some(PlaceStep::Field {
+            managed: true,
+            owner_ty,
+            ..
+        }) => scan.shared.contains(owner_ty),
+        None => {
+            is_managed(types, resolution.ty)
+                && program.function(mir_id).is_some_and(|function| {
+                    scan.shared.contains(&function.ty)
+                        && program
+                            .function_captures(function)
+                            .contains(&resolution.root)
+                })
+        }
+        _ => false,
+    };
+    if guarded_store {
+        scan.imports.insert(IMP_ARC_REPLACE_OWNED);
+    }
     if let Some(PlaceStep::ListIndex { element, .. }) = resolution.steps.last() {
-        match element_class(types, *element) {
+        match element_class(types, *element, mir_id)? {
             ElementClass::Managed => {
                 scan.imports.insert(IMP_LIST_SET_ARC);
             }
@@ -679,7 +699,7 @@ fn check_store_shape(
             record_value_class(scan, mir_id, resolution.root, class)?;
         }
     }
-    record_chain_gets(types, &resolution, scan.imports);
+    record_chain_gets(types, &resolution, scan.imports, mir_id)?;
     Ok(())
 }
 

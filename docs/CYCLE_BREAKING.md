@@ -153,17 +153,16 @@ deletion (Bacon & Rajan 2001; the same algorithm as CPython's cyclic gc)
 answers "could this subgraph be kept alive only by itself?" without
 tracing the whole heap:
 
-1. **Candidate buffering.** When a release leaves a *collectible* object
-   alive (new count > 0), that object *may* head a cycle that just became
-   unreachable, so it is buffered once (a `BUFFERED` header flag dedupes)
-   as `(pointer, generation)`. The generation lets the collector reject
-   an address that was freed and recycled in the meantime. Non-collectible
-   releases pay one flags load and nothing else.
-2. **Trigger.** A round runs when the buffer reaches 512 candidates, or
-   when `lpp_arc_collect_cycles()` is called explicitly — the generated
-   `main` wrapper does so before returning, and the interpreter does so
-   in its end-of-execution proof. Rounds repeat while freeing garbage
-   buffers new candidates (a cycle held only by another cycle).
+1. **Candidate buffering.** A release with more than one reference
+   buffers a collectible object once, using a `BUFFERED` header flag.
+   The hosted Rust runtime removes a buffered address before freeing its
+   storage. Trial deletion never reads a retired candidate's header.
+2. **Trigger.** The hosted runtime requests a collection after 512
+   buffer insertions or an explicit call to `lpp_arc_collect_cycles()`.
+   A destructor can request collection while it releases other objects.
+   The outer mutator drops the read guard before servicing that request.
+   The generated `main` wrapper collects before returning. Rounds repeat
+   when garbage destructors expose additional candidates.
 3. **Mark gray.** From the still-valid candidates, walk collectible edges
    (via the trace functions) building the candidate subgraph. Each node
    gets a *scratch count* = refcount − (number of incoming edges from
@@ -174,8 +173,8 @@ tracing the whole heap:
 4. **Scan.** A node with scratch count > 0 has a reference from *outside*
    the subgraph (a local, a global, an acyclic parent, another thread's
    counted reference) and is live; liveness propagates along its edges.
-   This is the reachable/unreachable distinction: no root set is ever
-   enumerated — external hold is *proved* arithmetically from refcounts.
+   The hosted Rust runtime reuses the edges captured in the gray pass
+   to propagate liveness. It traces each node once per round.
 5. **Collect.** The remaining nodes form unreachable garbage (cycles and
    everything hanging only off them). They are torn down in three
    phases — first *invalidate* every garbage header (generation bumped,

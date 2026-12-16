@@ -1,10 +1,11 @@
-# main.lpp — c2lpp v0.4.0 CLI, Self-Test, and Native Speed Benchmark.
+# main.lpp — c2lpp CLI, Self-Test, and Native Speed Benchmark.
 #
 # Usage:
 #   c2lpp <input.h|input.c> [-o output.lpp]
 #   c2lpp --selftest
 #   c2lpp --bench
 
+import version
 import cspan
 import native_types
 import translator
@@ -217,7 +218,17 @@ def run_selftest() -> Int:
         print_str("FAIL: c2lpp_translate_impl recursive struct translation")
         return 1
 
-    print_str("c2lpp v0.11.0 selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Streaming LLVM-IR-to-L++ + Freestanding + L1 Bloom Safety)")
+    # Metadata markers inside quoted operands are part of the operand.
+    quoted := "call void @\"name; , !still_inside\"()"
+    if ll_strip_trailing_meta(quoted + ", !dbg !1") != quoted || ll_strip_trailing_meta(quoted + " ; comment") != quoted:
+        print_str("FAIL: LLVM IR metadata parsing changed a quoted operand")
+        return 1
+    typed := ll_split_type_and_val("[2 x i8] zeroinitializer")
+    if typed[0] != "[2 x i8]" || typed[1] != "zeroinitializer":
+        print_str("FAIL: LLVM IR compound type split")
+        return 1
+
+    print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Streaming LLVM-IR-to-L++ + Freestanding + L1 Bloom Safety)")
     return 0
 
 def run_bench() -> Int:
@@ -244,6 +255,7 @@ def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestandin
     if file_exists(in_path) == 0:
         print_str(str_concat("FAIL: input file not found: ", in_path))
         return 1
+    clang_started := time_ns()
     pid_s := int_to_str(getpid() as Int)
     mut temp_lls := list_new()
     mut src_files := list_new()
@@ -308,6 +320,8 @@ def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestandin
             print_str("FAIL: llvm-link -S failed")
             return 1
         final_ll = linked_ll
+    if env_get("BENCHMARK") == "1":
+        print_str("C2LPP_CLANG_NS: " + int_to_str(time_ns() - clang_started))
     trc := ll_translate_file_opts(final_ll, out_path, safety, freestanding)
     cleanup_paths(temp_lls)
     return trc

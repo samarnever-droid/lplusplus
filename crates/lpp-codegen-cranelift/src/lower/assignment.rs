@@ -430,7 +430,7 @@ impl<'m> Lowering<'m> {
                         }
                         PlaceStep::ListIndex { element, index } => {
                             let idx = self.operand_value(inst, builder, index)?;
-                            match element_class(inst.types, *element) {
+                            match element_class(inst.types, *element, inst.mir_id)? {
                                 ElementClass::Managed => {
                                     let func_ref = self.import_ref(builder, IMP_LIST_GET_ARC);
                                     let call = builder.ins().call(func_ref, &[base, idx]);
@@ -486,7 +486,7 @@ impl<'m> Lowering<'m> {
                     self.mark_collectible_import(builder, list, IMP_LIST_TRACE);
                 }
                 for operand in inst.program.operands(*operands) {
-                    match element_class(inst.types, element) {
+                    match element_class(inst.types, element, inst.mir_id)? {
                         ElementClass::Managed => {
                             // Elements MOVE into the list (the
                             // oracle's `eval_operand_moved`): the

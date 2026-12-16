@@ -71,7 +71,7 @@ processes) are rejected up front with clear diagnostics. See
 | **Multi-file modules** | `import math`, `from utils import calc`, dotted paths |
 | **Native compilation** | Cranelift AOT by default; full-parity LLVM backend (`--backend llvm -O0`–`-O3`) |
 | **WebAssembly** | `--target wasm32-wasip1` emits a runnable `.wasm` module with WASI filesystem builtins and zero external tools |
-| **Direct linker** | `lpp-link` produces standalone ELF / PE / Mach-O executables and static bare-metal kernel ELFs |
+| **Direct linker** | `lpp-link` produces ELF / PE / Mach-O executables and static bare-metal kernel ELFs |
 | **Explicit vectors** | `VectorI64x2` operations in both Cranelift and LLVM |
 | **Structural tuples** | Fixed arity up to 16, structural types, destructuring, and ARC-safe managed elements |
 | **Collections & stdlib** | `List[T]`, `Map[K, V]`, `Set[T]`, `Deque[T]`, strings, buffers, files, networking, JSON, 100+ builtins |
@@ -87,13 +87,13 @@ processes) are rejected up front with clear diagnostics. See
 ## Install
 
 ```bash
-# Linux / macOS — pinned, reviewable source installation
-git clone --depth 1 --branch v0.3.2 https://github.com/samarnever-droid/lplusplus.git
+# Linux / macOS — development source from main
+git clone --depth 1 --branch main https://github.com/samarnever-droid/lplusplus.git
 cd lplusplus
 LPP_FROM_SOURCE=1 sh install.sh
 
-# Windows PowerShell — from the same pinned checkout
-git clone --depth 1 --branch v0.3.2 https://github.com/samarnever-droid/lplusplus.git
+# Windows PowerShell — development source from main
+git clone --depth 1 --branch main https://github.com/samarnever-droid/lplusplus.git
 cd lplusplus
 $env:LPP_FROM_SOURCE = "1"
 .\install.ps1
@@ -105,6 +105,28 @@ installers refuse release archives that do not have a matching checksum. Do not
 pipe a downloaded script directly into a shell. Development builds include only
 the host Cranelift ISA by default; add `--features all-arch` when building a
 cross-target compiler.
+
+For a pinned source install, check out the release tag you intend to install
+before running its installer. The commands above build development `main`.
+The checkout's executable `./lpp` wrapper uses the local release binary or builds it with Cargo.
+
+### Linux executable bundles
+
+Hosted L++ executables use the Rust runtime shared library from their build
+toolchain by default. To ship a relocatable bundle, place the matching
+`liblpp_runtime.so` beside the executable and link with `--relative-runtime`.
+
+```bash
+mkdir -p bundle
+lpp --relative-runtime app.lpp -o bundle/app
+cp /path/to/lpp-toolchain/lib/liblpp_runtime.so bundle/
+./bundle/app
+```
+
+The executable uses `$ORIGIN` as its ELF RUNPATH. Move the two files together
+on a compatible Linux host. System libraries and any external libraries your
+program links still need to be available. On Linux, `-g` uses the host linker
+so the final executable retains DWARF.
 
 ## Quick Start
 
@@ -122,6 +144,15 @@ EOF
 # Build and run
 lpp build && lpp run
 ```
+
+Use `keel test` or `lpp test` inside a Keel project to execute standalone
+`tests/*.lpp` programs with a `main` function. Use `lpp test tests/` or
+`lpp test path/to/test.lpp` to discover and run `@test` functions.
+
+`lpp --check source.lpp` validates the types, MIR and ownership checks without
+writing output. Native builds still run backend validation and linking. For
+WASI, `--check` also validates the generated WebAssembly module in memory.
+The WebAssembly backend currently lacks `args_get`.
 
 ## Language Overview
 

@@ -149,6 +149,8 @@ const WASM_LOWERED: &[&str] = &[
 /// the test does not fail (it only checks the reverse direction), so prune as
 /// they land.
 const KNOWN_GAPS: &[&str] = &[
+    // Native command-line argument access is used by the ARC audit fixture.
+    "args_get",
     // checked/wrapping integer arithmetic; `div_u`/`rem_u`/`shr_u` and the unsigned comparisons are interpreter- and cranelift-only today
     "add_checked",
     "add_wrap",

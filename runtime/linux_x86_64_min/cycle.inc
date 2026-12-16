@@ -515,3 +515,12 @@ void lpp_free(void *payload, int64_t size) {
     lpp_arc_release(payload);
 }
 
+
+/* Replace the owning edge before releasing the previous value. */
+void lpp_arc_replace_owned(void *owner, size_t offset, void *value) {
+    char *slot = (char *)owner + offset;
+    void *old;
+    memcpy(&old, slot, sizeof(old));
+    memcpy(slot, &value, sizeof(value));
+    lpp_arc_release(old);
+}

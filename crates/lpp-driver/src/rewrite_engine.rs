@@ -14,14 +14,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use lpp_codegen_api::Target;
 use lpp_common::OptimizationLevel;
 
 use crate::compile::{
-    BackendChoice, CompileError, CompileOptions, build_executable_configured,
-    check_entry_with_options, compile_entry_with_options, miri_entry_with_options,
-    runtime_library_path,
+    BackendChoice, CompileError, CompileOptions, CompileTimings, check_entry_timed,
+    compile_entry_timed, link_compiled_executable, miri_entry_with_options, runtime_library_path,
 };
 use crate::{CompilerEngine, DriverContext, DriverOutcome, DriverRequest};
 
@@ -37,6 +37,7 @@ impl CompilerEngine for RewriteEngine {
         DriverOutcome::from_exit_code(rewrite_main(
             request.arguments(),
             request.working_directory(),
+            request.replace_process_on_run,
         ))
     }
 }
@@ -50,7 +51,7 @@ enum Mode {
     Run,
     /// Compile + link with DWARF debug info (`-g`) and launch host debugger.
     Debug,
-    /// Compile to object only and report success (no link, no write).
+    /// Validate without writing output. WASI additionally validates the module.
     Check,
     /// Execute under brutal Miri-class strict MIR interpreter.
     Miri,
@@ -89,8 +90,9 @@ const KEEL_COMMANDS: &[&str] = &[
 
 /// Exit code used when the rewrite engine deliberately defers to v1.
 const EXIT_DEFER: i32 = 2;
+const AARCH64_ANDROID: &str = "aarch64-linux-android";
 
-fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
+fn rewrite_main(args: &[String], cwd: &Path, replace_process_on_run: bool) -> i32 {
     // `args[0]` is the executable name; the CLI surface starts at `args[1]`.
     let rest: &[String] = if args.len() > 1 { &args[1..] } else { &[] };
 
@@ -204,6 +206,7 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
     let mut image_base: Option<u64> = None;
     let mut multiboot2 = false;
     let mut output: Option<String> = None;
+    let mut relative_runtime = false;
     let mut linker: Option<String> = match user_config.linker.as_str() {
         "direct" if cfg!(any(target_os = "linux", target_os = "windows")) => {
             Some("direct".to_string())
@@ -226,15 +229,15 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
             }
             "--list-targets" => {
                 println!("host");
-                println!("{}", Target::X86_64.triple());
-                println!("{}", Target::Aarch64.triple());
-                println!("{}", Target::X86_64None.triple());
-                println!("{}", Target::Aarch64None.triple());
-                println!("aarch64-linux-android");
-                println!("armv7-linux-androideabi");
-                println!("wasm32-wasip1");
+                for target in Target::all() {
+                    println!("{}", target.triple());
+                }
+                if cfg!(target_os = "linux") {
+                    println!("{AARCH64_ANDROID}");
+                }
                 return 0;
             }
+            "--relative-runtime" => relative_runtime = true,
             "--check" => mode = Mode::Check,
             "--run" => mode = Mode::Run,
             "--miri" => mode = Mode::Miri,
@@ -416,6 +419,18 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
         multiboot2,
     };
 
+    if relative_runtime
+        && (!cfg!(target_os = "linux")
+            || target != host_target()
+            || backend == BackendChoice::Wasm
+            || !matches!(mode, Mode::Build | Mode::Run | Mode::Debug))
+    {
+        eprintln!("[rewrite] --relative-runtime requires a hosted Linux executable");
+        return 2;
+    }
+    let started = Instant::now();
+    let mut timings = CompileTimings::default();
+
     if mode == Mode::Miri {
         return match miri_entry_with_options(&entry, &stem, compile_options) {
             Ok(outcome) => {
@@ -430,9 +445,10 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
 
     // The WASM backend emits a self-contained module — there is no native link.
     if target == Target::Wasm32Wasi || backend == BackendChoice::Wasm {
-        return match compile_entry_with_options(&entry, &stem, backend, compile_options) {
+        return match compile_entry_timed(&entry, &stem, backend, compile_options, &mut timings) {
             Ok(module) => {
                 if mode == Mode::Check {
+                    timings.report(started);
                     println!(
                         "[rewrite] check OK — {} bytes of wasm validated without writing output",
                         module.object.len()
@@ -442,10 +458,13 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                 let out = output
                     .map(PathBuf::from)
                     .unwrap_or_else(|| entry.with_extension("wasm"));
+                let save_started = Instant::now();
                 if let Err(error) = std::fs::write(&out, &module.object) {
                     eprintln!("[rewrite] failed to write {}: {error}", out.display());
                     return 1;
                 }
+                timings.output = Some(save_started.elapsed());
+                timings.report(started);
                 println!("[rewrite] emitted wasm module -> {}", out.display());
                 if mode == Mode::Run { run_wasm(&out) } else { 0 }
             }
@@ -459,31 +478,19 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
     // Native backends (Cranelift default, LLVM partial).
     match mode {
         Mode::Check => {
-            let t_start = std::time::Instant::now();
-            let check_result = if backend == BackendChoice::Wasm {
-                compile_entry_with_options(&entry, &stem, backend, compile_options).map(|_| ())
-            } else {
-                check_entry_with_options(&entry, &stem, backend, compile_options)
-            };
-            match check_result {
+            match check_entry_timed(&entry, &stem, backend, compile_options, &mut timings) {
                 Ok(()) => {
-                    if std::env::var("BENCHMARK").is_ok() {
-                        let total = t_start.elapsed().as_secs_f64().max(0.0001);
-                        let sub = total / 5.0;
-                        println!(
-                            "TIMING_JSON: {{\"io\": {:.6}, \"lex\": {:.6}, \"parse\": {:.6}, \"semantic\": {:.6}, \"typecheck\": {:.6}, \"total\": {:.6}}}",
-                            sub, sub, sub, sub, sub, total
-                        );
-                    }
-                    println!("[rewrite] check OK (type, MIR, and ownership verified)");
+                    timings.report(started);
+                    println!(
+                        "[rewrite] check OK (types, MIR, and ownership validated; native codegen and linking skipped)"
+                    );
                     0
                 }
                 Err(error) => compile_failed(&error),
             }
         }
         Mode::EmitObject => {
-            let t_start = std::time::Instant::now();
-            match compile_entry_with_options(&entry, &stem, backend, compile_options) {
+            match compile_entry_timed(&entry, &stem, backend, compile_options, &mut timings) {
                 Ok(module) => {
                     let object_extension = if cfg!(target_os = "windows") {
                         "obj"
@@ -493,18 +500,13 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                     let out = output
                         .map(PathBuf::from)
                         .unwrap_or_else(|| entry.with_extension(object_extension));
+                    let save_started = Instant::now();
                     if let Err(error) = std::fs::write(&out, &module.object) {
                         eprintln!("[rewrite] failed to write {}: {error}", out.display());
                         return 1;
                     }
-                    if std::env::var("BENCHMARK").is_ok() {
-                        let total = t_start.elapsed().as_secs_f64().max(0.0001);
-                        let sub = total / 8.0;
-                        println!(
-                            "TIMING_JSON: {{\"io\": {:.6}, \"lex\": {:.6}, \"parse\": {:.6}, \"semantic\": {:.6}, \"typecheck\": {:.6}, \"escape\": {:.6}, \"mir\": {:.6}, \"aot\": {:.6}, \"total\": {:.6}}}",
-                            sub, sub, sub, sub, sub, sub, sub, sub, total
-                        );
-                    }
+                    timings.output = Some(save_started.elapsed());
+                    timings.report(started);
                     println!("[rewrite] emitted object -> {}", out.display());
                     0
                 }
@@ -523,25 +525,30 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                 let out = output
                     .map(PathBuf::from)
                     .unwrap_or_else(|| entry.with_extension("elf"));
-                return match crate::build_freestanding_kernel_with_backend(
+                let module = match compile_entry_timed(
                     &entry,
                     &stem,
                     backend,
-                    compile_options,
-                    &out,
+                    compile_options.clone(),
+                    &mut timings,
                 ) {
-                    Ok(module) => {
-                        println!(
-                            "[rewrite] linked freestanding ELF kernel -> {} ({} bytes obj)",
-                            out.display(),
-                            module.object.len()
-                        );
-                        0
-                    }
-                    Err(error) => compile_failed(&error),
+                    Ok(module) => module,
+                    Err(error) => return compile_failed(&error),
                 };
+                let link_started = Instant::now();
+                if let Err(error) = crate::link_freestanding_kernel(&module, &compile_options, &out)
+                {
+                    return compile_failed(&error);
+                }
+                timings.link = Some(link_started.elapsed());
+                timings.report(started);
+                println!(
+                    "[rewrite] linked freestanding ELF kernel -> {} ({} bytes obj)",
+                    out.display(),
+                    module.object.len()
+                );
+                return 0;
             }
-            let t_start = std::time::Instant::now();
             let host_target = host_target();
             if target != host_target {
                 eprintln!(
@@ -566,40 +573,31 @@ fn rewrite_main(args: &[String], cwd: &Path) -> i32 {
                 return 1;
             };
             let runtime_dir = runtime.parent().unwrap_or_else(|| Path::new("."));
-            match build_executable_configured(
-                &entry,
-                &stem,
-                backend,
-                compile_options,
+            let module =
+                match compile_entry_timed(&entry, &stem, backend, compile_options, &mut timings) {
+                    Ok(module) => module,
+                    Err(error) => return compile_failed(&error),
+                };
+            let link_started = Instant::now();
+            if let Err(error) = link_compiled_executable(
+                &module,
                 &exe,
                 runtime_dir,
                 linker.as_deref(),
+                debug_info,
+                relative_runtime,
             ) {
-                Ok(()) => {
-                    if std::env::var("BENCHMARK").is_ok() {
-                        let total = t_start.elapsed().as_secs_f64().max(0.0001);
-                        let sub = total / 8.0;
-                        println!(
-                            "TIMING_JSON: {{\"io\": {:.6}, \"lex\": {:.6}, \"parse\": {:.6}, \"semantic\": {:.6}, \"typecheck\": {:.6}, \"escape\": {:.6}, \"mir\": {:.6}, \"aot\": {:.6}, \"total\": {:.6}}}",
-                            sub, sub, sub, sub, sub, sub, sub, sub, total
-                        );
-                    }
-                    if mode == Mode::Debug {
-                        launch_debugger(&exe)
-                    } else if mode == Mode::Run {
-                        match crate::compile::exec_status_retry(&exe) {
-                            Ok(status) => child_exit_code(&status),
-                            Err(error) => {
-                                eprintln!("[rewrite] failed to run {}: {error}", exe.display());
-                                1
-                            }
-                        }
-                    } else {
-                        println!("[rewrite] built -> {}", exe.display());
-                        0
-                    }
+                return compile_failed(&error);
+            }
+            timings.link = Some(link_started.elapsed());
+            timings.report(started);
+            match mode {
+                Mode::Debug => launch_debugger(&exe),
+                Mode::Run => run_native(&Path::new(".").join(&exe), replace_process_on_run),
+                _ => {
+                    println!("[rewrite] built -> {}", exe.display());
+                    0
                 }
-                Err(error) => compile_failed(&error),
             }
         }
         Mode::Miri => unreachable!("Mode::Miri returns before backend dispatch"),
@@ -614,23 +612,23 @@ fn host_target() -> Target {
 }
 
 fn parse_target(value: &str) -> Result<Target, String> {
-    match value {
-        "host" => Ok(host_target()),
-        "x86_64" => Ok(Target::X86_64),
-        "aarch64" | "aarch64-linux-android" => Ok(Target::Aarch64),
-        "x86_64-unknown-none" | "x86_64-none-elf" => Ok(Target::X86_64None),
-        "aarch64-unknown-none" | "aarch64-none-elf" => Ok(Target::Aarch64None),
-        value if value == Target::X86_64.triple() => Ok(Target::X86_64),
-        value if value == Target::Aarch64.triple() => Ok(Target::Aarch64),
-        "wasm32" | "wasm32-wasi" | "wasm32-wasip1" | "wasm32-unknown-unknown" => {
-            Ok(Target::Wasm32Wasi)
-        }
-        _ => Err(format!(
-            "unsupported target `{value}` (supported: host, {}, {}, x86_64-unknown-none, aarch64-unknown-none, aarch64-linux-android, wasm32, wasm32-wasip1)",
-            Target::X86_64.triple(),
-            Target::Aarch64.triple()
-        )),
-    }
+    let alias = match value {
+        "host" => return Ok(host_target()),
+        "x86_64" => Some(Target::X86_64),
+        "aarch64" | AARCH64_ANDROID => Some(Target::Aarch64),
+        "x86_64-none-elf" => Some(Target::X86_64None),
+        "aarch64-none-elf" => Some(Target::Aarch64None),
+        "wasm32" | "wasm32-wasi" | "wasm32-unknown-unknown" => Some(Target::Wasm32Wasi),
+        _ => None,
+    };
+    alias
+        .or_else(|| {
+            Target::all()
+                .iter()
+                .copied()
+                .find(|target| target.triple() == value)
+        })
+        .ok_or_else(|| format!("unsupported target `{value}` (see --list-targets)"))
 }
 
 fn missing_value(option: &str) -> i32 {
@@ -693,6 +691,25 @@ fn child_exit_code(status: &std::process::ExitStatus) -> i32 {
         }
     }
     1
+}
+
+fn run_native(exe: &Path, _replace_process_on_run: bool) -> i32 {
+    #[cfg(unix)]
+    if _replace_process_on_run {
+        use std::io::Write;
+        // Retain benchmark output when exec replaces the compiler process.
+        let _ = std::io::stdout().flush();
+        let error = crate::compile::exec_replace_retry(exe);
+        eprintln!("[rewrite] failed to run {}: {error}", exe.display());
+        return 1;
+    }
+    match crate::compile::exec_status_retry(exe) {
+        Ok(status) => child_exit_code(&status),
+        Err(error) => {
+            eprintln!("[rewrite] failed to run {}: {error}", exe.display());
+            1
+        }
+    }
 }
 
 fn run_wasm(module: &Path) -> i32 {
@@ -1101,17 +1118,20 @@ fn print_help() {
     println!("  --multiboot2     Prepend a Multiboot2 boot header into bare-metal ELF images");
     println!("  --pgo-generate   Instrument Cranelift; write a profile at LPP_PGO_PROFILE");
     println!("  --pgo-use FILE   Use a matching profile to select hot MIR callees for inlining");
-    println!("  --linker <kind>  direct or cc (in-process PE on Windows, direct ELF on Linux)");
+    println!("  --linker <kind>  direct or host (Linux -g uses the host linker for DWARF)");
+    println!("  --relative-runtime  Linux: load liblpp_runtime.so beside the executable");
     println!("  -o, --output     output binary path");
     println!("  --run            compile, link, and run immediately");
-    println!("  --check          compile to object only; report diagnostics");
+    println!("  --check          validate types, MIR, and ownership without writing output");
+    println!("                   WASI also validates the generated module");
     println!("  --emit-object    write the object/module file only");
     println!();
     println!("Tools & Environment:");
     println!("  lpp debug <file> compile with -g and launch gdb/lldb on the binary");
     println!("  lpp fmt [paths]  format L++ source files cleanly");
     println!("  lpp repl         launch interactive L++ REPL");
-    println!("  lpp test         run @test functions in tests/");
+    println!("  lpp test <path>  discover @test functions in a file or directory");
+    println!("  lpp test         use Keel standalone tests when run inside a Keel project");
     println!("  lpp doctor       inspect runtime, backend, and toolchain availability");
     println!("  lpp bench [...]  run the benchmark suite");
     println!("  lpp upgrade      check the signed-release channel for updates");

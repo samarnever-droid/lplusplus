@@ -8,8 +8,8 @@
 //! keeps plain refcounting and frees deterministically at zero.
 //!
 //! Collectible objects are also refcounted normally — an acyclic value
-//! of a recursive type frees promptly at zero and never touches this
-//! module. Only when a release leaves a collectible object alive can
+//! of a recursive type frees promptly at zero. Only when a release
+//! leaves a collectible object alive can
 //! it be part of a garbage cycle, so that release buffers it as a
 //! possible cycle root. A collection (threshold-triggered, or explicit
 //! via `lpp_arc_collect_cycles`) then proves which buffered subgraphs
@@ -32,7 +32,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard};
 
 use libc::{c_void, free};
 
@@ -54,10 +54,16 @@ const COLLECT_THRESHOLD: usize = 512;
 
 /// Registered trace function per collectible payload address.
 static REGISTRY: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-/// Possible cycle roots: (payload address, generation when buffered).
-/// The generation defeats address reuse: a stale entry whose object
-/// was freed and recycled cannot match the new occupant.
-static ROOT_BUFFER: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+/// Freeing a buffered payload removes it under the mutator lock, before its
+/// storage can be reused. Track threshold pressure separately so dropping an
+/// acyclic candidate doesn't postpone a collection of the remaining roots.
+#[derive(Default)]
+struct RootBuffer {
+    candidates: HashSet<usize>,
+    buffered_since_collection: usize,
+}
+
+static ROOT_BUFFER: LazyLock<Mutex<RootBuffer>> = LazyLock::new(Mutex::default);
 /// At most one collection at a time; nested triggers (releases issued
 /// by destructors during collection) defer to the next round.
 static COLLECTING: AtomicBool = AtomicBool::new(false);
@@ -68,26 +74,38 @@ static COLLECTOR_LOCK: RwLock<()> = RwLock::new(());
 
 thread_local! {
     static IN_COLLECTOR: Cell<bool> = const { Cell::new(false) };
+    static MUTATOR_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static COLLECTION_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) struct CollectorReadGuard(Option<RwLockReadGuard<'static, ()>>);
+pub(crate) struct CollectorReadGuard {
+    lock: Option<RwLockReadGuard<'static, ()>>,
+}
 
 impl Drop for CollectorReadGuard {
     fn drop(&mut self) {
-        drop(self.0.take());
+        MUTATOR_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        if let Some(lock) = self.lock.take() {
+            drop(lock);
+            if COLLECTION_REQUESTED.with(|requested| requested.replace(false)) {
+                unsafe { lpp_arc_collect_cycles() };
+            }
+        }
     }
 }
 
-/// Acquire shared mutator access against concurrent trial-deletion collection.
-/// Re-entrant calls from destructors invoked on the active collector thread
-/// bypass the read lock because that thread already holds the write lock.
+/// Destructors can release children recursively. Only the outer mutator
+/// takes the read lock, since even a second read can block behind a writer.
+/// The collector's own destructors run while it already holds the write lock.
 pub(crate) fn enter_collectible_mutator() -> CollectorReadGuard {
-    if IN_COLLECTOR.with(Cell::get) {
-        return CollectorReadGuard(None);
-    }
-    CollectorReadGuard(Some(
-        COLLECTOR_LOCK.read().unwrap_or_else(|e| e.into_inner()),
-    ))
+    let outermost = MUTATOR_DEPTH.with(|depth| {
+        let previous = depth.get();
+        depth.set(previous + 1);
+        previous == 0
+    });
+    let lock = (outermost && !IN_COLLECTOR.with(Cell::get))
+        .then(|| COLLECTOR_LOCK.read().unwrap_or_else(|e| e.into_inner()));
+    CollectorReadGuard { lock }
 }
 
 struct ActiveCollectorScope;
@@ -155,35 +173,37 @@ pub unsafe extern "C" fn lpp_arc_mark_collectible(ptr: *mut c_void, trace: Optio
     }
 }
 
-/// Remove a collectible object from the registry (normal free path).
-/// Destructor-keyed entries are per-type and stay for the process
-/// lifetime, so the common case is a no-op that never touches the
-/// lock; only destructor-less fallback entries are removed per object.
+/// Remove a collectible before freeing it. The caller holds either the
+/// collector write lock or a mutator guard.
 pub(crate) fn deregister(ptr: *mut c_void) {
-    if unsafe { destructor_of(ptr) }.is_some() {
-        return;
+    let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
+    if flags & ARC_FLAG_BUFFERED != 0 {
+        let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+        buffer.candidates.remove(&(ptr as usize));
     }
-    with_registry(|registry| {
-        registry.remove(&(ptr as usize));
-    });
+    if unsafe { destructor_of(ptr) }.is_none() {
+        with_registry(|registry| {
+            registry.remove(&(ptr as usize));
+        });
+    }
 }
 
-/// Buffer a collectible object as a possible cycle root after a
-/// release that did not free it. No-op for unmarked objects, so plain
-/// ARC traffic on acyclic types pays only one flags load.
-pub(crate) fn note_possible_root_buffer(ptr: *mut c_void) -> bool {
+/// Buffer a collectible object before releasing one of multiple references.
+pub(crate) fn note_possible_root_buffer(ptr: *mut c_void) {
     let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
-    if flags & ARC_FLAG_COLLECTIBLE == 0 || flags & ARC_FLAG_BUFFERED != 0 {
-        return false;
+    if flags & ARC_FLAG_BUFFERED != 0 {
+        return;
     }
     let previous = unsafe { (*flags_cell(ptr)).fetch_or(ARC_FLAG_BUFFERED, Ordering::AcqRel) };
     if previous & ARC_FLAG_BUFFERED != 0 {
-        return false; // another thread buffered it first
+        return; // another thread buffered it first
     }
-    let generation = unsafe { (*generation_cell(ptr)).load(Ordering::Acquire) };
     let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    buffer.push((ptr as usize, generation));
-    buffer.len() >= COLLECT_THRESHOLD
+    buffer.candidates.insert(ptr as usize);
+    buffer.buffered_since_collection = buffer.buffered_since_collection.saturating_add(1);
+    if buffer.buffered_since_collection >= COLLECT_THRESHOLD && !IN_COLLECTOR.with(Cell::get) {
+        COLLECTION_REQUESTED.with(|requested| requested.set(true));
+    }
 }
 
 /// The trace sink: trace functions report each owned child here.
@@ -214,116 +234,140 @@ pub unsafe extern "C" fn lpp_trace_visit(ctx: *mut c_void, child: *mut c_void) {
 /// Caller must uphold the L++ cycle-collector ABI; any non-null ARC payload, trace context, and trace callback pointers must be valid for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_arc_collect_cycles() {
-    if IN_COLLECTOR.with(Cell::get) || COLLECTING.swap(true, Ordering::AcqRel) {
-        return; // a collection is already running (possibly ours)
+    if IN_COLLECTOR.with(Cell::get) {
+        return;
+    }
+    if MUTATOR_DEPTH.with(Cell::get) != 0 {
+        COLLECTION_REQUESTED.with(|requested| requested.set(true));
+        return;
+    }
+    if COLLECTING.swap(true, Ordering::AcqRel) {
+        return;
     }
     let _write_guard = COLLECTOR_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let _scope = ActiveCollectorScope::enter();
     loop {
         let freed = unsafe { collect_round() };
-        let pending = ROOT_BUFFER.lock().map(|b| b.len()).unwrap_or(0);
-        if freed == 0 || pending == 0 {
+        let pending = !ROOT_BUFFER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .candidates
+            .is_empty();
+        if freed == 0 || !pending {
             break;
         }
     }
 }
 
+struct TrialNode {
+    addr: usize,
+    trace: LppTraceFn,
+    remaining: i64,
+    edges: std::ops::Range<usize>,
+    live: bool,
+}
+
+/// Read the trace and initial count of a new node in the trial graph.
+fn trial_node(addr: usize, registry: &HashMap<usize, usize>) -> Option<TrialNode> {
+    let ptr = addr as *mut c_void;
+    if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
+        return None;
+    }
+    let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
+    if flags & ARC_FLAG_COLLECTIBLE == 0 {
+        return None;
+    }
+    let remaining = i64::from(unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) });
+    if remaining <= 0 {
+        return None;
+    }
+    let trace = *registry.get(&registry_key(ptr))?;
+    Some(TrialNode {
+        addr,
+        trace: unsafe { std::mem::transmute::<usize, LppTraceFn>(trace) },
+        remaining,
+        edges: 0..0,
+        live: false,
+    })
+}
+
 /// One trial-deletion round over the currently buffered roots.
 /// Returns how many nodes were reclaimed.
 unsafe fn collect_round() -> usize {
-    let candidates: Vec<(usize, i32)> = {
+    let candidates = {
         let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *buffer)
+        buffer.buffered_since_collection = 0;
+        std::mem::take(&mut buffer.candidates)
     };
     if candidates.is_empty() {
         return 0;
     }
 
-    // Validate roots and seed the gray set. An entry is usable only if
-    // it still names the same live collectible object.
-    let mut scratch: HashMap<usize, i64> = HashMap::new();
-    let mut stack: Vec<usize> = Vec::new();
-    for (addr, generation) in candidates {
+    // The registry is mostly keyed by type. Snapshot it once per round so
+    // visits do not take its mutex and callbacks run without that mutex held.
+    let registry = with_registry(|registry| registry.clone());
+    let mut indices = HashMap::with_capacity(candidates.len());
+    let mut nodes = Vec::with_capacity(candidates.len());
+    for addr in candidates {
         let ptr = addr as *mut c_void;
-        if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
-            continue;
+        unsafe { (*flags_cell(ptr)).fetch_and(!ARC_FLAG_BUFFERED, Ordering::AcqRel) };
+        if let Some(node) = trial_node(addr, &registry) {
+            indices.insert(addr, nodes.len());
+            nodes.push(node);
         }
-        let flags = unsafe { (*flags_cell(ptr)).fetch_and(!ARC_FLAG_BUFFERED, Ordering::AcqRel) };
-        if flags & ARC_FLAG_COLLECTIBLE == 0 {
-            continue;
-        }
-        if unsafe { (*generation_cell(ptr)).load(Ordering::Acquire) } != generation {
-            continue; // stale entry: the address was recycled
-        }
-        let count = unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) };
-        if count <= 0 || scratch.contains_key(&addr) {
-            continue;
-        }
-        if with_registry(|registry| !registry.contains_key(&registry_key(ptr))) {
-            continue; // no trace: can never be proven garbage
-        }
-        scratch.insert(addr, count as i64);
-        stack.push(addr);
     }
 
-    // Mark-gray: subtract one scratch count per internal edge.
-    let mut children: Vec<usize> = Vec::new();
-    while let Some(addr) = stack.pop() {
-        children.clear();
-        trace_children(addr, &mut children);
+    // Mark gray. Trace each node once and retain just the in-graph edges so
+    // the liveness pass can walk dense indices without retracing or hashing.
+    let mut edges = Vec::with_capacity(nodes.len());
+    let mut children = Vec::<usize>::new();
+    let mut scanned = 0;
+    while scanned < nodes.len() {
+        let node = &nodes[scanned];
+        let ctx = (&mut children as *mut Vec<usize>).cast::<c_void>();
+        unsafe { (node.trace)(node.addr as *mut c_void, ctx) };
+        let first_edge = edges.len();
         for child in children.drain(..) {
-            let child_ptr = child as *mut c_void;
-            if !is_valid_arc_ptr(child_ptr) || is_immortal(child_ptr) {
-                continue;
-            }
-            let flags = unsafe { (*flags_cell(child_ptr)).load(Ordering::Acquire) };
-            if flags & ARC_FLAG_COLLECTIBLE == 0 {
-                continue; // acyclic-typed child: freed by refcount, not by us
-            }
-            let count = unsafe { (*refcount_cell(child_ptr)).load(Ordering::Acquire) };
-            if count <= 0 {
-                continue;
-            }
-            match scratch.entry(child) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() -= 1,
+            let index = match indices.entry(child) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    if with_registry(|registry| !registry.contains_key(&registry_key(child_ptr))) {
-                        // Untraceable collectible: treat as externally
-                        // held so nothing behind it is reclaimed.
-                        entry.insert(1);
-                    } else {
-                        entry.insert(count as i64 - 1);
-                        stack.push(child);
-                    }
+                    let Some(child) = trial_node(child, &registry) else {
+                        continue;
+                    };
+                    let index = nodes.len();
+                    entry.insert(index);
+                    nodes.push(child);
+                    index
                 }
-            }
+            };
+            nodes[index].remaining -= 1;
+            edges.push(index);
         }
-    }
-    if scratch.is_empty() {
-        return 0;
+        nodes[scanned].edges = first_edge..edges.len();
+        scanned += 1;
     }
 
-    // Scan: externally referenced nodes (scratch > 0) are live roots;
-    // everything reachable from them (through collectible edges) lives.
-    let mut garbage: HashSet<usize> = scratch.keys().copied().collect();
-    let mut live_stack: Vec<usize> = scratch
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(addr, _)| *addr)
-        .collect();
-    while let Some(addr) = live_stack.pop() {
-        if !garbage.remove(&addr) {
-            continue;
+    // An edge from outside the trial graph leaves a positive count. Mark
+    // these roots and every node they reach before invalidating garbage.
+    let mut live = Vec::new();
+    for (index, node) in nodes.iter_mut().enumerate() {
+        if node.remaining > 0 {
+            node.live = true;
+            live.push(index);
         }
-        children.clear();
-        trace_children(addr, &mut children);
-        for child in children.drain(..) {
-            if garbage.contains(&child) {
-                live_stack.push(child);
+    }
+    let mut live_count = 0;
+    while let Some(index) = live.pop() {
+        live_count += 1;
+        for &child in &edges[nodes[index].edges.clone()] {
+            if !nodes[child].live {
+                nodes[child].live = true;
+                live.push(child);
             }
         }
     }
-    if garbage.is_empty() {
+    let garbage_count = nodes.len() - live_count;
+    if garbage_count == 0 {
         return 0;
     }
 
@@ -332,9 +376,9 @@ unsafe fn collect_round() -> usize {
     // then run destructors (which release references leaving the set)
     // and free the blocks with the same accounting as a normal drop.
     let mut doomed: Vec<(usize, Option<unsafe extern "C" fn(*mut c_void)>, usize)> =
-        Vec::with_capacity(garbage.len());
-    for addr in &garbage {
-        let ptr = *addr as *mut c_void;
+        Vec::with_capacity(garbage_count);
+    for node in nodes.iter().filter(|node| !node.live) {
+        let ptr = node.addr as *mut c_void;
         // Capture both values before clearing flags: HAS_DTOR lives in the
         // flags word and determines whether an 8-byte prefix exists.
         let (destructor, base) = unsafe { destructor_and_allocation_base(ptr) };
@@ -345,7 +389,7 @@ unsafe fn collect_round() -> usize {
             (*magic_cell(ptr)).store(0, Ordering::Release);
             (*flags_cell(ptr)).store(0, Ordering::Release);
         }
-        doomed.push((*addr, destructor, base));
+        doomed.push((node.addr, destructor, base));
     }
     // Deterministic teardown order (address order) across runs.
     // Destructors first, storage second: a member destructor that
@@ -363,17 +407,7 @@ unsafe fn collect_round() -> usize {
     for (_, _, base) in doomed {
         unsafe { free(base as *mut c_void) };
     }
-    garbage.len()
-}
-
-/// Run one node's registered trace into `out`. A node without a trace
-/// reports no children (callers treat it conservatively).
-fn trace_children(addr: usize, out: &mut Vec<usize>) {
-    let trace = with_registry(|registry| registry.get(&registry_key(addr as *mut c_void)).copied());
-    let Some(trace) = trace else { return };
-    let trace: LppTraceFn = unsafe { std::mem::transmute(trace) };
-    let ctx = out as *mut Vec<usize> as *mut c_void;
-    unsafe { trace(addr as *mut c_void, ctx) };
+    garbage_count
 }
 
 #[cfg(test)]

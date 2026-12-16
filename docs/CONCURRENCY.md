@@ -11,9 +11,21 @@ build before any data-race-freedom claim (Safety Mission S4)._
 | Facility | Surface | Runtime |
 |---|---|---|
 | OS threads | `spawn fn() ...:`, `spawn callback`, `lpp_thread_join` | `std::thread` (host Rust runtime); pthread in `lpp_runtime.c`. **Freestanding min runtimes have no thread primitive** — `spawn` fails to link there by design. |
-| Async tasks | `async def`, `.await` | Multi-threaded worker-pool executor (`2..=16` worker threads) with cooperative caller stealing on `.await` and atomic task completion synchronization across both Rust and C hosted runtimes. Static `OwnershipBalancePass` rejects unsynchronized concurrent writes across aliased `async def` parameters; OS I/O readiness reactor (`epoll`/`kqueue`/`IOCP`) integration remains future work. |
+| Async tasks | `async def`, `.await` | Multi-threaded worker-pool executor (default `2..=16` worker threads) with cooperative caller stealing on `.await` and atomic task completion synchronization across both Rust and C hosted runtimes. Static `OwnershipBalancePass` rejects unsynchronized concurrent writes across aliased `async def` parameters; OS I/O readiness reactor (`epoll`/`kqueue`/`IOCP`) integration remains future work. |
 | Atomics | `atomic_new/load/store/add/sub/and/or/xor/swap/cas` (+ acq/rel/relaxed variants, 32- and 64-bit) | Opaque i64 handles over host atomics (`Ordering::SeqCst` unless the relaxed variants are chosen). |
 | Locks | mutex / rwlock builtins | Host-backed opaque handles (`concur.rs`). |
+
+In the hosted Rust runtime, set `LPP_ASYNC_THREADS` before the first task
+to request a worker count. Explicit counts are clamped to 2–64. A one-CPU
+affinity mask still permits two worker threads. The caller can also execute
+work while awaiting a task. For single-threaded execution, use a synchronous
+loop or call the worker function directly.
+
+On Linux, `thread_pin(cpu)` sets the calling OS thread's affinity to the
+specified logical CPU. It returns `1` on success or `0` if the CPU is invalid,
+unavailable or disallowed by the operating system. Other hosted Rust
+platforms return `0`. Pinning a caller does not repin already-created pool
+threads. Use an OS affinity mask at process launch to constrain the pool.
 
 ## 2. Guaranteed today
 
@@ -38,36 +50,25 @@ build before any data-race-freedom claim (Safety Mission S4)._
      `StrSlice`, or aggregates/containers transitively containing them) across
      `spawn`, `thread_spawn`, and `async def` boundaries on Cranelift, LLVM,
      and WASM.
-4. **Collector-exclusion protocol.** `lpp-runtime`'s Bacon-Rajan cycle
-   collector (`collect.rs` + `arc.rs`) uses a global `COLLECTOR_LOCK: RwLock<()>`
-   with thread-local reentrancy tracking: mutator releases on `COLLECTIBLE`
-   (`Shared`) objects take a shared read guard while `lpp_arc_collect_cycles`
-   holds the exclusive write guard, preventing concurrent trial deletion from
-   racing with collectible frees. Acyclic `Owned` objects never touch the lock.
-   Validated with 8-thread concurrent cycle-collection stress tests.
+4. **Collector-exclusion protocol.** The hosted Rust collector holds a
+   write guard during trial deletion. ARC releases on collectible objects
+   and generated traceable-edge replacements take a reentrant mutator
+   read guard. A collection requested by a destructor begins after the
+   outer mutator releases its read guard. List mutations and task result
+   publication use the same exclusion protocol for collectible objects.
 5. **Task results are transferred, not shared-mutably.** `.await`
    produces a fresh counted reference to the result; task envs are
    released exactly once whether polled to completion or dropped.
 
 ## 3. Explicitly NOT yet guaranteed
 
-1. **No data-race freedom for shared mutable fields.** If two threads
-   hold references to the same struct and both store to a field, the
-   language today provides refcount safety (no UAF/double-free) but
-   the field stores race like C. There is no static
-   Send/Sync-style rule preventing this yet — §4 is the plan. Until
-   then: treat any value reachable from two threads as either
-   immutable, atomic-only, or lock-protected. **Do not write "L++ is
-   data-race-free" anywhere.**
-2. **Collector vs concurrent graph mutation.** Trial deletion reads
-   refcounts and walks child pointers; another thread mutating the
-   *same* graph mid-collection can make the scratch accounting
-   stale. The fail direction is toward *leaking* (a candidate whose
-   generation changed is skipped), and refcounts themselves stay
-   atomic — but "never freed early under concurrent mutation" is an
-   engineering argument, not a proven one. Multi-threaded programs
-   that churn shared cyclic graphs from several threads are outside
-   the S2 verified subset.
+1. **Shared mutable data requires synchronization.** The ownership pass
+   rejects the concurrent writes and transfers covered in §2. Use atomic
+   operations or locks for mutable values shared through external code.
+2. **Native calls that edit ARC payloads must use the runtime ABI.** The
+   collector coordinates with compiler-generated ownership operations and
+   runtime collections. External writes through raw pointers bypass that
+   protocol.
 3. **No fairness/starvation/scheduling guarantees** for `spawn` or
    the executor; async tasks are run-to-completion on the calling
    thread and a long task blocks its executor.

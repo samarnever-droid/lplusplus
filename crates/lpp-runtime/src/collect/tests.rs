@@ -3,7 +3,9 @@
 //! they serialize on `SERIAL` and assert on counter deltas.
 
 use super::*;
-use crate::arc::{lpp_arc_alloc_with_destructor, lpp_arc_release, lpp_arc_retain};
+use crate::arc::{
+    lpp_arc_alloc_with_destructor, lpp_arc_release, lpp_arc_replace_owned, lpp_arc_retain,
+};
 use std::sync::Mutex;
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -40,7 +42,7 @@ unsafe fn node() -> *mut c_void {
 unsafe fn link(parent: *mut c_void, slot: usize, child: *mut c_void) {
     unsafe {
         lpp_arc_retain(child);
-        *(parent as *mut *mut c_void).add(slot) = child;
+        lpp_arc_replace_owned(parent, slot * std::mem::size_of::<*mut c_void>(), child);
     }
 }
 
@@ -89,6 +91,26 @@ fn cycle_with_live_external_root_survives_until_root_drops() {
         assert_eq!(collected() - c0, 2, "unreachable now: reclaimed");
         assert_eq!(dtors() - d0, 2);
     }
+}
+
+#[test]
+fn destructor_collection_waits_for_the_outer_release() {
+    unsafe extern "C" fn collect_in_destructor(_payload: *mut c_void) {
+        unsafe { lpp_arc_collect_cycles() };
+    }
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let before = collected();
+    unsafe {
+        let ring = node();
+        link(ring, 0, ring);
+        lpp_arc_release(ring);
+
+        let payload = lpp_arc_alloc_with_destructor(16, Some(collect_in_destructor));
+        lpp_arc_mark_collectible(payload, Some(test_trace));
+        lpp_arc_release(payload);
+    }
+    assert_eq!(collected() - before, 1);
 }
 
 #[test]
@@ -302,6 +324,12 @@ fn multithreaded_cycle_collection_exclusion_stress() {
                     let b = node();
                     link(a, 0, b);
                     link(b, 0, a);
+                    // Buffer a live ring, then add and remove a duplicate
+                    // edge while other threads can collect.
+                    lpp_arc_retain(a);
+                    lpp_arc_release(a);
+                    link(a, 1, b);
+                    link(a, 1, std::ptr::null_mut());
                     lpp_arc_release(a);
                     lpp_arc_release(b);
                     if i % 5 == 0 {

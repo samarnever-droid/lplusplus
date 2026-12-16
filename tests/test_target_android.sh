@@ -2,7 +2,7 @@
 # Android / Termux target-triple support.
 #   * `--target aarch64-linux-android` emits a real AArch64 ELF object (cross
 #     compilation), independent of the build host arch.
-#   * `--list-targets` lists the known Android/Termux triples.
+#   * `--list-targets` lists the supported AArch64 Android alias.
 #   * host targets still build and run normally.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -22,10 +22,19 @@ def main():
     print("hello-android")
 EOF
 
-# 1. --list-targets prints Android triples.
-"$COMPILER" --list-targets | grep -q "aarch64-linux-android"
-"$COMPILER" --list-targets | grep -q "armv7-linux-androideabi"
-echo "PASS --list-targets advertises Android/Termux triples"
+# 1. Advertise the supported Android alias and reject the unsupported ISA.
+TARGETS=$("$COMPILER" --list-targets)
+printf '%s\n' "$TARGETS" | grep -qx "aarch64-linux-android"
+if printf '%s\n' "$TARGETS" | grep -qx "armv7-linux-androideabi"; then
+    echo "FAIL: ARMv7 is advertised without backend support" >&2
+    exit 1
+fi
+if "$COMPILER" "$TMP/prog.lpp" --target armv7-linux-androideabi --emit-object >"$TMP/reject" 2>&1; then
+    echo "FAIL: ARMv7 was unexpectedly accepted" >&2
+    exit 1
+fi
+grep -q 'unsupported target' "$TMP/reject"
+echo "PASS --list-targets advertises the supported Android alias"
 
 # 2. Cross-compile to an AArch64 ELF object (written as prog.o next to source).
 (cd "$TMP" && "$COMPILER" prog.lpp --target aarch64-linux-android --emit-object)

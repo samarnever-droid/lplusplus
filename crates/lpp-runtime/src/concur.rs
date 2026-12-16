@@ -499,10 +499,28 @@ pub extern "C" fn lpp_thread_join(handle: i64) -> i64 {
     join.join().unwrap_or(0)
 }
 
+/// Pin the calling thread to a Linux logical CPU. Returns 1 on success,
+/// or 0 if the CPU is invalid, unavailable, or affinity is unsupported.
+#[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
 pub extern "C" fn lpp_thread_pin(core_id: i64) -> i64 {
-    let _ = core_id;
-    1
+    let Ok(core) = usize::try_from(core_id) else {
+        return 0;
+    };
+    if core >= libc::CPU_SETSIZE as usize {
+        return 0;
+    }
+    let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::CPU_SET(core, &mut cpus);
+        i64::from(libc::sched_setaffinity(0, std::mem::size_of_val(&cpus), &cpus) == 0)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn lpp_thread_pin(_core_id: i64) -> i64 {
+    0
 }
 
 #[unsafe(no_mangle)]

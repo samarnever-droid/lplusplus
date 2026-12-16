@@ -336,7 +336,8 @@ fn worker_loop(wid: usize) {
 
 /// Drive `raw_task` to completion once (`state: 0 -> 1 -> 2`).
 unsafe fn drive_task(raw_task: *mut c_void) {
-    let task = unsafe { &mut *(raw_task as *mut LppTask) };
+    let payload = raw_task.cast::<LppTask>();
+    let task = unsafe { &*payload };
     if task.state.load(Ordering::Acquire) == 2 {
         return;
     }
@@ -352,8 +353,11 @@ unsafe fn drive_task(raw_task: *mut c_void) {
     let code: TaskCode = unsafe { std::mem::transmute(task.code) };
     let env = task.environment;
     let result = unsafe { code(env) };
-    task.result = result;
-    task.state.store(2, Ordering::Release);
+    let _guard = crate::arc::guard_collectible_edges(raw_task);
+    unsafe {
+        std::ptr::addr_of_mut!((*payload).result).write(result);
+        (*payload).state.store(2, Ordering::Release);
+    }
     TASKS_COMPLETED.fetch_add(1, Ordering::Relaxed);
 }
 

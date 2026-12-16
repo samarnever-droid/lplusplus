@@ -286,7 +286,7 @@ impl<'m> Lowering<'m> {
         } else {
             &args[2]
         };
-        match element_class(inst.types, element) {
+        match element_class(inst.types, element, inst.mir_id)? {
             ElementClass::Managed => {
                 let value = self.operand_value(inst, builder, value_operand)?;
                 let import = if name == "list_push" {
@@ -379,7 +379,7 @@ impl<'m> Lowering<'m> {
         ) else {
             return Err(unsupported(inst.mir_id, "list get of non-list"));
         };
-        let value = match element_class(inst.types, element) {
+        let value = match element_class(inst.types, element, inst.mir_id)? {
             ElementClass::Managed => {
                 let func_ref = self.import_ref(builder, IMP_LIST_GET_ARC);
                 let call = builder.ins().call(func_ref, &[list, index]);

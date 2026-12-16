@@ -1830,8 +1830,8 @@ fn negative_arity_and_aggregate_errors_cover_all_variants() {
             "def add(a: Int, b: Int) -> Int:\n    return a + b\ndef f() -> Int:\n    return add(1)\n"
         ),
         TypeError::ArityMismatch {
-            expected: 1,
-            actual: 2
+            expected: 2,
+            actual: 1
         }
     );
     // 32. Function call too many args
@@ -1840,8 +1840,8 @@ fn negative_arity_and_aggregate_errors_cover_all_variants() {
             "def add(a: Int, b: Int) -> Int:\n    return a + b\ndef f() -> Int:\n    return add(1, 2, 3)\n"
         ),
         TypeError::ArityMismatch {
-            expected: 3,
-            actual: 2
+            expected: 2,
+            actual: 3
         }
     );
     // 33. Struct constructor partial arity
@@ -1886,8 +1886,8 @@ fn negative_arity_and_aggregate_errors_cover_all_variants() {
             "def g(a: Int, b: Int = 2) -> Int:\n    return a + b\ndef f() -> Int:\n    return g(1, 2, 3)\n"
         ),
         TypeError::ArityMismatch {
-            expected: 3,
-            actual: 2
+            expected: 2,
+            actual: 3
         }
     );
     // 38. Intrinsic explicit type arg mismatch on ptr_null

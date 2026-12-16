@@ -35,6 +35,7 @@ pub use lpp_codegen_api::{CompiledModule, Target};
 pub struct DriverRequest {
     arguments: Vec<String>,
     working_directory: PathBuf,
+    replace_process_on_run: bool,
 }
 
 impl DriverRequest {
@@ -49,6 +50,7 @@ impl DriverRequest {
         Ok(Self {
             arguments,
             working_directory: working_directory.into(),
+            replace_process_on_run: false,
         })
     }
 
@@ -57,6 +59,13 @@ impl DriverRequest {
             env::args(),
             env::current_dir().map_err(DriverRequestError::WorkingDirectory)?,
         )
+    }
+
+    /// Opt in to Unix exec when this request owns the CLI process.
+    #[must_use]
+    pub fn with_process_replacement(mut self) -> Self {
+        self.replace_process_on_run = true;
+        self
     }
 
     #[must_use]

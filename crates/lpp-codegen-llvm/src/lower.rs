@@ -26,6 +26,7 @@ pub(crate) const IMP_PRINT_BOOL: &str = "lpp_print_bool";
 pub(crate) const IMP_FMOD: &str = "lpp_fmod";
 pub(crate) const IMP_ARC_ALLOC: &str = "lpp_arc_alloc_with_destructor";
 pub(crate) const IMP_ARC_RETAIN: &str = "lpp_arc_retain";
+pub(crate) const IMP_ARC_REPLACE_OWNED: &str = "lpp_arc_replace_owned";
 pub(crate) const IMP_ARC_RELEASE: &str = "lpp_arc_release";
 pub(crate) const IMP_ARC_MARK_COLLECTIBLE: &str = "lpp_arc_mark_collectible";
 pub(crate) const IMP_TRACE_VISIT: &str = "lpp_trace_visit";
@@ -155,6 +156,7 @@ pub(crate) fn is_managed(types: &TypeInterner, ty: TypeId) -> bool {
         types.kind(ty),
         TypeKind::Primitive(PrimitiveType::String)
             | TypeKind::List(_)
+            | TypeKind::Map { .. }
             | TypeKind::Nominal { .. }
             | TypeKind::Task(_)
             | TypeKind::Function { .. }

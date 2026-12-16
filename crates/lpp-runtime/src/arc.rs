@@ -191,36 +191,60 @@ pub unsafe extern "C" fn lpp_arc_retain(ptr: *mut c_void) {
 /// Caller must uphold the L++ ARC ABI; any non-null pointer must refer to a live ARC payload allocated by this runtime (or an immortal sentinel) and any destructor callback must be valid for the payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_arc_release(ptr: *mut c_void) {
+    unsafe { release_arc(ptr, Ordering::AcqRel) };
+}
+
+/// Collectible releases keep the object (and any descendant releases from
+/// its destructor) inside the collector's mutator exclusion lock.
+#[inline]
+unsafe fn release_arc(ptr: *mut c_void, ordering: Ordering) {
     if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
         return;
     }
     let is_collectible =
         unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) } & ARC_FLAG_COLLECTIBLE != 0;
-    let trigger_collect = {
-        let _collector_guard = if is_collectible {
-            Some(crate::collect::enter_collectible_mutator())
-        } else {
-            None
-        };
-        // Buffer while this caller still holds a strong reference so sibling
-        // threads freeing the last reference cannot race with reading `flags`.
-        let rc_now = unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) };
-        let should_collect = if is_collectible && rc_now > 1 {
-            crate::collect::note_possible_root_buffer(ptr)
-        } else {
-            false
-        };
-        let prev = unsafe { (*refcount_cell(ptr)).fetch_sub(1, Ordering::AcqRel) };
-        if prev == 1 {
-            unsafe { drop_arc(ptr) };
-            false
-        } else {
-            prev > 1 && should_collect
-        }
-    };
-    if trigger_collect {
-        unsafe { crate::collect::lpp_arc_collect_cycles() };
+    let _collector_guard = is_collectible.then(crate::collect::enter_collectible_mutator);
+    // Buffer while this caller still owns a strong reference. A sibling
+    // thread releasing the last reference cannot free the header under us.
+    if is_collectible && unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) } > 1 {
+        crate::collect::note_possible_root_buffer(ptr);
     }
+    if unsafe { (*refcount_cell(ptr)).fetch_sub(1, ordering) } == 1 {
+        unsafe { drop_arc(ptr) };
+    }
+}
+
+/// Hold a live object's traceable edges stable while mutating them.
+pub(crate) fn guard_collectible_edges(
+    ptr: *mut c_void,
+) -> Option<crate::collect::CollectorReadGuard> {
+    if ptr.is_null() {
+        return None;
+    }
+    let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
+    (flags & ARC_FLAG_COLLECTIBLE != 0).then(crate::collect::enter_collectible_mutator)
+}
+
+/// Replace an owned aggregate edge, transferring the caller's new reference
+/// into the field. The old reference is released only after it has left the graph.
+///
+/// # Safety
+/// The live owner must have a managed pointer field at the given byte offset.
+/// The caller must already own one counted reference to the new value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpp_arc_replace_owned(
+    owner: *mut c_void,
+    offset: usize,
+    value: *mut c_void,
+) {
+    let slot = unsafe { owner.cast::<u8>().add(offset).cast::<*mut c_void>() };
+    let old = {
+        let _guard = guard_collectible_edges(owner);
+        let old = unsafe { slot.read_unaligned() };
+        unsafe { slot.write_unaligned(value) };
+        old
+    };
+    unsafe { lpp_arc_release(old) };
 }
 
 /// Free-path tail shared by both release variants: capture the optional
@@ -265,34 +289,7 @@ pub unsafe extern "C" fn lpp_arc_retain_local(ptr: *mut c_void) {
 /// Caller must uphold the L++ ARC ABI; any non-null pointer must refer to a live ARC payload allocated by this runtime (or an immortal sentinel) and any destructor callback must be valid for the payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_arc_release_local(ptr: *mut c_void) {
-    if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
-        return;
-    }
-    let is_collectible =
-        unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) } & ARC_FLAG_COLLECTIBLE != 0;
-    let trigger_collect = {
-        let _collector_guard = if is_collectible {
-            Some(crate::collect::enter_collectible_mutator())
-        } else {
-            None
-        };
-        let rc_now = unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) };
-        let should_collect = if is_collectible && rc_now > 1 {
-            crate::collect::note_possible_root_buffer(ptr)
-        } else {
-            false
-        };
-        let prev = unsafe { (*refcount_cell(ptr)).fetch_sub(1, Ordering::AcqRel) };
-        if prev == 1 {
-            unsafe { drop_arc(ptr) };
-            false
-        } else {
-            prev > 1 && should_collect
-        }
-    };
-    if trigger_collect {
-        unsafe { crate::collect::lpp_arc_collect_cycles() };
-    }
+    unsafe { release_arc(ptr, Ordering::Relaxed) };
 }
 
 /// The current generation of a live object (for weak handles). Immortal

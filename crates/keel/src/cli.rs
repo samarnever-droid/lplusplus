@@ -64,7 +64,7 @@ pub enum Command {
     Build,
     /// Build and run the current project
     Run,
-    /// Run the test suite
+    /// Run standalone tests/*.lpp programs with a main function
     Test,
     /// Fast type-check, no codegen
     Check,

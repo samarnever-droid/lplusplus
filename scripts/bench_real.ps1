@@ -93,17 +93,12 @@ function Time-LppAotCompileAndLink([string]$lppFile, [string]$baseName, [string]
 
     # Extract precise compiler timings from JSON output
     $timingJsonStr = (Get-Content "$TempDir\aot_stdout.txt" -Raw 2>$null)
-    $frontMs = 0.0
-    $aotMs = 0.0
-    if ($timingJsonStr -match "TIMING_JSON: (\{.*\})") {
-        $json = ConvertFrom-Json $Matches[1]
-        $frontMs = ($json.lex + $json.parse + $json.semantic + $json.typecheck + $json.escape) * 1000.0
-        $aotMs = ($json.mir + $json.aot) * 1000.0
-    } else {
-        # Fallbacks
-        $frontMs = 5.0
-        $aotMs = 3.0
+    if ($timingJsonStr -notmatch "TIMING_JSON: (\{.*\})") {
+        throw "L++ did not report benchmark timings"
     }
+    $json = ConvertFrom-Json $Matches[1]
+    $frontMs = ($json.frontend + $json.mir) * 1000.0
+    $aotMs = $json.aot * 1000.0
 
     return @{
         FrontendMs = [math]::Round($frontMs, 1)
