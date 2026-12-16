@@ -251,11 +251,15 @@ void lpp_init_crash_handler(void) {
 }
 
 #if !defined(_WIN32)
-static void lpp_uaf_fault_handler(int sig) {
+static const char *lpp_classify_fault_msg(uintptr_t addr, size_t *out_len);
+
+static void lpp_uaf_fault_handler(int sig, siginfo_t *info, void *ucontext) {
     (void)sig;
-    static const char msg[] =
-        "c2lpp SAFETY TRAP: C2-SAFE-UAF: direct load/store on freed heap block\n";
-    ssize_t ignored = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    (void)ucontext;
+    uintptr_t addr = info ? (uintptr_t)info->si_addr : 0;
+    size_t len = 0;
+    const char *msg = lpp_classify_fault_msg(addr, &len);
+    ssize_t ignored = write(STDOUT_FILENO, msg, len);
     (void)ignored;
     _exit(99);
 }
@@ -263,8 +267,13 @@ static void lpp_uaf_fault_handler(int sig) {
 
 void lpp_install_uaf_trap(void) {
 #if !defined(_WIN32)
-    signal(SIGSEGV, lpp_uaf_fault_handler);
-    signal(SIGBUS, lpp_uaf_fault_handler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = lpp_uaf_fault_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
 #endif
 }
 
@@ -283,6 +292,7 @@ __attribute__((constructor)) static void lpp_auto_init_crash_handler(void) {
 #include "runtime/lpp_runtime/arc_tasks.inc"
 #include "runtime/lpp_runtime/lists.inc"
 #include "runtime/lpp_runtime/slices_network.inc"
+#include "runtime/lpp_runtime/safe_heap.inc"
 #include "runtime/lpp_runtime/json.inc"
 #include "runtime/lpp_runtime/extras.inc"
 #include "runtime/lpp_runtime/pgo.inc"

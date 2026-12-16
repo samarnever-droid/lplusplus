@@ -529,10 +529,13 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
         fputs("    def vsprintf(buf: Int, fmt: Int, ap: Int) -> Int\n", fp)
         fputs("    def __isoc99_vsscanf(s: Int, fmt: Int, ap: Int) -> Int\n", fp)
         if safety_mode:
-            fputs("    def mmap(addr: Int, length: Int, prot: Int, flags: Int, fd: Int, offset: Int) -> Int\n", fp)
-            fputs("    def mprotect(addr: Int, length: Int, prot: Int) -> Int\n", fp)
-            fputs("    def munmap(addr: Int, length: Int) -> Int\n", fp)
             fputs("    def lpp_install_uaf_trap()\n", fp)
+            fputs("    def lpp_safe_set_regions(stk_base: Int, stk_end: Int, gbase: Int, gend: Int)\n", fp)
+            fputs("    def lpp_safe_malloc(sz: Int) -> Int\n", fp)
+            fputs("    def lpp_safe_calloc(nmemb: Int, sz: Int) -> Int\n", fp)
+            fputs("    def lpp_safe_realloc(p: Int, sz: Int) -> Int\n", fp)
+            fputs("    def lpp_safe_free(p: Int)\n", fp)
+            fputs("    def lpp_safe_chk_range(dst: Int, n: Int)\n", fp)
         if uses_pthreads:
             fputs("    def pthread_create(tid: Int, attr: Int, fn_ptr: Int, arg: Int) -> Int\n", fp)
             fputs("    def pthread_key_create(key_ptr: Int, dtor: Int) -> Int\n", fp)
@@ -1218,10 +1221,11 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
         fputs("    pthread_key_create(kb + 8, 0)\n", fp)
         fputs("    _st64(cb + 64, _ld32(kb + 8) + 1)\n", fp)
         fputs("    pthread_setspecific(k10, _stk_base())\n", fp)
-    if safety_mode:
-        fputs("    _st64(cb + 96, _stk_end() - 1)\n", fp)
     if safety_mode && !freestanding:
+        fputs(str_concat("    lpp_safe_set_regions(_stk_base(), _stk_end(), _gbase(), _gbase() + ", str_concat(int_to_str(gbuf_sz), ")\n")), fp)
         fputs("    lpp_install_uaf_trap()\n", fp)
+    elif safety_mode:
+        fputs("    _st64(cb + 96, _stk_end() - 1)\n", fp)
     fputs("\n", fp)
 
     if safety_mode:
@@ -1270,6 +1274,145 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
             fputs("def _safe_trap(msg: Str):\n", fp)
             fputs("    print_str(str_concat(\"c2lpp SAFETY TRAP: \", msg))\n", fp)
             fputs("    exit(99)\n\n", fp)
+
+        if !freestanding:
+            fputs("@cold\n", fp)
+            fputs("@noinline\n", fp)
+            fputs("@guard_readonly\n", fp)
+            fputs("def _chk_stk_slow(addr: Int, sz: Int):\n", fp)
+            fputs("    sb := _stk_base()\n", fp)
+            fputs(str_concat("    if ((addr - sb) as U64) < (", str_concat(int_to_str(stk_sz), " as U64):\n")), fp)
+            if uses_pthreads:
+                fputs("        if addr + sz > _sp_get():\n", fp)
+            else:
+                fputs("        if (addr - sb) + sz > _ld64(_cb() + 8):\n", fp)
+            fputs("            _safe_trap_code(2)\n\n", fp)
+
+            fputs("@inline\n", fp)
+            fputs("def _chk_stk(addr: Int, sz: Int):\n", fp)
+            fputs(str_concat("    if ((addr - _stk_base()) as U64) < (", str_concat(int_to_str(stk_sz), " as U64):\n")), fp)
+            fputs("        _chk_stk_slow(addr, sz)\n\n", fp)
+
+            fputs("@inline\n", fp)
+            fputs("def _chk(addr: Int, sz: Int):\n", fp)
+            fputs("    _chk_stk(addr, sz)\n\n", fp)
+
+            fputs("@inline\n", fp)
+            fputs("def _chk_d(addr: Int, sz: Int, lim: Int):\n", fp)
+            fputs("    _chk_stk(addr, sz)\n\n", fp)
+
+            fputs("def _sld8(addr: Int) -> Int:\n", fp)
+            fputs("    _chk_stk(addr, 1)\n", fp)
+            fputs("    return _ld8(addr)\n\n", fp)
+
+            fputs("def _sld16(addr: Int) -> Int:\n", fp)
+            fputs("    _chk_stk(addr, 2)\n", fp)
+            fputs("    return _ld16(addr)\n\n", fp)
+
+            fputs("def _sld32(addr: Int) -> Int:\n", fp)
+            fputs("    _chk_stk(addr, 4)\n", fp)
+            fputs("    return _ld32(addr)\n\n", fp)
+
+            fputs("def _sld64(addr: Int) -> Int:\n", fp)
+            fputs("    _chk_stk(addr, 8)\n", fp)
+            fputs("    return _ld64(addr)\n\n", fp)
+
+            fputs("def _sldf32(addr: Int) -> Float:\n", fp)
+            fputs("    _chk_stk(addr, 4)\n", fp)
+            fputs("    return _ldf32(addr)\n\n", fp)
+
+            fputs("def _sldf64(addr: Int) -> Float:\n", fp)
+            fputs("    _chk_stk(addr, 8)\n", fp)
+            fputs("    return _ldf64(addr)\n\n", fp)
+
+            fputs("def _sst8(addr: Int, v: Int):\n", fp)
+            fputs("    _chk_stk(addr, 1)\n", fp)
+            fputs("    _st8(addr, v)\n\n", fp)
+
+            fputs("def _sst16(addr: Int, v: Int):\n", fp)
+            fputs("    _chk_stk(addr, 2)\n", fp)
+            fputs("    _st16(addr, v)\n\n", fp)
+
+            fputs("def _sst32(addr: Int, v: Int):\n", fp)
+            fputs("    _chk_stk(addr, 4)\n", fp)
+            fputs("    _st32(addr, v)\n\n", fp)
+
+            fputs("def _sst64(addr: Int, v: Int):\n", fp)
+            fputs("    _chk_stk(addr, 8)\n", fp)
+            fputs("    _st64(addr, v)\n\n", fp)
+
+            fputs("def _sstf32(addr: Int, v: Float):\n", fp)
+            fputs("    _chk_stk(addr, 4)\n", fp)
+            fputs("    _stf32(addr, v)\n\n", fp)
+
+            fputs("def _sstf64(addr: Int, v: Float):\n", fp)
+            fputs("    _chk_stk(addr, 8)\n", fp)
+            fputs("    _stf64(addr, v)\n\n", fp)
+
+            fputs("def _safe_sdiv(a: Int, b: Int) -> Int:\n", fp)
+            fputs("    if b == 0:\n", fp)
+            fputs("        _safe_trap_code(5)\n", fp)
+            fputs("    unsafe:\n", fp)
+            fputs("        return unchecked_sdiv(a, b)\n\n", fp)
+
+            fputs("def _safe_srem(a: Int, b: Int) -> Int:\n", fp)
+            fputs("    if b == 0:\n", fp)
+            fputs("        _safe_trap_code(5)\n", fp)
+            fputs("    unsafe:\n", fp)
+            fputs("        return unchecked_srem(a, b)\n\n", fp)
+
+            fputs("def _safe_udiv64(a: Int, b: Int) -> Int:\n", fp)
+            fputs("    if b == 0:\n", fp)
+            fputs("        _safe_trap_code(5)\n", fp)
+            fputs("    unsafe:\n", fp)
+            fputs("        return unchecked_udiv(a, b)\n\n", fp)
+
+            fputs("def _safe_urem64(a: Int, b: Int) -> Int:\n", fp)
+            fputs("    if b == 0:\n", fp)
+            fputs("        _safe_trap_code(5)\n", fp)
+            fputs("    unsafe:\n", fp)
+            fputs("        return unchecked_urem(a, b)\n\n", fp)
+
+            fputs("def _safe_malloc(sz: Int) -> Int:\n", fp)
+            fputs("    return lpp_safe_malloc(sz)\n\n", fp)
+
+            fputs("def _safe_calloc(nmemb: Int, sz: Int) -> Int:\n", fp)
+            fputs("    return lpp_safe_calloc(nmemb, sz)\n\n", fp)
+
+            fputs("def _safe_realloc(p: Int, sz: Int) -> Int:\n", fp)
+            fputs("    return lpp_safe_realloc(p, sz)\n\n", fp)
+
+            fputs("def _safe_free(p: Int):\n", fp)
+            fputs("    lpp_safe_free(p)\n\n", fp)
+
+            fputs("def _chk_range(dst: Int, n: Int):\n", fp)
+            fputs("    if n == 0:\n", fp)
+            fputs("        return\n", fp)
+            fputs("    if n < 0:\n", fp)
+            fputs("        _safe_trap_code(9)\n", fp)
+            fputs("    _chk_stk(dst, n)\n", fp)
+            fputs("    sb := _stk_base()\n", fp)
+            fputs(str_concat("    if ((dst - sb) as U64) >= (", str_concat(int_to_str(stk_sz), " as U64):\n")), fp)
+            fputs("        gb := _gbase()\n", fp)
+            fputs(str_concat("        if ((dst - gb) as U64) >= (", str_concat(int_to_str(total_global_bytes), " as U64):\n")), fp)
+            fputs("            lpp_safe_chk_range(dst, n)\n\n", fp)
+
+            fputs("def _safe_memcpy(dst: Int, src: Int, n: Int) -> Int:\n", fp)
+            fputs("    _chk_range(dst, n)\n", fp)
+            fputs("    if n > 0:\n", fp)
+            fputs("        _chk_range(src, n)\n", fp)
+            fputs("    return memcpy(dst, src, n)\n\n", fp)
+
+            fputs("def _safe_memmove(dst: Int, src: Int, n: Int) -> Int:\n", fp)
+            fputs("    _chk_range(dst, n)\n", fp)
+            fputs("    if n > 0:\n", fp)
+            fputs("        _chk_range(src, n)\n", fp)
+            fputs("    return memmove(dst, src, n)\n\n", fp)
+
+            fputs("def _safe_memset(dst: Int, c: Int, n: Int) -> Int:\n", fp)
+            fputs("    _chk_range(dst, n)\n", fp)
+            fputs("    return memset(dst, c, n)\n\n", fp)
+            return
 
         fputs("@inline\n", fp)
         fputs("def _bloom_base() -> Int:\n", fp)

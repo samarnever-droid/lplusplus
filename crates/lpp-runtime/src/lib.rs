@@ -46,6 +46,7 @@ pub mod net;
 pub mod numeric;
 pub mod panic;
 pub mod pgo;
+pub mod safe_heap;
 pub mod slice;
 pub mod string;
 pub mod task;
@@ -54,4 +55,8 @@ pub mod tuple;
 pub use layout::{
     ARC_DESTRUCTOR_PREFIX_SIZE, ARC_GENERATION_OFFSET, ARC_HEADER_SIZE, ARC_IMMORTAL, ARC_MAGIC,
     ARC_MAGIC_OFFSET, ARC_REFCOUNT_OFFSET, FREESTANDING_REFCOUNT_OFFSET, MIN_VALID_ADDR,
+};
+pub use safe_heap::{
+    lpp_safe_calloc, lpp_safe_chk_range, lpp_safe_free, lpp_safe_malloc, lpp_safe_realloc,
+    lpp_safe_set_regions,
 };

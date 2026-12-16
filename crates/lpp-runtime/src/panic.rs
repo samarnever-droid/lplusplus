@@ -48,28 +48,35 @@ pub extern "C" fn lpp_panic_div_zero() -> ! {
 }
 
 #[cfg(unix)]
-extern "C" fn uaf_fault_handler(_sig: libc::c_int) {
-    const MSG: &[u8] = b"c2lpp SAFETY TRAP: C2-SAFE-UAF: direct load/store on freed heap block\n";
+extern "C" fn safe_fault_sigaction(
+    _sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _ucontext: *mut libc::c_void,
+) {
+    let addr = if !info.is_null() {
+        unsafe { (*info).si_addr() as usize }
+    } else {
+        0
+    };
+    let msg = crate::safe_heap::classify_fault_message(addr);
     unsafe {
-        let _ = libc::write(libc::STDOUT_FILENO, MSG.as_ptr().cast(), MSG.len());
+        let _ = libc::write(libc::STDOUT_FILENO, msg.as_ptr().cast(), msg.len());
         libc::_exit(99);
     }
 }
 
-/// Install a hardware fault handler (`SIGSEGV`/`SIGBUS`) that terminates
-/// with the c2lpp safety trap exit code (`99`) on `mprotect(PROT_NONE)`
-/// quarantined-page use-after-free faults.
+/// Install a hardware fault handler (`SIGSEGV`/`SIGBUS` via `SA_SIGINFO`) that
+/// classifies NULL, stack OOB, heap OOB guard-page, and quarantined-page UAF
+/// faults and terminates with exit code `99`.
 #[unsafe(no_mangle)]
 pub extern "C" fn lpp_install_uaf_trap() {
     #[cfg(unix)]
     unsafe {
-        libc::signal(
-            libc::SIGSEGV,
-            uaf_fault_handler as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGBUS,
-            uaf_fault_handler as *const () as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = safe_fault_sigaction as *const () as libc::sighandler_t;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigaction(libc::SIGSEGV, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGBUS, &raw const sa, std::ptr::null_mut());
     }
 }
