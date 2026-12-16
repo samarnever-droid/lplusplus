@@ -1,8 +1,10 @@
 # L++ Roadmap — how complete is L++, and what "done" looks like
 
-_Updated for **v0.3.2** (`v0.3-dev`). These figures and capabilities reflect
+_Updated for **v0.4.0** (`v0.4-dev`). These figures and capabilities reflect
 observed implementation and test suites in this tree; open items remain tracked
-transparently below._
+transparently below and in [`docs/NEXT_VERSION_TODO.md`](docs/NEXT_VERSION_TODO.md)._
+
+> **Next-Version TODO (`v0.4.1` / `v0.5.0`):** See [`docs/NEXT_VERSION_TODO.md`](docs/NEXT_VERSION_TODO.md) for the complete prioritized remediation list and full verbatim `LPP-Extended-Stress-Audit` report (P0: source installer runtime bundling, Cranelift `c2lpp` validation panic, 256-iter acyclic cycle-collector reentrancy hang; P1: direct ELF DWARF preservation, WASI duplicate `show` export, relocatable Linux executables, live-graph collector scan throttling; P2: target list, `BENCHMARK=1` stages, diagnostics, `thread_pin`, compiler/runtime speed).
 
 ## 1. Completeness scorecard
 
