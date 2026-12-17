@@ -12,8 +12,17 @@ mv "$WORK/original prefix" "$WORK/relocated prefix"
 PREFIX="$WORK/relocated prefix"
 cd "$WORK"
 
-[ -f "$PREFIX/lib/liblpp_runtime.so" ]
-"$PREFIX/bin/lpp" doctor | grep -Fx "native runtime: $PREFIX/lib/liblpp_runtime.so"
+host=$(uname -s)
+case "$host" in
+    Linux) runtime=liblpp_runtime.so ;;
+    Darwin)
+        runtime=liblpp_runtime.dylib
+        otool -D "$PREFIX/lib/$runtime" | grep -Fx "@rpath/$runtime"
+        ;;
+    *) exit 1 ;;
+esac
+[ -f "$PREFIX/lib/$runtime" ]
+"$PREFIX/bin/lpp" doctor | grep -Fx "native runtime: $PREFIX/lib/$runtime"
 printf 'def main():\n    print_int(42)\n' > hello.lpp
 [ "$("$PREFIX/bin/lpp" run hello.lpp -o hello)" = "42" ]
-echo "PASS relocated Linux source install"
+echo "PASS relocated $host source install"

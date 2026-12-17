@@ -23,7 +23,7 @@ use crate::compile::{
     BackendChoice, CompileError, CompileOptions, CompileTimings, check_entry_timed,
     compile_entry_timed, link_compiled_executable, miri_entry_with_options, runtime_library_path,
 };
-use crate::{CompilerEngine, DriverContext, DriverOutcome, DriverRequest};
+use crate::{CompilerEngine, DriverContext, DriverOutcome, DriverRequest, NativeRun};
 
 /// The rewrite compiler engine (stage 1 of the driver cutover).
 pub struct RewriteEngine;
@@ -37,7 +37,7 @@ impl CompilerEngine for RewriteEngine {
         DriverOutcome::from_exit_code(rewrite_main(
             request.arguments(),
             request.working_directory(),
-            request.replace_process_on_run,
+            request.native_run,
         ))
     }
 }
@@ -92,7 +92,7 @@ const KEEL_COMMANDS: &[&str] = &[
 const EXIT_DEFER: i32 = 2;
 const AARCH64_ANDROID: &str = "aarch64-linux-android";
 
-fn rewrite_main(args: &[String], cwd: &Path, replace_process_on_run: bool) -> i32 {
+fn rewrite_main(args: &[String], cwd: &Path, native_run: NativeRun) -> i32 {
     // `args[0]` is the executable name; the CLI surface starts at `args[1]`.
     let rest: &[String] = if args.len() > 1 { &args[1..] } else { &[] };
 
@@ -596,7 +596,7 @@ fn rewrite_main(args: &[String], cwd: &Path, replace_process_on_run: bool) -> i3
             timings.report(started);
             match mode {
                 Mode::Debug => launch_debugger(&exe),
-                Mode::Run => run_native(&Path::new(".").join(&exe), replace_process_on_run),
+                Mode::Run => run_native(&Path::new(".").join(&exe), native_run),
                 _ => {
                     println!("[rewrite] built -> {}", exe.display());
                     0
@@ -696,9 +696,9 @@ fn child_exit_code(status: &std::process::ExitStatus) -> i32 {
     1
 }
 
-fn run_native(exe: &Path, _replace_process_on_run: bool) -> i32 {
+fn run_native(exe: &Path, _native_run: NativeRun) -> i32 {
     #[cfg(unix)]
-    if _replace_process_on_run {
+    if _native_run == NativeRun::Replace {
         use std::io::Write;
         // Retain benchmark output when exec replaces the compiler process.
         let _ = std::io::stdout().flush();
@@ -706,7 +706,15 @@ fn run_native(exe: &Path, _replace_process_on_run: bool) -> i32 {
         eprintln!("[rewrite] failed to run {}: {error}", exe.display());
         return 1;
     }
-    match crate::compile::exec_status_retry(exe) {
+    #[cfg(unix)]
+    let status = if _native_run == NativeRun::ForwardCancellation {
+        crate::run_signals::run(exe)
+    } else {
+        crate::compile::exec_status_retry(exe)
+    };
+    #[cfg(not(unix))]
+    let status = crate::compile::exec_status_retry(exe);
+    match status {
         Ok(status) => child_exit_code(&status),
         Err(error) => {
             eprintln!("[rewrite] failed to run {}: {error}", exe.display());

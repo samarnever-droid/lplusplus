@@ -22,5 +22,8 @@ lpp-codegen-llvm = { path = "../lpp-codegen-llvm" }
 lpp-linker = { path = "../lpp-linker" }
 semver = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 lpp-runtime = { path = "../lpp-runtime" }

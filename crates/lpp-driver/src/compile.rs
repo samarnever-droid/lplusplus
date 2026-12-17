@@ -1457,7 +1457,9 @@ pub(crate) fn exec_replace_retry(exe: &Path) -> std::io::Error {
     retry_executable::<()>(|| Err(Command::new(exe).exec())).unwrap_err()
 }
 
-fn retry_executable<T>(mut execute: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn retry_executable<T>(
+    mut execute: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut attempt = 0u64;
     loop {
         match execute() {

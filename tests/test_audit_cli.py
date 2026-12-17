@@ -167,6 +167,13 @@ def test_native_cli(lpp, runtime, work):
     core = max(os.sched_getaffinity(0))
     assert run(pin_exe, str(core)).stdout == f"1\n{core}\n0\n0\n"
 
+    crash = work / "crash.lpp"
+    crash.write_text(
+        'extern "C":\n    def raise(sig: I32) -> I32\n\n'
+        f'def main():\n    raise({signal.SIGSEGV} as I32)\n'
+    )
+    run(lpp, "run", crash, "-o", "crash", cwd=work, status=128 + signal.SIGSEGV)
+
     sleeper = work / "sleeper.lpp"
     sleeper.write_text('def main():\n    print_str("ready")\n    while true:\n        sleep(10)\n')
     with subprocess.Popen([lpp, "run", sleeper, "-o", "sleeper"], cwd=work,
@@ -177,7 +184,7 @@ def test_native_cli(lpp, runtime, work):
             assert selector.select(15), "timeout waiting for native program to start"
             assert driver.stdout.readline() == b"ready\n"
             driver.send_signal(signal.SIGTERM)
-            assert driver.wait(5) == -signal.SIGTERM
+            assert driver.wait(5) == 128 + signal.SIGTERM
             assert selector.select(5), "stdout remains open after driver PID termination"
             assert driver.stdout.read() == b""
         finally:

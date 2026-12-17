@@ -1231,6 +1231,65 @@ def main() -> Int:
 }
 
 #[test]
+fn llvm_shared_closure_declares_arc_replace_for_managed_capture_store() {
+    use lpp_mir::{Instruction, InstructionKind, MirFunctionKind, MirLocalKind, Operand};
+
+    let mut cp = pipeline(
+        r#"
+def register(message: Str):
+    callbacks := list_new()
+    callback := fn():
+        print_str(message)
+        print_int(list_len(callbacks))
+    list_push(callbacks, callback)
+
+def main():
+    register("hello")
+"#,
+    );
+    let program = &mut cp.program;
+    let (_, closure) = program
+        .functions()
+        .find(|(_, f)| matches!(f.kind, MirFunctionKind::Closure))
+        .unwrap();
+    let capture = program
+        .function_parameters(closure)
+        .iter()
+        .copied()
+        .find(|&local| {
+            let local = program.local(local).unwrap();
+            local.kind == MirLocalKind::Capture
+                && local.ty == cp.types.primitive(lpp_types::PrimitiveType::String)
+        })
+        .unwrap();
+    let entry = closure.entry;
+    let local = *program.local(capture).unwrap();
+    // Source parameters are immutable. Insert a valid MIR store to the
+    // writable closure frame slot to exercise native codegen directly.
+    let place = program
+        .alloc_place(capture, &[], local.ty, local.origin)
+        .unwrap();
+    let store = program
+        .alloc_instruction(Instruction {
+            kind: InstructionKind::Store {
+                place,
+                value: Operand::Copy(capture),
+            },
+            origin: local.origin,
+        })
+        .unwrap();
+    let mut instructions = vec![store];
+    instructions.extend_from_slice(program.block_instructions(program.block(entry).unwrap()));
+    program
+        .set_block_instructions(entry, &instructions)
+        .unwrap();
+
+    let ir = emit_ir(&cp).unwrap();
+    assert!(ir.contains("call void @lpp_arc_replace_owned("));
+    assert!(ir.contains("declare void @lpp_arc_replace_owned("));
+}
+
+#[test]
 fn llvm_closures_async_await_spawn_and_higher_order_match_oracle() {
     let source = r#"
 struct Counter:

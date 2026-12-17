@@ -417,7 +417,10 @@ pub(crate) fn pre_scan(
                             }
                             None if plan.shared_types.contains(&function.ty)
                                 && is_managed(types, res.ty)
-                                && program.function_captures(function).contains(&res.root) =>
+                                && matches!(
+                                    program.local(res.root).expect("validated store root").kind,
+                                    MirLocalKind::Capture
+                                ) =>
                             {
                                 plan.ensure_import(IMP_ARC_REPLACE_OWNED);
                             }

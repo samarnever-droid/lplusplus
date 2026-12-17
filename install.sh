@@ -155,6 +155,10 @@ install_source() {
     cp "$build_dir/release/lpp-link" "$BIN_DIR/lpp-link"
     cp "$build_dir/release/keel" "$BIN_DIR/keel"
     cp "$build_dir/release/$runtime" "$LIB_DIR/$runtime"
+    if [ "$runtime" = liblpp_runtime.dylib ]; then
+        install_name_tool -id "@rpath/$runtime" "$LIB_DIR/$runtime"
+        codesign --force --sign - "$LIB_DIR/$runtime"
+    fi
     cp "$PROJECT_DIR/lpp_runtime.c" "$LIB_DIR/lpp_runtime.c"
     if [ -d "$PROJECT_DIR/pm" ]; then rm -rf "$INSTALL_DIR/pm"; cp -r "$PROJECT_DIR/pm" "$INSTALL_DIR/pm"; fi
     if [ -d "$PROJECT_DIR/registry" ]; then rm -rf "$INSTALL_DIR/registry"; cp -r "$PROJECT_DIR/registry" "$INSTALL_DIR/registry"; fi
