@@ -192,6 +192,15 @@ pub unsafe extern "C" fn lpp_list_push_arc(list: *mut c_void, value: *mut c_void
     unsafe { lpp_list_push(list, value as i64) };
 }
 
+/// Transfer the caller's owned reference into an ARC list. Use only for
+/// newly allocated elements. The public push API borrows its argument.
+pub(crate) unsafe fn push_owned(list: *mut c_void, value: *mut c_void) {
+    unsafe {
+        lpp_list_push_arc(list, value);
+        lpp_arc_release(value);
+    }
+}
+
 /// Append a float (bit-packed into the `i64` slot).
 ///
 /// # Safety

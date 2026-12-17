@@ -1,5 +1,16 @@
 use super::*;
 
+fn require_map(lower: &mut ScanLower<'_>, operand: &Operand) -> Result<(), CodegenError> {
+    if let Operand::Copy(local) = operand
+        && let Some(local) = lower.program.local(*local)
+        && matches!(lower.types.kind(local.ty), TypeKind::Map { .. })
+    {
+        return Ok(());
+    }
+    // Explicit Int handles still use the legacy ABI.
+    require_i64(lower, operand)
+}
+
 pub(super) fn check_builtin(
     lower: &mut ScanLower<'_>,
     builtin: BuiltinId,
@@ -17,7 +28,7 @@ pub(super) fn check_builtin(
             Ok(())
         }
         "map_new" | "map_new_arc" => {
-            lower.needs.insert(H::Alloc);
+            *lower.has_managed = true;
             lower.needs.insert(H::MapNew);
             Ok(())
         }
@@ -230,7 +241,7 @@ pub(super) fn check_builtin(
                 "map_put" | "map_put_str" | "map_put_float" | "map_put_str_float" | "map_get"
                 | "map_get_str" | "map_get_float" | "map_get_str_float" | "map_has"
                 | "map_has_str" | "map_remove" | "map_remove_str" => {
-                    require_i64(lower, arg0)?;
+                    require_map(lower, arg0)?;
                     let string_keys = short.contains("_str");
                     let float_value = short.ends_with("_float");
                     let is_put = short.starts_with("map_put");
@@ -279,7 +290,7 @@ pub(super) fn check_builtin(
                     Ok(())
                 }
                 "map_len" => {
-                    require_i64(lower, arg0)?;
+                    require_map(lower, arg0)?;
                     lower.needs.insert(H::MapLen);
                     Ok(())
                 }

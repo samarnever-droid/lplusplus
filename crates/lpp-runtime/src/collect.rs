@@ -52,7 +52,24 @@ pub type LppTraceFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 /// Buffered possible roots that trigger an opportunistic collection.
 const COLLECT_THRESHOLD: usize = 512;
 
-/// Registered trace function per collectible payload address.
+// The hosted runtime owns the high bits of the flags word. During a
+// trial the collector has exclusive access and uses these bits for a
+// one-based node index. No scratch index survives a round or changes
+// the header size.
+const SLOT_SHIFT: u32 = 3;
+const FLAGS: u32 = (1 << SLOT_SHIFT) - 1;
+#[cfg(not(test))]
+const MAX_SLOT: usize = (u32::MAX >> SLOT_SHIFT) as usize;
+// Force the overflow path on ordinary test graphs.
+#[cfg(test)]
+const MAX_SLOT: usize = 63;
+
+fn store_slot(addr: usize, slot: usize, flags: u32) {
+    let word = (flags & FLAGS) | ((slot as u32) << SLOT_SHIFT);
+    unsafe { (*flags_cell(addr as *mut c_void)).store(word, Ordering::Release) };
+}
+
+/// Registered trace function per collectible destructor or payload address.
 static REGISTRY: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 /// Freeing a buffered payload removes it under the mutator lock, before its
 /// storage can be reused. Track threshold pressure separately so dropping an
@@ -73,6 +90,9 @@ static COLLECTING: AtomicBool = AtomicBool::new(false);
 static COLLECTOR_LOCK: RwLock<()> = RwLock::new(());
 
 thread_local! {
+    // Destructor registrations are permanent. The per-object fallback
+    // must always register, since those keys can be freed and recycled.
+    static LAST_REGISTERED: Cell<usize> = const { Cell::new(0) };
     static IN_COLLECTOR: Cell<bool> = const { Cell::new(false) };
     static MUTATOR_DEPTH: Cell<usize> = const { Cell::new(0) };
     static COLLECTION_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -165,9 +185,14 @@ pub unsafe extern "C" fn lpp_arc_mark_collectible(ptr: *mut c_void, trace: Optio
         return;
     }
     let key = registry_key(ptr);
-    with_registry(|registry| {
-        registry.entry(key).or_insert(trace as usize);
-    });
+    if key == ptr as usize || LAST_REGISTERED.with(Cell::get) != key {
+        with_registry(|registry| {
+            registry.entry(key).or_insert(trace as usize);
+        });
+        if key != ptr as usize {
+            LAST_REGISTERED.with(|last| last.set(key));
+        }
+    }
     unsafe {
         (*flags_cell(ptr)).fetch_or(ARC_FLAG_COLLECTIBLE, Ordering::AcqRel);
     }
@@ -207,7 +232,7 @@ pub(crate) fn note_possible_root_buffer(ptr: *mut c_void) {
 }
 
 /// The trace sink: trace functions report each owned child here.
-/// `ctx` is collector-internal state (a `*mut Vec<usize>`); trace
+/// `ctx` is collector-internal state (a `*mut Trial`); trace
 /// functions pass it through untouched. Validity filtering happens in
 /// the collector core, so reporting a null or foreign child is safe.
 ///
@@ -219,8 +244,11 @@ pub unsafe extern "C" fn lpp_trace_visit(ctx: *mut c_void, child: *mut c_void) {
     if ctx.is_null() || child.is_null() {
         return;
     }
-    let sink = unsafe { &mut *(ctx as *mut Vec<usize>) };
-    sink.push(child as usize);
+    let trial = unsafe { &mut *ctx.cast::<Trial>() };
+    if let Some(index) = trial.visit(child as usize) {
+        trial.nodes[index].remaining -= 1;
+        trial.edges.push(index);
+    }
 }
 
 /// Run trial deletion until the root buffer drains (releases issued by
@@ -262,107 +290,139 @@ pub unsafe extern "C" fn lpp_arc_collect_cycles() {
 struct TrialNode {
     addr: usize,
     trace: LppTraceFn,
-    remaining: i64,
-    edges: std::ops::Range<usize>,
+    remaining: i32,
+    end: usize,
     live: bool,
 }
 
-/// Read the trace and initial count of a new node in the trial graph.
-fn trial_node(addr: usize, registry: &HashMap<usize, usize>) -> Option<TrialNode> {
-    let ptr = addr as *mut c_void;
-    if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
-        return None;
+struct Trial {
+    registry: HashMap<usize, usize>,
+    last_trace: Option<(usize, LppTraceFn)>,
+    nodes: Vec<TrialNode>,
+    edges: Vec<usize>,
+    // Only used if a trial exceeds the available bits. Never truncate
+    // a graph or alias two indices to meet a storage bound.
+    overflow: HashMap<usize, usize>,
+}
+
+impl Trial {
+    fn visit(&mut self, addr: usize) -> Option<usize> {
+        let ptr = addr as *mut c_void;
+        if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
+            return None;
+        }
+        let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
+        if flags & ARC_FLAG_COLLECTIBLE == 0 {
+            return None;
+        }
+        let slot = (flags >> SLOT_SHIFT) as usize;
+        if slot != 0 {
+            return Some(if slot == MAX_SLOT {
+                self.overflow[&addr]
+            } else {
+                slot - 1
+            });
+        }
+        let remaining = unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) };
+        if remaining <= 0 {
+            return None;
+        }
+        let key = registry_key(ptr);
+        let trace = match self.last_trace {
+            Some((last, trace)) if last == key => trace,
+            _ => {
+                let raw = *self.registry.get(&key)?;
+                let trace = unsafe { std::mem::transmute::<usize, LppTraceFn>(raw) };
+                self.last_trace = Some((key, trace));
+                trace
+            }
+        };
+        let index = self.nodes.len();
+        self.nodes.push(TrialNode {
+            addr,
+            trace,
+            remaining,
+            end: 0,
+            live: false,
+        });
+        if index + 1 >= MAX_SLOT {
+            self.overflow.insert(addr, index);
+        }
+        store_slot(addr, (index + 1).min(MAX_SLOT), flags);
+        Some(index)
     }
-    let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
-    if flags & ARC_FLAG_COLLECTIBLE == 0 {
-        return None;
-    }
-    let remaining = i64::from(unsafe { (*refcount_cell(ptr)).load(Ordering::Acquire) });
-    if remaining <= 0 {
-        return None;
-    }
-    let trace = *registry.get(&registry_key(ptr))?;
-    Some(TrialNode {
-        addr,
-        trace: unsafe { std::mem::transmute::<usize, LppTraceFn>(trace) },
-        remaining,
-        edges: 0..0,
-        live: false,
-    })
 }
 
 /// One trial-deletion round over the currently buffered roots.
 /// Returns how many nodes were reclaimed.
 unsafe fn collect_round() -> usize {
-    let candidates = {
-        let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-        buffer.buffered_since_collection = 0;
-        std::mem::take(&mut buffer.candidates)
-    };
-    if candidates.is_empty() {
+    let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    buffer.buffered_since_collection = 0;
+    if buffer.candidates.is_empty() {
         return 0;
     }
-
-    // The registry is mostly keyed by type. Snapshot it once per round so
-    // visits do not take its mutex and callbacks run without that mutex held.
-    let registry = with_registry(|registry| registry.clone());
-    let mut indices = HashMap::with_capacity(candidates.len());
-    let mut nodes = Vec::with_capacity(candidates.len());
-    for addr in candidates {
-        let ptr = addr as *mut c_void;
-        unsafe { (*flags_cell(ptr)).fetch_and(!ARC_FLAG_BUFFERED, Ordering::AcqRel) };
-        if let Some(node) = trial_node(addr, &registry) {
-            indices.insert(addr, nodes.len());
-            nodes.push(node);
-        }
+    // Snapshot once per round. No registry or root lock during callbacks.
+    let mut trial = Trial {
+        registry: with_registry(|registry| registry.clone()),
+        last_trace: None,
+        nodes: Vec::with_capacity(buffer.candidates.len()),
+        overflow: HashMap::new(),
+        edges: Vec::with_capacity(buffer.candidates.len()),
+    };
+    for addr in buffer.candidates.drain() {
+        let flags = unsafe { (*flags_cell(addr as *mut c_void)).load(Ordering::Acquire) };
+        store_slot(addr, 0, flags & !ARC_FLAG_BUFFERED);
+        trial.visit(addr);
     }
+    drop(buffer);
 
-    // Mark gray. Trace each node once and retain just the in-graph edges so
-    // the liveness pass can walk dense indices without retracing or hashing.
-    let mut edges = Vec::with_capacity(nodes.len());
-    let mut children = Vec::<usize>::new();
+    // Mark gray. Trace once per node, retaining every in-graph edge,
+    // including duplicates. Adjacency ranges share consecutive endpoints.
     let mut scanned = 0;
-    while scanned < nodes.len() {
-        let node = &nodes[scanned];
-        let ctx = (&mut children as *mut Vec<usize>).cast::<c_void>();
-        unsafe { (node.trace)(node.addr as *mut c_void, ctx) };
-        let first_edge = edges.len();
-        for child in children.drain(..) {
-            let index = match indices.entry(child) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let Some(child) = trial_node(child, &registry) else {
-                        continue;
-                    };
-                    let index = nodes.len();
-                    entry.insert(index);
-                    nodes.push(child);
-                    index
-                }
-            };
-            nodes[index].remaining -= 1;
-            edges.push(index);
-        }
-        nodes[scanned].edges = first_edge..edges.len();
+    while scanned < trial.nodes.len() {
+        // A trace may grow nodes. Copy its inputs before handing out the
+        // context so no reference into the vector is live across the call.
+        let TrialNode { addr, trace, .. } = trial.nodes[scanned];
+        let ctx = (&raw mut trial).cast::<c_void>();
+        unsafe { trace(addr as *mut c_void, ctx) };
+        trial.nodes[scanned].end = trial.edges.len();
         scanned += 1;
     }
+    let Trial {
+        mut nodes, edges, ..
+    } = trial;
 
-    // An edge from outside the trial graph leaves a positive count. Mark
-    // these roots and every node they reach before invalidating garbage.
+    // Seed externally referenced nodes and propagate liveness while
+    // clearing trial slots. Only a back edge can reach a node whose turn
+    // has passed. The worklist handles those without recursion.
     let mut live = Vec::new();
-    for (index, node) in nodes.iter_mut().enumerate() {
-        if node.remaining > 0 {
-            node.live = true;
-            live.push(index);
-        }
-    }
     let mut live_count = 0;
-    while let Some(index) = live.pop() {
+    let mut cursor = 0;
+    loop {
+        let index = if cursor < nodes.len() {
+            let index = cursor;
+            cursor += 1;
+            let node = &mut nodes[index];
+            let flags = unsafe { (*flags_cell(node.addr as *mut c_void)).load(Ordering::Acquire) };
+            store_slot(node.addr, 0, flags);
+            if !node.live && node.remaining <= 0 {
+                continue;
+            }
+            node.live = true;
+            index
+        } else if let Some(index) = live.pop() {
+            index
+        } else {
+            break;
+        };
         live_count += 1;
-        for &child in &edges[nodes[index].edges.clone()] {
+        let start = if index == 0 { 0 } else { nodes[index - 1].end };
+        for &child in &edges[start..nodes[index].end] {
             if !nodes[child].live {
                 nodes[child].live = true;
-                live.push(child);
+                if child < cursor {
+                    live.push(child);
+                }
             }
         }
     }
@@ -375,6 +435,7 @@ unsafe fn collect_round() -> usize {
     // a member's destructor releasing another member must be a no-op —
     // then run destructors (which release references leaving the set)
     // and free the blocks with the same accounting as a normal drop.
+    drop(edges);
     let mut doomed: Vec<(usize, Option<unsafe extern "C" fn(*mut c_void)>, usize)> =
         Vec::with_capacity(garbage_count);
     for node in nodes.iter().filter(|node| !node.live) {
@@ -391,6 +452,7 @@ unsafe fn collect_round() -> usize {
         }
         doomed.push((node.addr, destructor, base));
     }
+    drop(nodes);
     // Deterministic teardown order (address order) across runs.
     // Destructors first, storage second: a member destructor that
     // releases another member must land on that member's intact

@@ -199,10 +199,13 @@ deep acyclic structures remain the language's pre-existing behaviour.
 
 ### 2.3 Runtime mechanics
 
-* **Header flags.** Two bits, `COLLECTIBLE` and `BUFFERED`. Rust runtime
-  and `lpp_runtime.c` keep them in a dedicated word at header offset 12
-  (formerly padding; the header stays 24 bytes, `_Static_assert`s pin
-  the layout). The freestanding runtimes have no spare word:
+* **Header flags.** The hosted runtime keeps `COLLECTIBLE`, `BUFFERED`
+  and the destructor flag at offset 12 of the 16-byte common header.
+  A destructor adds an 8-byte prefix. Rust buffers candidate addresses
+  in a set. While holding the exclusive collector lock, a trial uses the
+  upper 29 bits for a one-based index into its graph. An overflow marker
+  selects a side table for oversized trials. All scratch slots are cleared before any destructor
+  runs. The freestanding runtimes have no spare word:
   `linux_x86_64_min.c` steals the top two bits of `map_size` (size
   classes are 1..8, whole-region sizes page-rounded; `lpp_arc_free`
   masks them out, capping one whole-region object at 1 GiB), and
@@ -213,17 +216,18 @@ deep acyclic structures remain the language's pre-existing behaviour.
 * **Trace registry.** Maps a collectible object to its trace function.
   The Rust runtime keys it by *destructor address* (one entry per type:
   each collectible type has one destructor and one trace walking the
-  same fields), so the free path does no registry work. The C runtimes
+  same fields). Each thread remembers the last permanent registration.
+  Objects without destructors use per-object registrations removed at
+  free time. The C runtimes
   key it by object pointer with a small open-addressing map and
   deregister on free. Either way the registry holds no references and
   cannot keep objects alive.
-* **Locking.** The hosted runtimes guard collector state with a mutex
-  (Rust) / spinlock (C, same pattern as the arena lock); destructors run
-  outside the lock so their releases can re-enter the candidate buffer,
-  and a `collecting` flag defers nested triggers. Refcounts stay atomic.
-  Collection assumes the collectible graph is not being mutated by
-  another thread mid-round; acyclic ARC guarantees are unaffected. The
-  freestanding runtimes take no lock (linux-min exposes no thread
+* **Locking.** Rust holds a write lock during collection and takes a
+  recursive mutator read guard on collectible releases and edge changes.
+  Collector destructors run under the write lock with the registry and
+  buffer mutexes released. A `collecting` flag prevents recursive trials.
+  The C reference uses a spinlock. Refcounts stay atomic.
+  The freestanding runtimes take no lock (linux-min exposes no thread
   primitive; windows-min follows the same assumption for collectible
   graphs).
 * **Counters.** `lpp__runtime_drop_count` (all normal frees) and

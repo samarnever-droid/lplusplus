@@ -308,8 +308,9 @@ impl<'a> FnLower<'a> {
                 let is_put = short.starts_with("map_put");
                 let is_get = short.starts_with("map_get");
                 let is_has = short.starts_with("map_has");
-                self.emit_operand(fb, arg0)?;
-                fb.op(op::I32_WRAP_I64);
+                if self.emit_operand(fb, arg0)? == Class::I64 {
+                    fb.op(op::I32_WRAP_I64);
+                }
                 self.emit_operand(
                     fb,
                     args.get(1)
@@ -351,8 +352,9 @@ impl<'a> FnLower<'a> {
                 }
             }
             "map_len" => {
-                self.emit_operand(fb, arg0)?;
-                fb.op(op::I32_WRAP_I64);
+                if self.emit_operand(fb, arg0)? == Class::I64 {
+                    fb.op(op::I32_WRAP_I64);
+                }
                 self.call_helper(fb, H::MapLen)?;
                 Ok(Class::I64)
             }

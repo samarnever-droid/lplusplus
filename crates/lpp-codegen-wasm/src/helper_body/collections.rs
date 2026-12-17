@@ -234,7 +234,7 @@ pub(super) fn emit(
         // ── deterministic Int/String-key maps with Int values ────────
         H::MapNew => {
             let map = fb.scratch(Val::I32);
-            fb.i32c(MAP_SIZE).call(idx(H::Alloc)).s(map);
+            fb.i32c(MAP_SIZE).i32c(0).call(idx(H::ArcAlloc)).s(map);
             fb.g(map).i64c(0).store64(MAP_DATA as u32);
             fb.g(map).i64c(0).store64(MAP_LEN as u32);
             fb.g(map).i64c(0).store64(MAP_CAP as u32);

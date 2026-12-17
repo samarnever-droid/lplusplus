@@ -486,7 +486,7 @@ pub unsafe extern "C" fn lpp_dir_list(path: *const c_char) -> *mut c_void {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             let arc = unsafe { arc_string(s.as_bytes()) };
-            unsafe { crate::list::lpp_list_push_arc(list, arc as *mut c_void) };
+            unsafe { crate::list::push_owned(list, arc as *mut c_void) };
         }
     }
     list
@@ -653,7 +653,7 @@ pub unsafe extern "C" fn lpp_args() -> *mut c_void {
     for arg in std::env::args_os() {
         let s = arg.to_string_lossy();
         let arc = unsafe { arc_string(s.as_bytes()) };
-        unsafe { crate::list::lpp_list_push_arc(list, arc as *mut c_void) };
+        unsafe { crate::list::push_owned(list, arc as *mut c_void) };
     }
     list
 }
