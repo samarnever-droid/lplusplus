@@ -75,6 +75,8 @@ pub struct CodegenOptions<'a> {
     pub target: Target,
     pub names: &'a dyn NameResolver,
     pub opt_level: OptLevel,
+    /// The driver is using the standard hosted runtime payload ABI.
+    pub hosted_runtime_abi: bool,
     /// Enable Cranelift function-entry counters and store this program
     /// fingerprint when the generated `main` returns.
     pub pgo_fingerprint: Option<u64>,
@@ -104,6 +106,7 @@ impl<'a> CodegenOptions<'a> {
             target,
             names,
             opt_level: OptLevel::None,
+            hosted_runtime_abi: false,
             pgo_fingerprint: None,
             debug_info: false,
             debug_sources: None,

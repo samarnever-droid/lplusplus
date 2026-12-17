@@ -410,6 +410,9 @@ fn rewrite_main(args: &[String], cwd: &Path, replace_process_on_run: bool) -> i3
     let compile_options = CompileOptions {
         target,
         optimization,
+        // Keep calls when the caller selects an alternate runtime.
+        hosted_runtime_abi: std::env::var_os("LPP_RUNTIME_LIB").is_none()
+            && std::env::var_os("LPP_RUNTIME_DIR").is_none(),
         debug_info,
         lto,
         pgo_generate,

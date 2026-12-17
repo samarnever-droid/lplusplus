@@ -440,9 +440,7 @@ impl<'m> Lowering<'m> {
                                     v
                                 }
                                 ElementClass::Scalar => {
-                                    let func_ref = self.import_ref(builder, IMP_LIST_GET);
-                                    let call = builder.ins().call(func_ref, &[base, idx]);
-                                    let v = builder.func.dfg.first_result(call);
+                                    let v = self.scalar_list_load(inst.types, *element, builder, base, idx);
                                     coerce_to(
                                         builder,
                                         v,

@@ -132,6 +132,7 @@ struct Inst<'a> {
 
 /// The module-side state of one compilation.
 pub(crate) struct Lowering<'m> {
+    inline_int_lists: bool,
     module: &'m mut ObjectModule,
     aggregates: AggregateIndex,
     layouts: HashMap<MirAggregateId, AggregateLayout>,

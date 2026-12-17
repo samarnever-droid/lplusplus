@@ -142,6 +142,7 @@ impl Backend for CraneliftBackend {
             plan.shared_types.clone(),
             plan.stack_locals.clone(),
             options.pgo_fingerprint,
+            lpp_codegen_api::layout::hosted_list::inline_int_indexing(options),
         );
 
         lowering.declare(&plan, program, types)?;

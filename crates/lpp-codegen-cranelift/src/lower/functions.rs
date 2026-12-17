@@ -463,8 +463,7 @@ impl<'m> Lowering<'m> {
                     ElementClass::Scalar => {
                         let raw = self.operand_value(inst, builder, value)?;
                         let stored = coerce_to(builder, raw, cltypes::I64);
-                        let func_ref = self.import_ref(builder, IMP_LIST_SET);
-                        builder.ins().call(func_ref, &[base, idx, stored]);
+                        self.scalar_list_store(inst.types, *element, builder, base, idx, stored);
                     }
                     ElementClass::Float => {
                         let raw = self.operand_value(inst, builder, value)?;

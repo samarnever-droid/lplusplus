@@ -1,3 +1,5 @@
+use lpp_codegen_api::layout::hosted_list;
+
 use super::*;
 
 impl<'m> Lowering<'m> {
@@ -309,17 +311,12 @@ impl<'m> Lowering<'m> {
             ElementClass::Scalar => {
                 let value = self.operand_value(inst, builder, value_operand)?;
                 let stored = coerce_to(builder, value, cltypes::I64);
-                let import = if name == "list_push" {
-                    IMP_LIST_PUSH
-                } else {
-                    IMP_LIST_SET
-                };
-                let func_ref = self.import_ref(builder, import);
                 if name == "list_push" {
-                    builder.ins().call(func_ref, &[list, stored]);
+                    let push = self.import_ref(builder, IMP_LIST_PUSH);
+                    builder.ins().call(push, &[list, stored]);
                 } else {
                     let index = self.operand_value(inst, builder, &args[1])?;
-                    builder.ins().call(func_ref, &[list, index, stored]);
+                    self.scalar_list_store(inst.types, element, builder, list, index, stored);
                 }
             }
             ElementClass::Float => {
@@ -388,9 +385,7 @@ impl<'m> Lowering<'m> {
                 v
             }
             ElementClass::Scalar => {
-                let func_ref = self.import_ref(builder, IMP_LIST_GET);
-                let call = builder.ins().call(func_ref, &[list, index]);
-                let v = builder.func.dfg.first_result(call);
+                let v = self.scalar_list_load(inst.types, element, builder, list, index);
                 coerce_to(
                     builder,
                     v,
@@ -410,4 +405,105 @@ impl<'m> Lowering<'m> {
         };
         Ok(Some(value))
     }
+}
+
+impl Lowering<'_> {
+    fn inline_int_list(&self, types: &TypeInterner, element: TypeId) -> bool {
+        self.inline_int_lists
+            && matches!(types.kind(element), TypeKind::Primitive(PrimitiveType::Int))
+    }
+
+    pub(super) fn scalar_list_load(
+        &mut self,
+        types: &TypeInterner,
+        element: TypeId,
+        builder: &mut FunctionBuilder,
+        list: Value,
+        index: Value,
+    ) -> Value {
+        let fallback = self.import_ref(builder, IMP_LIST_GET);
+        if !self.inline_int_list(types, element) {
+            let call = builder.ins().call(fallback, &[list, index]);
+            return builder.func.dfg.first_result(call);
+        }
+        let slow = builder.create_block();
+        let done = builder.create_block();
+        let result = builder.append_block_param(done, cltypes::I64);
+        let address = checked_int_list_slot(builder, list, index, slow, false);
+        let loaded = builder.ins().load(cltypes::I64, MemFlags::new(), address, 0);
+        builder.ins().jump(done, &[loaded]);
+        builder.switch_to_block(slow);
+        let call = builder.ins().call(fallback, &[list, index]);
+        let loaded = builder.func.dfg.first_result(call);
+        builder.ins().jump(done, &[loaded]);
+        builder.switch_to_block(done);
+        result
+    }
+
+    pub(super) fn scalar_list_store(
+        &mut self,
+        types: &TypeInterner,
+        element: TypeId,
+        builder: &mut FunctionBuilder,
+        list: Value,
+        index: Value,
+        value: Value,
+    ) {
+        let fallback = self.import_ref(builder, IMP_LIST_SET);
+        if !self.inline_int_list(types, element) {
+            builder.ins().call(fallback, &[list, index, value]);
+            return;
+        }
+        let slow = builder.create_block();
+        let done = builder.create_block();
+        let address = checked_int_list_slot(builder, list, index, slow, true);
+        builder.ins().store(MemFlags::new(), value, address, 0);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(slow);
+        builder.ins().call(fallback, &[list, index, value]);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+    }
+}
+
+/// Leave the builder on the valid-access path. The runtime handles
+/// failures so they keep the same diagnostics and exit behavior.
+fn checked_int_list_slot(
+    builder: &mut FunctionBuilder,
+    list: Value,
+    index: Value,
+    slow: Block,
+    store: bool,
+) -> Value {
+    builder.set_cold_block(slow);
+    let bounds = builder.create_block();
+    let access = builder.create_block();
+    let is_null = builder.ins().icmp_imm(IntCC::Equal, list, 0);
+    builder.ins().brif(is_null, slow, &[], bounds, &[]);
+    builder.switch_to_block(bounds);
+    let len = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::LEN);
+    // Length is nonnegative, so unsigned comparison rejects negative indices.
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    if store {
+        let ownership = builder.create_block();
+        builder.ins().brif(in_bounds, ownership, &[], slow, &[]);
+        builder.switch_to_block(ownership);
+        let retain = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::RETAIN);
+        let drop = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::DROP);
+        let callbacks = builder.ins().bor(retain, drop);
+        let flags_addr = builder.ins().iadd_imm(list, i64::from(hosted_list::FLAGS));
+        let flags = builder.ins().atomic_load(cltypes::I32, MemFlags::new(), flags_addr);
+        let collectible = builder.ins().band_imm(flags, i64::from(hosted_list::COLLECTIBLE));
+        let has_collectible = builder.ins().uextend(cltypes::I64, collectible);
+        let needs_runtime = builder.ins().bor(callbacks, has_collectible);
+        let plain = builder.ins().icmp_imm(IntCC::Equal, needs_runtime, 0);
+        builder.ins().brif(plain, access, &[], slow, &[]);
+    } else {
+        builder.ins().brif(in_bounds, access, &[], slow, &[]);
+    }
+
+    builder.switch_to_block(access);
+    let data = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::DATA);
+    let offset = builder.ins().ishl_imm(index, 3);
+    builder.ins().iadd(data, offset)
 }

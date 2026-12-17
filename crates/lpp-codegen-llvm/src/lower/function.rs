@@ -15,9 +15,9 @@ use super::plan::{PlaceStep, Plan, ValueClass, operand_kind, resolve_place};
 use super::{
     ElementClass, IMP_ARC_ALLOC, IMP_ARC_MARK_COLLECTIBLE, IMP_ARC_RELEASE, IMP_ARC_REPLACE_OWNED,
     IMP_ARC_RETAIN, IMP_BOOL_TO_STR, IMP_CLOSURE_DESTROY, IMP_CLOSURE_TRACE, IMP_EMPTY_STR,
-    IMP_FLOAT_TO_STR, IMP_INT_TO_STR, IMP_LIST_GET, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL,
+    IMP_FLOAT_TO_STR, IMP_INT_TO_STR, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL,
     IMP_LIST_GET_FLOAT, IMP_LIST_LEN, IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH,
-    IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET, IMP_LIST_SET_ARC,
+    IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET_ARC,
     IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PANIC_DIV_ZERO, IMP_PGO_HIT,
     IMP_STR_CONCAT, IMP_STR_EQ, IMP_TASK_AWAIT, IMP_TASK_DESTROY, IMP_TASK_NEW, IMP_TASK_POLL,
     IMP_TASK_TRACE, IMP_TUPLE_ALLOC, IMP_TUPLE_TRACE, Val, element_class, is_managed,
@@ -815,7 +815,7 @@ impl<'a> FnCtx<'a> {
                             is_signed_integer_kind(Some(self.types.kind(*element))),
                         );
                         self.emit_call_direct(
-                            IMP_LIST_SET,
+                            self.scalar_list_set(*element),
                             &[(Val::Ptr, base), (Val::I64, idx), (Val::I64, vs)],
                             None,
                         );
@@ -999,7 +999,7 @@ impl<'a> FnCtx<'a> {
                                 ElementClass::Scalar => {
                                     let (_, v) = self
                                         .emit_call_direct(
-                                            IMP_LIST_GET,
+                                            self.scalar_list_get(*element),
                                             &[(Val::Ptr, base), (Val::I64, idx)],
                                             Some(Val::I64),
                                         )

@@ -7,6 +7,7 @@ use lpp_types::{PrimitiveType, TypeId, TypeInterner, TypeKind};
 
 mod debug;
 mod function;
+mod int_list;
 mod intrinsics;
 mod managed;
 mod plan;
@@ -261,12 +262,15 @@ pub(crate) fn emit_llvm_ir_with_options(
     types: &TypeInterner,
     options: &CodegenOptions<'_>,
 ) -> Result<LlvmIrOutput, CodegenError> {
-    let plan = pre_scan(
+    let mut plan = pre_scan(
         program,
         types,
         options.names,
         options.pgo_fingerprint.is_some(),
     )?;
+
+    plan.inline_int_lists = lpp_codegen_api::layout::hosted_list::inline_int_indexing(options)
+        && int_list::names_available(&plan, program);
 
     let mut out = String::with_capacity(8192);
     let _ = writeln!(out, "source_filename = \"lpp_module.ll\"");
@@ -317,6 +321,8 @@ pub(crate) fn emit_llvm_ir_with_options(
     for &decl in &plan.llvm_intrinsics {
         let _ = writeln!(out, "{decl}");
     }
+
+    int_list::emit_helpers(&mut out, &plan);
 
     // Zero-initialized static .bss buffers
     for (&id, &bytes) in &plan.static_bufs {

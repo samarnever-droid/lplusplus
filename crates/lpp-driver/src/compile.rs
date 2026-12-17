@@ -149,6 +149,8 @@ impl DebugSourceResolver for OriginDebugResolver {
 pub struct CompileOptions {
     pub target: Target,
     pub optimization: OptimizationLevel,
+    /// Use the standard hosted runtime payload ABI when lowering access.
+    pub hosted_runtime_abi: bool,
     /// Enable DWARF/CodeView source debug metadata (`-g` / `--debug`).
     pub debug_info: bool,
     /// Enable the safe whole-program MIR inliner (not object-file LTO).
@@ -171,6 +173,7 @@ impl CompileOptions {
         Self {
             target: backend.default_target(),
             optimization: OptimizationLevel::O0,
+            hosted_runtime_abi: false,
             debug_info: false,
             lto: false,
             pgo_generate: false,
@@ -697,6 +700,7 @@ pub(crate) fn compile_entry_timed(
         .with_opt_level(backend_opt)
         .with_debug_info(options.debug_info)
         .with_debug_sources(dbg_resolver.as_ref().map(|r| r as &dyn DebugSourceResolver));
+    codegen_options.hosted_runtime_abi = options.hosted_runtime_abi;
     if options.pgo_generate
         && let Some(fingerprint) = prepared.fingerprint
     {

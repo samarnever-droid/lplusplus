@@ -9,8 +9,10 @@ impl<'m> Lowering<'m> {
         shared_types: BTreeSet<TypeId>,
         stack_locals: BTreeMap<(MirFunctionId, MirLocalId), u32>,
         pgo_fingerprint: Option<u64>,
+        inline_int_lists: bool,
     ) -> Self {
         Self {
+            inline_int_lists,
             module,
             aggregates,
             layouts,

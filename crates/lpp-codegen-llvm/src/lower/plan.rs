@@ -57,6 +57,7 @@ pub(crate) struct PlaceResolution {
 }
 
 pub(crate) struct Plan {
+    pub inline_int_lists: bool,
     pub aggregates: AggregateIndex,
     pub layouts: HashMap<MirAggregateId, AggregateLayout>,
     pub shared_types: BTreeSet<TypeId>,
@@ -305,6 +306,7 @@ pub(crate) fn pre_scan(
     }
 
     let mut plan = Plan {
+        inline_int_lists: false,
         aggregates,
         layouts,
         shared_types: shared_types.clone(),

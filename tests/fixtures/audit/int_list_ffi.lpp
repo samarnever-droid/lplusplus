@@ -1,0 +1,7 @@
+@export_name("get_int")
+def read(xs: List[Int], index: Int) -> Int:
+    return xs[index]
+
+@export_name("set_int")
+def write(xs: List[Int], index: Int, value: Int):
+    list_set(xs, index, value)
