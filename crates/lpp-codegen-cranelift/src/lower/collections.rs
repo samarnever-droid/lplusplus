@@ -430,7 +430,9 @@ impl Lowering<'_> {
         let done = builder.create_block();
         let result = builder.append_block_param(done, cltypes::I64);
         let address = checked_int_list_slot(builder, list, index, slow, false);
-        let loaded = builder.ins().load(cltypes::I64, MemFlags::new(), address, 0);
+        let loaded = builder
+            .ins()
+            .load(cltypes::I64, MemFlags::new(), address, 0);
         builder.ins().jump(done, &[loaded]);
         builder.switch_to_block(slow);
         let call = builder.ins().call(fallback, &[list, index]);
@@ -481,19 +483,29 @@ fn checked_int_list_slot(
     let is_null = builder.ins().icmp_imm(IntCC::Equal, list, 0);
     builder.ins().brif(is_null, slow, &[], bounds, &[]);
     builder.switch_to_block(bounds);
-    let len = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::LEN);
+    let len = builder
+        .ins()
+        .load(cltypes::I64, MemFlags::new(), list, hosted_list::LEN);
     // Length is nonnegative, so unsigned comparison rejects negative indices.
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
     if store {
         let ownership = builder.create_block();
         builder.ins().brif(in_bounds, ownership, &[], slow, &[]);
         builder.switch_to_block(ownership);
-        let retain = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::RETAIN);
-        let drop = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::DROP);
+        let retain = builder
+            .ins()
+            .load(cltypes::I64, MemFlags::new(), list, hosted_list::RETAIN);
+        let drop = builder
+            .ins()
+            .load(cltypes::I64, MemFlags::new(), list, hosted_list::DROP);
         let callbacks = builder.ins().bor(retain, drop);
         let flags_addr = builder.ins().iadd_imm(list, i64::from(hosted_list::FLAGS));
-        let flags = builder.ins().atomic_load(cltypes::I32, MemFlags::new(), flags_addr);
-        let collectible = builder.ins().band_imm(flags, i64::from(hosted_list::COLLECTIBLE));
+        let flags = builder
+            .ins()
+            .atomic_load(cltypes::I32, MemFlags::new(), flags_addr);
+        let collectible = builder
+            .ins()
+            .band_imm(flags, i64::from(hosted_list::COLLECTIBLE));
         let has_collectible = builder.ins().uextend(cltypes::I64, collectible);
         let needs_runtime = builder.ins().bor(callbacks, has_collectible);
         let plain = builder.ins().icmp_imm(IntCC::Equal, needs_runtime, 0);
@@ -503,7 +515,9 @@ fn checked_int_list_slot(
     }
 
     builder.switch_to_block(access);
-    let data = builder.ins().load(cltypes::I64, MemFlags::new(), list, hosted_list::DATA);
+    let data = builder
+        .ins()
+        .load(cltypes::I64, MemFlags::new(), list, hosted_list::DATA);
     let offset = builder.ins().ishl_imm(index, 3);
     builder.ins().iadd(data, offset)
 }

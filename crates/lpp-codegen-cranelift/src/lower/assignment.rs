@@ -440,7 +440,8 @@ impl<'m> Lowering<'m> {
                                     v
                                 }
                                 ElementClass::Scalar => {
-                                    let v = self.scalar_list_load(inst.types, *element, builder, base, idx);
+                                    let v = self
+                                        .scalar_list_load(inst.types, *element, builder, base, idx);
                                     coerce_to(
                                         builder,
                                         v,

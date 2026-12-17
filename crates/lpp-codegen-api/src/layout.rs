@@ -33,7 +33,10 @@ pub mod hosted_list {
         options.hosted_runtime_abi
             && cfg!(target_os = "linux")
             && options.target == Target::X86_64
-            && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::O4)
+            && matches!(
+                options.opt_level,
+                OptLevel::O2 | OptLevel::O3 | OptLevel::O4
+            )
     }
 }
 
