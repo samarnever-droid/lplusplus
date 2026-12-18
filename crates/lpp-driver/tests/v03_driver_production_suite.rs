@@ -984,6 +984,13 @@ def main():
     for rt in readers:
         reader_sum = reader_sum + rt.await
 
+    # The worker increments done_atom before returning. Wait for completion
+    # accounting as well, with a bound so a stalled task still fails the test.
+    mut waits := 0
+    while lpp_async_tasks_completed() - before < 40 and waits < 5000:
+        sleep(1)
+        waits = waits + 1
+
     print(reader_sum)
     print_bool(atomic_load(done_atom) == 32)
     print_bool(lpp_async_tasks_completed() - before >= 40)
