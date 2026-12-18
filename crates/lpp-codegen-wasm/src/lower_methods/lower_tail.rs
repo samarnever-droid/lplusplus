@@ -45,6 +45,11 @@ impl<'a> FnLower<'a> {
         fb: &mut FB,
         target_ty: TypeId,
     ) -> Result<Class, CodegenError> {
+        if matches!(self.env.types.kind(target_ty), TypeKind::Map { .. }) {
+            fb.i32c(0);
+            self.call_helper(fb, H::MapNew)?;
+            return Ok(Class::Ptr);
+        }
         if !matches!(
             self.env.types.kind(target_ty),
             TypeKind::Primitive(PrimitiveType::Int)

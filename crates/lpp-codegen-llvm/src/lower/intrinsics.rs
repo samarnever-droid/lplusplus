@@ -7,12 +7,11 @@ use lpp_types::{BuiltinId, PrimitiveType, TypeId, TypeKind};
 use super::function::FnCtx;
 use super::plan::{builtin_descriptor_sig, intrinsic_arch_import, operand_kind};
 use super::{
-    ElementClass, IMP_LIST_GET, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL, IMP_LIST_GET_FLOAT,
-    IMP_LIST_LEN, IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH, IMP_LIST_PUSH_ARC,
-    IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT, IMP_LIST_SET, IMP_LIST_SET_ARC, IMP_LIST_SET_BOOL,
-    IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PRINT_BOOL, IMP_PRINT_FLOAT, IMP_PRINT_INT,
-    IMP_PRINT_STR, IMP_VEC_CHECKSUM, Val, element_class, is_managed, is_signed_integer_kind,
-    unsupported, val_of_type,
+    ElementClass, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL, IMP_LIST_GET_FLOAT, IMP_LIST_LEN,
+    IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH, IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL,
+    IMP_LIST_PUSH_FLOAT, IMP_LIST_SET_ARC, IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE,
+    IMP_PRINT_BOOL, IMP_PRINT_FLOAT, IMP_PRINT_INT, IMP_PRINT_STR, IMP_VEC_CHECKSUM, Val,
+    element_class, is_managed, is_signed_integer_kind, unsupported, val_of_type,
 };
 
 impl<'a> FnCtx<'a> {
@@ -943,7 +942,7 @@ impl<'a> FnCtx<'a> {
                     let (it, iv) = self.operand_value(&args[1])?;
                     let idx = self.coerce(&iv, it, Val::I64, true);
                     self.emit_call_direct(
-                        IMP_LIST_SET,
+                        self.scalar_list_set(elem),
                         &[(Val::Ptr, list), (Val::I64, idx), (Val::I64, vs)],
                         None,
                     );
@@ -1020,7 +1019,7 @@ impl<'a> FnCtx<'a> {
             ElementClass::Scalar => {
                 let (_, v) = self
                     .emit_call_direct(
-                        IMP_LIST_GET,
+                        self.scalar_list_get(elem),
                         &[(Val::Ptr, list), (Val::I64, idx)],
                         Some(Val::I64),
                     )

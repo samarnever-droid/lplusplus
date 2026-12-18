@@ -418,16 +418,12 @@ impl<'hir> TypeChecker<'hir> {
                     .map(|(id, _)| id)
                     .expect("a lowered HIR package has at least one origin")
             });
-        // Opaque handle default. A builtin whose result is the `Any` ABI slot
-        // (e.g. `map_new()`) is typed as a fresh inference variable. When no
-        // later use pins it — the runtime handle is only ever threaded back
-        // through other `Any` slots — the variable is still unbound here. Its
-        // machine shape is nonetheless known: an i64 heap handle. Grounding
-        // such leftover variables in `Int` lets those programs materialize
-        // instead of failing MIR with `GenericTypeMaterialization`. This is
-        // safe for already-correct programs: any type that reaches MIR lowering
-        // must already be concrete, so a program that compiles today carries no
-        // unbound variable for this pass to touch.
+        // Legacy Any slots normally default to Int. A map constructor,
+        // however, owns an allocation even when only passed to other Any
+        // slots. Bind the unresolved variable (including all aliases) before
+        // normalizing, or MIR will omit its release. Concrete annotations
+        // and uses still win. The default slot types describe the raw word
+        // ABI; key dispatch is selected independently at each call.
         let Self {
             package,
             assignments,
@@ -443,6 +439,32 @@ impl<'hir> TypeChecker<'hir> {
             error,
         };
         let int_type = interner.primitive(PrimitiveType::Int);
+        for (expr, fact) in self.builtins.expressions() {
+            if !matches!(
+                fact.builtin.descriptor().symbol,
+                "lpp_map_new" | "lpp_map_new_arc"
+            ) {
+                continue;
+            }
+            let Some(result) = assignments.expressions[expr.index()] else {
+                continue;
+            };
+            let origin = package.expressions[expr].origin;
+            let resolved = inference
+                .resolve(interner, result, budget)
+                .map_err(|error| to_err(origin, error, interner))?;
+            if matches!(interner.kind(resolved), TypeKind::InferenceVariable(_)) {
+                let map = interner
+                    .intern(TypeKind::Map {
+                        key: int_type,
+                        value: int_type,
+                    })
+                    .map_err(|error| to_err(origin, error.into(), interner))?;
+                inference
+                    .unify(interner, resolved, map, budget)
+                    .map_err(|error| to_err(origin, error, interner))?;
+            }
+        }
         for type_id in assignments
             .expressions
             .iter_mut()

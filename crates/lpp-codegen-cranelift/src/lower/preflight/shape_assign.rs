@@ -365,7 +365,7 @@ pub(super) fn check_assign_shape(
                     .ok_or_else(|| unsupported(mir_id, "function value of unknown origin"))?;
                 record_value_class(scan, mir_id, target, class)?;
             }
-            record_chain_gets(types, &resolution, scan.imports);
+            record_chain_gets(types, &resolution, scan.imports, mir_id)?;
         }
         Rvalue::ListLen(operand) => {
             let ty = check_operand(operand)?;
@@ -385,7 +385,7 @@ pub(super) fn check_assign_shape(
             let TypeKind::List(element) = types.kind(target_ty) else {
                 return Err(unsupported(mir_id, "list literal of non-list"));
             };
-            check_list_element(types, element, mir_id)?;
+            let class = element_class(types, element, mir_id)?;
             let arc = is_managed(types, element);
             scan.imports
                 .insert(if arc { IMP_LIST_NEW_ARC } else { IMP_LIST_NEW });
@@ -395,7 +395,7 @@ pub(super) fn check_assign_shape(
             }
             for operand in program.operands(*operands) {
                 check_operand(operand)?;
-                match element_class(types, element) {
+                match class {
                     ElementClass::Managed => {
                         scan.imports.insert(IMP_LIST_PUSH_ARC);
                     }

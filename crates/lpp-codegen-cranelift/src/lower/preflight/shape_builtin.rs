@@ -146,7 +146,7 @@ pub(super) fn check_builtin_shape(
                     for operand in args {
                         check_operand(operand)?;
                     }
-                    match element_class(types, element) {
+                    match element_class(types, element, mir_id)? {
                         ElementClass::Managed => {
                             scan.imports.insert(match name {
                                 "list_push" => IMP_LIST_PUSH_ARC,

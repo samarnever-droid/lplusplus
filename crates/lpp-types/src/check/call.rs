@@ -140,7 +140,13 @@ impl<'hir> TypeChecker<'hir> {
                 result,
             })
             .map_err(|error| self.at(origin, error.into()))?;
-        self.unify(function, callee_type, origin)?;
+        if matches!(self.interner.kind(callee_type), TypeKind::Function { .. }) {
+            // The declared signature supplies the expected argument types.
+            self.unify(callee_type, function, origin)?;
+        } else {
+            // An expression used as a callee must itself be callable.
+            self.unify(function, callee_type, origin)?;
+        }
         Ok(result)
     }
 

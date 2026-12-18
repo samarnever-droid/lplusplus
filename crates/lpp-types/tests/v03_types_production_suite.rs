@@ -1830,8 +1830,8 @@ fn negative_arity_and_aggregate_errors_cover_all_variants() {
             "def add(a: Int, b: Int) -> Int:\n    return a + b\ndef f() -> Int:\n    return add(1)\n"
         ),
         TypeError::ArityMismatch {
-            expected: 1,
-            actual: 2
+            expected: 2,
+            actual: 1
         }
     );
     // 32. Function call too many args
@@ -1840,8 +1840,8 @@ fn negative_arity_and_aggregate_errors_cover_all_variants() {
             "def add(a: Int, b: Int) -> Int:\n    return a + b\ndef f() -> Int:\n    return add(1, 2, 3)\n"
         ),
         TypeError::ArityMismatch {
-            expected: 3,
-            actual: 2
+            expected: 2,
+            actual: 3
         }
     );
     // 33. Struct constructor partial arity
@@ -1886,8 +1886,8 @@ fn negative_arity_and_aggregate_errors_cover_all_variants() {
             "def g(a: Int, b: Int = 2) -> Int:\n    return a + b\ndef f() -> Int:\n    return g(1, 2, 3)\n"
         ),
         TypeError::ArityMismatch {
-            expected: 3,
-            actual: 2
+            expected: 2,
+            actual: 3
         }
     );
     // 38. Intrinsic explicit type arg mismatch on ptr_null
@@ -2255,4 +2255,36 @@ fn capability_attributes_pure_and_deny_enforce_direct_and_transitive_effects() {
         check_err("@pure(fs)\ndef f() -> Int:\n    return 0\n"),
         TypeError::InvalidCapabilityAttribute { .. }
     ));
+}
+
+#[test]
+fn inferred_map_handles_keep_ownership_through_aliases() {
+    let (pkg, out) = check_ok(concat!(
+        "def main() -> Int:\n",
+        "    mut m := map_new()\n",
+        "    alias := m\n",
+        "    map_put(alias, \"key\", 42)\n",
+        "    m = map_new()\n",
+        "    typed: Map[Str, Int] = map_new()\n",
+        "    return map_get(alias, \"key\")\n",
+    ));
+    let local = |name: &str| {
+        pkg.locals
+            .enumerate()
+            .find_map(|(id, local)| {
+                (pkg.names.symbols.resolve(local.name) == Some(name))
+                    .then(|| out.assignments.local(id).unwrap())
+            })
+            .unwrap()
+    };
+    assert_eq!(local("alias"), local("m"));
+    assert!(matches!(
+        out.interner.kind(local("m")),
+        TypeKind::Map { .. }
+    ));
+    let TypeKind::Map { key, value } = out.interner.kind(local("typed")) else {
+        panic!("explicit map type was lost")
+    };
+    assert_eq!(key, out.interner.primitive(PrimitiveType::String));
+    assert_eq!(value, out.interner.primitive(PrimitiveType::Int));
 }

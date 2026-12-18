@@ -14,6 +14,8 @@ pub mod fmt;
 pub mod frontend_eval;
 pub mod repl;
 mod rewrite_engine;
+#[cfg(unix)]
+mod run_signals;
 pub mod test_runner;
 
 pub use compile::{
@@ -35,6 +37,14 @@ pub use lpp_codegen_api::{CompiledModule, Target};
 pub struct DriverRequest {
     arguments: Vec<String>,
     working_directory: PathBuf,
+    native_run: NativeRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeRun {
+    Wait,
+    Replace,
+    ForwardCancellation,
 }
 
 impl DriverRequest {
@@ -49,6 +59,7 @@ impl DriverRequest {
         Ok(Self {
             arguments,
             working_directory: working_directory.into(),
+            native_run: NativeRun::Wait,
         })
     }
 
@@ -57,6 +68,21 @@ impl DriverRequest {
             env::args(),
             env::current_dir().map_err(DriverRequestError::WorkingDirectory)?,
         )
+    }
+
+    /// Opt in to Unix exec when this request owns the CLI process.
+    #[must_use]
+    pub fn with_process_replacement(mut self) -> Self {
+        self.native_run = NativeRun::Replace;
+        self
+    }
+
+    /// Opt in to forwarding Unix cancellation signals while waiting for the
+    /// native program. Use only when the request owns the CLI process.
+    #[must_use]
+    pub fn with_cancellation_forwarding(mut self) -> Self {
+        self.native_run = NativeRun::ForwardCancellation;
+        self
     }
 
     #[must_use]

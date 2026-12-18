@@ -573,3 +573,14 @@ void lpp_arc_release(void *ptr) {
     }
 }
 
+
+/* Replace the owning edge before releasing the previous value. */
+void lpp_arc_replace_owned(void *owner, size_t offset, void *value) {
+    char *slot = (char *)owner + offset;
+    void *old;
+    lpp__cycle_lock_acquire();
+    memcpy(&old, slot, sizeof(old));
+    memcpy(slot, &value, sizeof(value));
+    lpp__cycle_lock_release();
+    lpp_arc_release(old);
+}

@@ -161,6 +161,7 @@ pub unsafe extern "C" fn lpp_list_push(list: *mut c_void, value: i64) {
     if list.is_null() {
         runtime_panic("push attempted on null list pointer");
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     unsafe { grow(l) };
     if let Some(retain) = l.retain_element {
@@ -180,6 +181,7 @@ pub unsafe extern "C" fn lpp_list_push(list: *mut c_void, value: i64) {
 /// Any non-null list, element, or trace context pointer must be a valid L++ runtime object matching the expected element kind for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_list_push_arc(list: *mut c_void, value: *mut c_void) {
+    let _guard = crate::arc::guard_collectible_edges(list);
     if !list.is_null() {
         let l = unsafe { &mut *(list as *mut LppList) };
         if l.retain_element.is_none() {
@@ -188,6 +190,15 @@ pub unsafe extern "C" fn lpp_list_push_arc(list: *mut c_void, value: *mut c_void
         }
     }
     unsafe { lpp_list_push(list, value as i64) };
+}
+
+/// Transfer the caller's owned reference into an ARC list. Use only for
+/// newly allocated elements. The public push API borrows its argument.
+pub(crate) unsafe fn push_owned(list: *mut c_void, value: *mut c_void) {
+    unsafe {
+        lpp_list_push_arc(list, value);
+        lpp_arc_release(value);
+    }
 }
 
 /// Append a float (bit-packed into the `i64` slot).
@@ -273,6 +284,7 @@ pub unsafe extern "C" fn lpp_list_set(list: *mut c_void, index: i64, value: i64)
     if list.is_null() {
         runtime_panic("list set attempted on null list pointer");
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     if index < 0 || index >= l.len {
         runtime_panic(&format!(
@@ -348,6 +360,7 @@ pub unsafe extern "C" fn lpp_list_pop(list: *mut c_void) -> i64 {
     if list.is_null() {
         runtime_panic("list pop attempted on empty or null list");
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     if l.len <= 0 {
         runtime_panic("list pop attempted on empty or null list");
@@ -377,6 +390,7 @@ pub unsafe extern "C" fn lpp_list_reserve(list: *mut c_void, capacity: i64) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     if capacity <= l.cap {
         return;
@@ -414,6 +428,7 @@ pub unsafe extern "C" fn lpp_list_clear(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     if let Some(drop) = l.drop_element {
         for i in 0..l.len {
@@ -456,6 +471,7 @@ pub unsafe extern "C" fn lpp_list_insert(list: *mut c_void, index: i64, value: i
     if list.is_null() {
         runtime_panic("list insert attempted on null list pointer");
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     let at = index.clamp(0, l.len);
     unsafe { grow(l) };
@@ -486,6 +502,7 @@ pub unsafe extern "C" fn lpp_list_remove(list: *mut c_void, index: i64) -> i64 {
     if list.is_null() {
         runtime_panic("list remove attempted on null list pointer");
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     if index < 0 || index >= l.len {
         runtime_panic(&format!(
@@ -518,6 +535,7 @@ pub unsafe extern "C" fn lpp_list_swap(list: *mut c_void, i: i64, j: i64) {
     if list.is_null() {
         runtime_panic("list swap attempted on null list pointer");
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     if i < 0 || i >= l.len || j < 0 || j >= l.len {
         runtime_panic(&format!(
@@ -544,6 +562,7 @@ pub unsafe extern "C" fn lpp_list_reverse(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     unsafe { slots_mut(l) }.reverse();
 }
@@ -560,6 +579,7 @@ pub unsafe extern "C" fn lpp_list_truncate(list: *mut c_void, len: i64) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     let keep = len.max(0);
     if keep >= l.len {
@@ -583,6 +603,7 @@ pub unsafe extern "C" fn lpp_list_sort(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     unsafe { slots_mut(l) }.sort_unstable();
 }
@@ -597,6 +618,7 @@ pub unsafe extern "C" fn lpp_list_sort_desc(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     unsafe { slots_mut(l) }.sort_unstable_by(|a, b| b.cmp(a));
 }
@@ -612,6 +634,7 @@ pub unsafe extern "C" fn lpp_list_sort_u(list: *mut c_void) {
     if list.is_null() {
         return;
     }
+    let _guard = crate::arc::guard_collectible_edges(list);
     let l = unsafe { &mut *(list as *mut LppList) };
     unsafe { slots_mut(l) }.sort_unstable_by_key(|a| *a as u64);
 }

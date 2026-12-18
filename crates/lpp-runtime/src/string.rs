@@ -14,7 +14,7 @@
 use libc::{c_char, c_void, snprintf, strlen, strstr, strtoll};
 
 use crate::arc::{lpp_arc_alloc, lpp_empty_str};
-use crate::list::{lpp_list_new_arc, lpp_list_push_arc};
+use crate::list::{lpp_list_new_arc, push_owned};
 use crate::panic::runtime_panic;
 
 /// The bytes of a NUL-terminated C string (empty for NULL), without the
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn lpp_str_split(s: *const c_char, delim: i64) -> *mut c_v
     while i <= sb.len() {
         if i == sb.len() || sb[i] == d {
             let piece = unsafe { arc_string(&sb[start..i]) };
-            unsafe { lpp_list_push_arc(list, piece as *mut c_void) };
+            unsafe { push_owned(list, piece as *mut c_void) };
             start = i + 1;
         }
         i += 1;
@@ -611,7 +611,7 @@ pub unsafe extern "C" fn lpp_str_lines(s: *const c_char) -> *mut c_void {
                 end -= 1;
             }
             let line = unsafe { arc_string(&sb[start..end]) };
-            unsafe { lpp_list_push_arc(list, line as *mut c_void) };
+            unsafe { push_owned(list, line as *mut c_void) };
             start = i + 1;
         }
         i += 1;
@@ -622,7 +622,7 @@ pub unsafe extern "C" fn lpp_str_lines(s: *const c_char) -> *mut c_void {
             end -= 1;
         }
         let line = unsafe { arc_string(&sb[start..end]) };
-        unsafe { lpp_list_push_arc(list, line as *mut c_void) };
+        unsafe { push_owned(list, line as *mut c_void) };
     }
     list
 }
@@ -684,6 +684,25 @@ mod tests {
     use super::*;
     use crate::slice::{lpp_slice_init, lpp_str_slice_get, lpp_str_slice_to_str};
     use libc::c_void;
+
+    #[test]
+    fn fresh_strings_transfer_exactly_one_reference_to_the_list() {
+        use crate::arc::{lpp_arc_release, refcount_cell};
+        use crate::list::{lpp_list_get_arc, lpp_list_len};
+        use std::sync::atomic::Ordering;
+
+        unsafe {
+            let input = c"first\r\n\nlast".as_ptr();
+            for list in [lpp_str_lines(input), lpp_str_split(input, i64::from(b'\n'))] {
+                assert_eq!(lpp_list_len(list), 3);
+                for i in 0..3 {
+                    let p = lpp_list_get_arc(list, i);
+                    assert_eq!((*refcount_cell(p)).load(Ordering::Acquire), 1);
+                }
+                lpp_arc_release(list);
+            }
+        }
+    }
 
     fn mix(h: &mut i64, v: i64) {
         *h = (*h ^ v).wrapping_mul(1099511628211);

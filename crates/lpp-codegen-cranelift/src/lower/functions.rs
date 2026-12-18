@@ -391,6 +391,14 @@ impl<'m> Lowering<'m> {
             // the stored value (retain-then-release order, as above).
             if let Some(&slot) = inst.capture_slots.get(&resolution.root) {
                 let env = builder.use_var(inst.env_var.expect("closure env"));
+                if is_managed(inst.types, resolution.ty)
+                    && self.shared_types.contains(&inst.function.ty)
+                {
+                    let offset = builder.ins().iconst(cltypes::I64, 8 * i64::from(slot));
+                    let replace = self.import_ref(builder, IMP_ARC_REPLACE_OWNED);
+                    builder.ins().call(replace, &[env, offset, new_value]);
+                    return Ok(());
+                }
                 if is_managed(inst.types, resolution.ty) {
                     let old =
                         builder
@@ -409,11 +417,17 @@ impl<'m> Lowering<'m> {
             PlaceStep::Field {
                 offset,
                 ty,
+                owner_ty,
                 managed,
-                ..
             } => {
                 let base = self.place_chain_base(inst, builder, &resolution)?;
                 let new_value = self.owned_value(inst, builder, value)?;
+                if *managed && self.shared_types.contains(owner_ty) {
+                    let offset = builder.ins().iconst(cltypes::I64, i64::from(*offset));
+                    let replace = self.import_ref(builder, IMP_ARC_REPLACE_OWNED);
+                    builder.ins().call(replace, &[base, offset, new_value]);
+                    return Ok(());
+                }
                 if *managed {
                     let old =
                         builder
@@ -437,7 +451,7 @@ impl<'m> Lowering<'m> {
                     };
                     self.operand_value(inst, builder, index)?
                 };
-                match element_class(inst.types, *element) {
+                match element_class(inst.types, *element, inst.mir_id)? {
                     ElementClass::Managed => {
                         // lpp_list_set_arc retains the new element and
                         // releases the replaced one (the interpreter's
@@ -449,8 +463,7 @@ impl<'m> Lowering<'m> {
                     ElementClass::Scalar => {
                         let raw = self.operand_value(inst, builder, value)?;
                         let stored = coerce_to(builder, raw, cltypes::I64);
-                        let func_ref = self.import_ref(builder, IMP_LIST_SET);
-                        builder.ins().call(func_ref, &[base, idx, stored]);
+                        self.scalar_list_store(inst.types, *element, builder, base, idx, stored);
                     }
                     ElementClass::Float => {
                         let raw = self.operand_value(inst, builder, value)?;

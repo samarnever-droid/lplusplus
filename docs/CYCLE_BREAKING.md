@@ -153,17 +153,16 @@ deletion (Bacon & Rajan 2001; the same algorithm as CPython's cyclic gc)
 answers "could this subgraph be kept alive only by itself?" without
 tracing the whole heap:
 
-1. **Candidate buffering.** When a release leaves a *collectible* object
-   alive (new count > 0), that object *may* head a cycle that just became
-   unreachable, so it is buffered once (a `BUFFERED` header flag dedupes)
-   as `(pointer, generation)`. The generation lets the collector reject
-   an address that was freed and recycled in the meantime. Non-collectible
-   releases pay one flags load and nothing else.
-2. **Trigger.** A round runs when the buffer reaches 512 candidates, or
-   when `lpp_arc_collect_cycles()` is called explicitly — the generated
-   `main` wrapper does so before returning, and the interpreter does so
-   in its end-of-execution proof. Rounds repeat while freeing garbage
-   buffers new candidates (a cycle held only by another cycle).
+1. **Candidate buffering.** A release with more than one reference
+   buffers a collectible object once, using a `BUFFERED` header flag.
+   The hosted Rust runtime removes a buffered address before freeing its
+   storage. Trial deletion never reads a retired candidate's header.
+2. **Trigger.** The hosted runtime requests a collection after 512
+   buffer insertions or an explicit call to `lpp_arc_collect_cycles()`.
+   A destructor can request collection while it releases other objects.
+   The outer mutator drops the read guard before servicing that request.
+   The generated `main` wrapper collects before returning. Rounds repeat
+   when garbage destructors expose additional candidates.
 3. **Mark gray.** From the still-valid candidates, walk collectible edges
    (via the trace functions) building the candidate subgraph. Each node
    gets a *scratch count* = refcount − (number of incoming edges from
@@ -174,8 +173,8 @@ tracing the whole heap:
 4. **Scan.** A node with scratch count > 0 has a reference from *outside*
    the subgraph (a local, a global, an acyclic parent, another thread's
    counted reference) and is live; liveness propagates along its edges.
-   This is the reachable/unreachable distinction: no root set is ever
-   enumerated — external hold is *proved* arithmetically from refcounts.
+   The hosted Rust runtime reuses the edges captured in the gray pass
+   to propagate liveness. It traces each node once per round.
 5. **Collect.** The remaining nodes form unreachable garbage (cycles and
    everything hanging only off them). They are torn down in three
    phases — first *invalidate* every garbage header (generation bumped,
@@ -200,10 +199,13 @@ deep acyclic structures remain the language's pre-existing behaviour.
 
 ### 2.3 Runtime mechanics
 
-* **Header flags.** Two bits, `COLLECTIBLE` and `BUFFERED`. Rust runtime
-  and `lpp_runtime.c` keep them in a dedicated word at header offset 12
-  (formerly padding; the header stays 24 bytes, `_Static_assert`s pin
-  the layout). The freestanding runtimes have no spare word:
+* **Header flags.** The hosted runtime keeps `COLLECTIBLE`, `BUFFERED`
+  and the destructor flag at offset 12 of the 16-byte common header.
+  A destructor adds an 8-byte prefix. Rust buffers candidate addresses
+  in a set. While holding the exclusive collector lock, a trial uses the
+  upper 29 bits for a one-based index into its graph. An overflow marker
+  selects a side table for oversized trials. All scratch slots are cleared before any destructor
+  runs. The freestanding runtimes have no spare word:
   `linux_x86_64_min.c` steals the top two bits of `map_size` (size
   classes are 1..8, whole-region sizes page-rounded; `lpp_arc_free`
   masks them out, capping one whole-region object at 1 GiB), and
@@ -214,17 +216,18 @@ deep acyclic structures remain the language's pre-existing behaviour.
 * **Trace registry.** Maps a collectible object to its trace function.
   The Rust runtime keys it by *destructor address* (one entry per type:
   each collectible type has one destructor and one trace walking the
-  same fields), so the free path does no registry work. The C runtimes
+  same fields). Each thread remembers the last permanent registration.
+  Objects without destructors use per-object registrations removed at
+  free time. The C runtimes
   key it by object pointer with a small open-addressing map and
   deregister on free. Either way the registry holds no references and
   cannot keep objects alive.
-* **Locking.** The hosted runtimes guard collector state with a mutex
-  (Rust) / spinlock (C, same pattern as the arena lock); destructors run
-  outside the lock so their releases can re-enter the candidate buffer,
-  and a `collecting` flag defers nested triggers. Refcounts stay atomic.
-  Collection assumes the collectible graph is not being mutated by
-  another thread mid-round; acyclic ARC guarantees are unaffected. The
-  freestanding runtimes take no lock (linux-min exposes no thread
+* **Locking.** Rust holds a write lock during collection and takes a
+  recursive mutator read guard on collectible releases and edge changes.
+  Collector destructors run under the write lock with the registry and
+  buffer mutexes released. A `collecting` flag prevents recursive trials.
+  The C reference uses a spinlock. Refcounts stay atomic.
+  The freestanding runtimes take no lock (linux-min exposes no thread
   primitive; windows-min follows the same assumption for collectible
   graphs).
 * **Counters.** `lpp__runtime_drop_count` (all normal frees) and

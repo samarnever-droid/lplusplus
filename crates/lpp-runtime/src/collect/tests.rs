@@ -3,7 +3,9 @@
 //! they serialize on `SERIAL` and assert on counter deltas.
 
 use super::*;
-use crate::arc::{lpp_arc_alloc_with_destructor, lpp_arc_release, lpp_arc_retain};
+use crate::arc::{
+    lpp_arc_alloc_with_destructor, lpp_arc_release, lpp_arc_replace_owned, lpp_arc_retain,
+};
 use std::sync::Mutex;
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -40,7 +42,7 @@ unsafe fn node() -> *mut c_void {
 unsafe fn link(parent: *mut c_void, slot: usize, child: *mut c_void) {
     unsafe {
         lpp_arc_retain(child);
-        *(parent as *mut *mut c_void).add(slot) = child;
+        lpp_arc_replace_owned(parent, slot * std::mem::size_of::<*mut c_void>(), child);
     }
 }
 
@@ -89,6 +91,26 @@ fn cycle_with_live_external_root_survives_until_root_drops() {
         assert_eq!(collected() - c0, 2, "unreachable now: reclaimed");
         assert_eq!(dtors() - d0, 2);
     }
+}
+
+#[test]
+fn destructor_collection_waits_for_the_outer_release() {
+    unsafe extern "C" fn collect_in_destructor(_payload: *mut c_void) {
+        unsafe { lpp_arc_collect_cycles() };
+    }
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let before = collected();
+    unsafe {
+        let ring = node();
+        link(ring, 0, ring);
+        lpp_arc_release(ring);
+
+        let payload = lpp_arc_alloc_with_destructor(16, Some(collect_in_destructor));
+        lpp_arc_mark_collectible(payload, Some(test_trace));
+        lpp_arc_release(payload);
+    }
+    assert_eq!(collected() - before, 1);
 }
 
 #[test]
@@ -302,6 +324,12 @@ fn multithreaded_cycle_collection_exclusion_stress() {
                     let b = node();
                     link(a, 0, b);
                     link(b, 0, a);
+                    // Buffer a live ring, then add and remove a duplicate
+                    // edge while other threads can collect.
+                    lpp_arc_retain(a);
+                    lpp_arc_release(a);
+                    link(a, 1, b);
+                    link(a, 1, std::ptr::null_mut());
                     lpp_arc_release(a);
                     lpp_arc_release(b);
                     if i % 5 == 0 {
@@ -318,4 +346,108 @@ fn multithreaded_cycle_collection_exclusion_stress() {
         THREADS * CYCLES_PER_THREAD * NODES_PER_CYCLE,
         "every concurrently created cycle node must be reclaimed exactly once"
     );
+}
+
+#[test]
+fn removing_buffered_roots_leaves_no_stale_candidates_before_reuse() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        lpp_arc_collect_cycles();
+        let (c0, d0) = (collected(), dtors());
+        let roots: Vec<_> = (0..200).map(|_| node()).collect();
+        for &p in &roots {
+            lpp_arc_retain(p);
+            lpp_arc_release(p);
+        }
+        // Release out of insertion order, then allocate a new candidate.
+        for i in 0..100 {
+            lpp_arc_release(roots[i]);
+            lpp_arc_release(roots[199 - i]);
+        }
+        assert_eq!(dtors() - d0, 200);
+        assert!(ROOT_BUFFER.lock().unwrap().candidates.is_empty());
+        let ring = node();
+        link(ring, 0, ring);
+        lpp_arc_release(ring);
+        lpp_arc_collect_cycles();
+        assert_eq!(collected() - c0, 1);
+        assert_eq!(dtors() - d0, 201);
+    }
+}
+
+#[test]
+fn repeated_trials_clear_scratch_and_follow_back_edges_after_mutation() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 4096;
+    unsafe {
+        lpp_arc_collect_cycles();
+        let (c0, d0) = (collected(), dtors());
+        let ring: Vec<_> = (0..N).map(|_| node()).collect();
+        for i in 0..N {
+            link(ring[i], 0, ring[(i + 1) % N]);
+        }
+        for &p in &ring[1..] {
+            lpp_arc_release(p);
+        }
+        for &p in &[ring[1], ring[N - 1], ring[0]] {
+            lpp_arc_retain(p);
+            lpp_arc_release(p);
+            lpp_arc_collect_cycles();
+            assert_eq!(dtors(), d0);
+            for &member in &ring {
+                let flags = (*flags_cell(member)).load(Ordering::Acquire);
+                assert_eq!(flags & (!FLAGS | ARC_FLAG_BUFFERED), 0);
+            }
+        }
+        let child = node();
+        link(child, 0, child);
+        link(ring[0], 1, child);
+        lpp_arc_release(child);
+        lpp_arc_collect_cycles();
+        assert_eq!(dtors(), d0);
+        link(ring[0], 1, std::ptr::null_mut());
+        lpp_arc_collect_cycles();
+        assert_eq!(collected() - c0, 1);
+        lpp_arc_release(ring[0]);
+        lpp_arc_collect_cycles();
+        assert_eq!(collected() - c0, N + 1);
+        assert_eq!(dtors() - d0, N + 1);
+    }
+}
+
+#[test]
+fn simultaneous_releases_buffer_a_shared_ring_once() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (c0, d0) = (collected(), dtors());
+    unsafe {
+        lpp_arc_collect_cycles();
+        let a = node();
+        let b = node();
+        link(a, 0, b);
+        link(b, 0, a);
+        lpp_arc_release(b);
+        // All threads read the same immutable graph. The main owner keeps
+        // the ring live until every competing release has returned.
+        let addr = a as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    let p = addr as *mut c_void;
+                    for i in 0..2048 {
+                        lpp_arc_retain(p);
+                        lpp_arc_release(p);
+                        if i % 31 == 0 {
+                            lpp_arc_collect_cycles();
+                        }
+                    }
+                });
+            }
+        });
+        lpp_arc_collect_cycles();
+        assert_eq!(dtors(), d0);
+        lpp_arc_release(a);
+        lpp_arc_collect_cycles();
+        assert_eq!(collected() - c0, 2);
+        assert_eq!(dtors() - d0, 2);
+    }
 }

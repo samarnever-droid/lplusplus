@@ -7,12 +7,38 @@
 //! offset 0 (stored as `I64` on native, as `I32` on wasm — bytes 4..8
 //! are padding either way), then the variant's fields laid out from
 //! offset 8. List payloads are runtime-managed (`LppList`); the
-//! backend only holds the pointer.
+//! backend normally only holds the pointer. Optimized integer indexing
+//! also uses the hosted list layout below.
 
 use std::collections::BTreeMap;
 
 use lpp_mir::{MirAggregate, MirAggregateId, MirAggregateKind, MirFieldId, MirProgram};
 use lpp_types::{TypeId, TypeInterner};
+
+/// The hosted x86-64 list layout used by checked native integer indexing.
+/// Keep these offsets in sync with the hosted Rust and C runtimes. The
+/// freestanding and WASI runtimes use different ownership layouts.
+pub mod hosted_list {
+    use crate::{CodegenOptions, OptLevel, Target};
+
+    pub const DATA: i32 = 0;
+    pub const LEN: i32 = 8;
+    pub const RETAIN: i32 = 24;
+    pub const DROP: i32 = 32;
+    /// The ARC flags word sits immediately before the list payload.
+    pub const FLAGS: i32 = -4;
+    pub const COLLECTIBLE: i32 = 1;
+
+    pub fn inline_int_indexing(options: &CodegenOptions<'_>) -> bool {
+        options.hosted_runtime_abi
+            && cfg!(target_os = "linux")
+            && options.target == Target::X86_64
+            && matches!(
+                options.opt_level,
+                OptLevel::O2 | OptLevel::O3 | OptLevel::O4
+            )
+    }
+}
 
 /// One field slot: its field, payload offset, and value type.
 #[derive(Debug, Clone, Copy)]

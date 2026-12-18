@@ -1,0 +1,39 @@
+def update(xs: List[Int], index: Int, value: Int):
+    list_set(xs, index, value)
+
+def main():
+    mode := args_get(1)
+    index := str_to_int(args_get(2))
+    mut xs := [10, 20]
+    if mode == "get":
+        print(list_get(xs, index))
+        return
+    if mode == "set":
+        list_set(xs, index, 42)
+        return
+    if mode == "read":
+        print(xs[index])
+        return
+    if mode == "write":
+        xs[index] = 42
+        return
+    if mode == "empty":
+        empty: List[Int] = []
+        print(list_get(empty, index))
+        return
+    alias := xs
+    for i in 0..128:
+        list_push(xs, i)
+    update(alias, 0, -99)
+    xs[1] = list_get(alias, 129) + 17
+    list_set(xs, 129, xs[0])
+    print(alias[0])
+    print(alias[1])
+    print(alias[129])
+
+    mut strings := [str_concat("old", " value")]
+    original := strings[0]
+    strings[0] = str_concat("new", " value")
+    list_set(strings, 0, list_get(strings, 0))
+    print(original)
+    print(strings[0])

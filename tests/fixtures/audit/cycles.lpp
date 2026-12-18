@@ -1,0 +1,56 @@
+# corpus-expect: skip
+# tests/test_audit_cli.py supplies the cycle mode and workload size.
+extern "C":
+    def lpp_arc_collect_cycles()
+
+struct Node:
+    value: Int
+    next: Node
+
+def pair(i: Int, cyclic: Bool) -> Int:
+    mut a := Node(i, 0)
+    mut b := Node(i + 1, 0)
+    a.next = b
+    if cyclic:
+        b.next = a
+    return a.next.value
+
+def churn(n: Int, cyclic: Bool) -> Int:
+    mut total := 0
+    for i in 0..n:
+        total = total + pair(i, cyclic)
+    return total
+
+async def worker(n: Int, cycles: Int) -> Int:
+    return churn(n, cycles != 0)
+
+def rooted_ring(n: Int) -> Int:
+    mut tail := Node(0, 0)
+    mut head := tail
+    for i in 1..n:
+        head = Node(i, head)
+    tail.next = head
+    lpp_arc_collect_cycles()
+    return head.value + head.next.value + tail.next.value
+
+def main():
+    n := str_to_int(args_get(1))
+    mode := args_get(2)
+    if mode == "ring":
+        print_int(rooted_ring(n))
+        lpp_arc_collect_cycles()
+        return
+    mut keep_a := Node(10, 0)
+    mut keep_b := Node(20, 0)
+    keep_a.next = keep_b
+    keep_b.next = keep_a
+    if mode == "concurrent":
+        one := worker(n, 1)
+        two := worker(n, 0)
+        three := worker(n, 1)
+        four := worker(n, 0)
+        print_int(one.await + two.await + three.await + four.await)
+    else:
+        print_int(churn(n, mode == "cycle"))
+    lpp_arc_collect_cycles()
+    print_int(keep_a.next.value + keep_b.next.value)

@@ -137,77 +137,28 @@ pub(super) enum ElementClass {
     Managed,
 }
 
-pub(super) fn element_class(types: &TypeInterner, element: TypeId) -> ElementClass {
-    match types.kind(element) {
-        TypeKind::Primitive(PrimitiveType::Float) => ElementClass::Float,
-        TypeKind::Primitive(PrimitiveType::Bool) => ElementClass::Bool,
-        TypeKind::Primitive(PrimitiveType::String)
-        | TypeKind::List(_)
-        | TypeKind::Nominal { .. }
-        | TypeKind::Function { .. }
-        | TypeKind::Task(_)
-        // Structural tuples are ARC heap records (generated
-        // destructor/trace), so they store in lists through the
-        // managed element ops exactly like nominals.
-        | TypeKind::Tuple(_) => ElementClass::Managed,
-        TypeKind::Primitive(
-            PrimitiveType::Int
-            | PrimitiveType::Char
-            | PrimitiveType::U8
-            | PrimitiveType::U16
-            | PrimitiveType::U32
-            | PrimitiveType::U64
-            | PrimitiveType::USize
-            | PrimitiveType::I8
-            | PrimitiveType::I16
-            | PrimitiveType::I32
-            | PrimitiveType::ISize
-            | PrimitiveType::RawPtr,
-        )
-        | TypeKind::Ptr(_) => ElementClass::Scalar,
-        _ => unreachable!("list elements are checked by the pre-scan"),
-    }
-}
-
-/// Validate that `element` is a type a runtime list can actually store.
-///
-/// This is deliberately stricter than `check_value_type`: a SIMD vector is a
-/// perfectly valid machine value (`I64X2`) and a map is a valid value
-/// type elsewhere, but the runtime list ops only cover scalar / float / bool /
-/// managed (ARC) slots — there is no list storage class for a vector. Rejecting
-/// an unstoreable element here, at the construction site in the pre-scan, turns
-/// what used to be an `unreachable!` panic in `element_class` into a clean typed
-/// `E5001` rejection. The accepted set mirrors `element_class` exactly.
-pub(super) fn check_list_element(
+pub(super) fn element_class(
     types: &TypeInterner,
     element: TypeId,
     function: MirFunctionId,
-) -> Result<(), CodegenError> {
+) -> Result<ElementClass, CodegenError> {
+    if is_managed(types, element) {
+        return Ok(ElementClass::Managed);
+    }
     match types.kind(element) {
-        TypeKind::Primitive(
-            PrimitiveType::Int
-            | PrimitiveType::Char
-            | PrimitiveType::U8
-            | PrimitiveType::U16
-            | PrimitiveType::U32
-            | PrimitiveType::U64
-            | PrimitiveType::USize
-            | PrimitiveType::I8
-            | PrimitiveType::I16
-            | PrimitiveType::I32
-            | PrimitiveType::ISize
-            | PrimitiveType::RawPtr
-            | PrimitiveType::Float
-            | PrimitiveType::Bool
-            | PrimitiveType::String,
-        )
-        | TypeKind::Ptr(_)
-        | TypeKind::List(_)
-        | TypeKind::Nominal { .. }
-        | TypeKind::Function { .. }
-        | TypeKind::Task(_)
-        | TypeKind::Tuple(_) => Ok(()),
-        other => Err(unsupported(function, unsupported_construct_for(other))),
+        TypeKind::Primitive(PrimitiveType::Float) => Ok(ElementClass::Float),
+        TypeKind::Primitive(PrimitiveType::Bool) => Ok(ElementClass::Bool),
+        kind => match machine_type(types, element) {
+            Some(cltypes::I8 | cltypes::I16 | cltypes::I32 | cltypes::I64)
+                if !matches!(
+                    kind,
+                    TypeKind::Slice(_) | TypeKind::Primitive(PrimitiveType::StrSlice)
+                ) =>
+            {
+                Ok(ElementClass::Scalar)
+            }
+            _ => Err(unsupported(function, unsupported_construct_for(kind))),
+        },
     }
 }
 
@@ -295,6 +246,7 @@ pub(super) enum PlaceStep {
     Field {
         offset: u32,
         ty: TypeId,
+        owner_ty: TypeId,
         managed: bool,
     },
     /// A list element (the index operand is checked by the pre-scan).
@@ -314,10 +266,11 @@ pub(super) fn record_chain_gets(
     types: &TypeInterner,
     resolution: &PlaceResolution,
     imports: &mut BTreeSet<&'static str>,
-) {
+    mir_id: MirFunctionId,
+) -> Result<(), CodegenError> {
     for step in resolution.steps.iter() {
         if let PlaceStep::ListIndex { element, .. } = step {
-            match element_class(types, *element) {
+            match element_class(types, *element, mir_id)? {
                 ElementClass::Managed => {
                     imports.insert(IMP_LIST_GET_ARC);
                 }
@@ -333,6 +286,7 @@ pub(super) fn record_chain_gets(
             }
         }
     }
+    Ok(())
 }
 
 /// Resolve `place` into root + concrete steps, computing every field
@@ -419,6 +373,7 @@ pub(super) fn resolve_place(
                 steps.push(PlaceStep::Field {
                     offset: slot.offset,
                     ty: slot.ty,
+                    owner_ty: current_ty,
                     managed,
                 });
                 current_ty = slot.ty;
@@ -467,6 +422,7 @@ pub(super) fn resolve_place(
                 steps.push(PlaceStep::Field {
                     offset,
                     ty: element,
+                    owner_ty: current_ty,
                     managed,
                 });
                 current_ty = element;

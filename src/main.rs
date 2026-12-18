@@ -15,7 +15,7 @@ fn run_engine<E: CompilerEngine>(engine: E, request: DriverRequest) -> i32 {
 
 fn main() {
     let request = match DriverRequest::from_env() {
-        Ok(request) => request,
+        Ok(request) => request.with_cancellation_forwarding(),
         Err(error) => {
             let diagnostic = Diagnostic::error("E9000", error.to_string())
                 .expect("the built-in driver diagnostic code is valid");

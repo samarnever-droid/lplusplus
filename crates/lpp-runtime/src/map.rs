@@ -620,7 +620,7 @@ pub unsafe extern "C" fn lpp_map_keys(map: *mut c_void) -> *mut c_void {
                 }
                 unsafe { *copy.add(len as usize) = 0 };
             }
-            unsafe { lpp_list_push_arc(lst, copy.cast::<c_void>()) };
+            unsafe { crate::list::push_owned(lst, copy.cast::<c_void>()) };
         } else {
             unsafe { lpp_list_push(lst, e.key) };
         }

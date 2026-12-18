@@ -20,7 +20,7 @@ def run_benchmark():
     lpp_binary = "lpp.exe" if os.name == "nt" else "lpp"
     lpp_executable = os.path.join("..", "target", "release", lpp_binary)
 
-    print("Benchmarking L++ (Frontend Analysis + Escape Rules)...")
+    print("Benchmarking L++ build stages...")
     env = os.environ.copy()
     env["BENCHMARK"] = "1"
     
@@ -57,7 +57,7 @@ def run_benchmark():
 
 This report contains comprehensive benchmarks tracking **L++** memory model analysis performance on a generated file containing all 4 core Memory Model Pillars + 5 Additional tests (If/Else, While, Nested Closures, Rule 3, Relational Ops).
 
-> **Note on Methodology**: The current benchmark compares the L++ frontend pipeline against Rust's full compilation pipeline. These numbers are not a direct language comparison, but are useful for tracking L++ compiler performance and the efficiency of the semantic Escape Analyzer over time.
+> **Note on Methodology**: The inputs exercise compiler stages from process launch through compilation. The two compilers build different generated programs.
 
 ## Workload details
 - **L++ Lines of Code**: {lpp_lines}
@@ -66,26 +66,20 @@ This report contains comprehensive benchmarks tracking **L++** memory model anal
 
 ## 1. Overall Compile Time (External Latency)
 This measures the complete end-to-end time from launching the process to the process exiting.
-- **L++**: `{lpp_external_latency:.4f} seconds` (Frontend only)
+- **L++**: `{lpp_external_latency:.4f} seconds` (Compile and link)
 - **Rust**: `{rust_time:.4f} seconds` (Full backend compilation)
 
 ---
 
-## The 5 Internal Phase Tests (Micro-benchmarks)
-We instrumented the L++ compiler to report exactly how long each phase of the frontend compilation took for the {lpp_lines} lines of code.
+## L++ internal stage timings
 
-| Phase | Time (seconds) | Operations |
-|-------|----------------|------------|
-| **1. File I/O** | `{timings['io']:.4f} s` | Reading 100k lines from disk |
-| **2. Lexer** | `{timings['lex']:.4f} s` | Tokenizing the entire file |
-| **3. Parser** | `{timings['parse']:.4f} s` | Building the Abstract Syntax Tree (AST) |
-| **4. Semantic & Typecheck** | `{(timings['semantic'] + timings['typecheck']):.4f} s` | Resolving variable bindings and inferring types |
-| **5. Escape Analyzer** | `{timings['escape']:.4f} s` | Running Memory Model Rules 1, 2, 4, 5 |
-
-### Total Internal Time: `{timings['total']:.4f} seconds`
-
-## Summary
-The Escape Analyzer is incredibly efficient. It successfully analyzed {lpp_lines} lines of code and mapped every variable to its optimal storage class (`Value`, `Arc`, or `Arena`) in just `{timings['escape']:.4f}` seconds!
+| Phase | Seconds | Operations |
+|-------|--------:|------------|
+| Frontend | {timings['frontend']:.4f} | Source loading, parsing, HIR lowering and type inference |
+| MIR | {timings['mir']:.4f} | MIR construction, optimization, verification and ownership |
+| AOT | {timings['aot']:.4f} | Backend lowering and object generation |
+| Link | {timings['link']:.4f} | Native executable link |
+| Total | {timings['total']:.4f} | Compiler pipeline wall time |
 """
 
     # We will write this md file to the artifacts directory in the main script

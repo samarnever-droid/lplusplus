@@ -20,6 +20,7 @@ pub(super) const IMP_POW: &str = "lpp_pow";
 pub(super) const IMP_INT_POW: &str = "lpp_int_pow";
 pub(super) const IMP_ARC_ALLOC: &str = "lpp_arc_alloc_with_destructor";
 pub(super) const IMP_ARC_RETAIN: &str = "lpp_arc_retain";
+pub(super) const IMP_ARC_REPLACE_OWNED: &str = "lpp_arc_replace_owned";
 pub(super) const IMP_ARC_RELEASE: &str = "lpp_arc_release";
 pub(super) const IMP_LIST_NEW: &str = "lpp_list_new";
 pub(super) const IMP_LIST_NEW_ARC: &str = "lpp_list_new_arc";
@@ -373,6 +374,7 @@ pub(super) fn import_signature(name: &str) -> (&'static [CLType], Option<CLType>
         IMP_PRINT_STR => (&[cltypes::I64], None),
         IMP_FMOD => (&[cltypes::F64, cltypes::F64], Some(cltypes::F64)),
         IMP_ARC_ALLOC => (&[cltypes::I64, cltypes::I64], Some(cltypes::I64)),
+        IMP_ARC_REPLACE_OWNED => (&[cltypes::I64; 3], None),
         IMP_ARC_RETAIN | IMP_ARC_RELEASE => (&[cltypes::I64], None),
         IMP_MARK_COLLECTIBLE | IMP_TRACE_VISIT | IMP_LIST_TRACE | IMP_TUPLE_TRACE
         | IMP_TASK_TRACE | IMP_CLOSURE_TRACE => (&[cltypes::I64, cltypes::I64], None),

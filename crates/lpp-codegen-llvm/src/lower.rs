@@ -7,6 +7,7 @@ use lpp_types::{PrimitiveType, TypeId, TypeInterner, TypeKind};
 
 mod debug;
 mod function;
+mod int_list;
 mod intrinsics;
 mod managed;
 mod plan;
@@ -26,6 +27,7 @@ pub(crate) const IMP_PRINT_BOOL: &str = "lpp_print_bool";
 pub(crate) const IMP_FMOD: &str = "lpp_fmod";
 pub(crate) const IMP_ARC_ALLOC: &str = "lpp_arc_alloc_with_destructor";
 pub(crate) const IMP_ARC_RETAIN: &str = "lpp_arc_retain";
+pub(crate) const IMP_ARC_REPLACE_OWNED: &str = "lpp_arc_replace_owned";
 pub(crate) const IMP_ARC_RELEASE: &str = "lpp_arc_release";
 pub(crate) const IMP_ARC_MARK_COLLECTIBLE: &str = "lpp_arc_mark_collectible";
 pub(crate) const IMP_TRACE_VISIT: &str = "lpp_trace_visit";
@@ -155,6 +157,7 @@ pub(crate) fn is_managed(types: &TypeInterner, ty: TypeId) -> bool {
         types.kind(ty),
         TypeKind::Primitive(PrimitiveType::String)
             | TypeKind::List(_)
+            | TypeKind::Map { .. }
             | TypeKind::Nominal { .. }
             | TypeKind::Task(_)
             | TypeKind::Function { .. }
@@ -259,12 +262,15 @@ pub(crate) fn emit_llvm_ir_with_options(
     types: &TypeInterner,
     options: &CodegenOptions<'_>,
 ) -> Result<LlvmIrOutput, CodegenError> {
-    let plan = pre_scan(
+    let mut plan = pre_scan(
         program,
         types,
         options.names,
         options.pgo_fingerprint.is_some(),
     )?;
+
+    plan.inline_int_lists = lpp_codegen_api::layout::hosted_list::inline_int_indexing(options)
+        && int_list::names_available(&plan, program);
 
     let mut out = String::with_capacity(8192);
     let _ = writeln!(out, "source_filename = \"lpp_module.ll\"");
@@ -315,6 +321,8 @@ pub(crate) fn emit_llvm_ir_with_options(
     for &decl in &plan.llvm_intrinsics {
         let _ = writeln!(out, "{decl}");
     }
+
+    int_list::emit_helpers(&mut out, &plan);
 
     // Zero-initialized static .bss buffers
     for (&id, &bytes) in &plan.static_bufs {
