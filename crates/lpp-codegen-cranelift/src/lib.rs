@@ -136,11 +136,7 @@ impl Backend for CraneliftBackend {
 
         let mut lowering = Lowering::new(
             &mut module,
-            plan.aggregates.clone(),
-            plan.layouts.clone(),
-            plan.value_classes.clone(),
-            plan.shared_types.clone(),
-            plan.stack_locals.clone(),
+            &plan,
             options.pgo_fingerprint,
             lpp_codegen_api::layout::hosted_list::inline_int_indexing(options),
         );
