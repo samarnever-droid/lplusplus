@@ -384,7 +384,69 @@ def run_selftest() -> Int:
         print_str("FAIL: shared C++ runtime helpers")
         return 1
 
-    print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Multi-File C++/LLVM-IR-to-L++ + ABI-Vec + Freestanding + L1 Bloom Safety)")
+    # 9. Verify Stage 2: cross-TU vtable/xcall dispatch, linkonce_odr weak-global merging,
+    #    comdat stripping, freeze { i64, i1 } pair copy, phi { <2 x float>, <2 x float> }, and i128 lowering.
+    h_a := ll_fn_id_hash("@_ZNK4Base4evalEl")
+    h_b := ll_fn_id_hash("@_ZNK4Base4evalEl")
+    h_c := ll_fn_id_hash("tuB:@_ZL6helperv")
+    h_d := ll_fn_id_hash("tuA:@_ZL6helperv")
+    if h_a <= 0 || h_a != h_b || h_c == h_d:
+        print_str("FAIL: deterministic FNV-1a dispatch ID hash")
+        return 1
+
+    p128_max := ll_parse_i128_pair("340282366920938463463374607431768211455")
+    p128_min := ll_parse_i128_pair("-170141183460469231731687303715884105728")
+    if p128_max[0] != "-1" || p128_max[1] != "-1" || p128_min[0] != "0" || p128_min[1] != "(-9223372036854775807 - 1)":
+        print_str("FAIL: i128 constant pair parsing")
+        return 1
+
+    vphi_in := [
+        "define { <2 x float>, <2 x float> } @pick_col(i1 %c, { <2 x float>, <2 x float> } %a, { <2 x float>, <2 x float> } %b) {",
+        "entry:",
+        "  br i1 %c, label %t, label %f",
+        "t:",
+        "  br label %join",
+        "f:",
+        "  br label %join",
+        "join:",
+        "  %r = phi { <2 x float>, <2 x float> } [ %a, %t ], [ %b, %f ]",
+        "  ret { <2 x float>, <2 x float> } %r",
+        "}"
+    ]
+    vphi_txt := str_join(ll_lower_abi_vectors_lines(vphi_in), "\n")
+    if ll_vector_type(vphi_txt) || !str_contains(vphi_txt, "phi { i64, i64 }"):
+        print_str("FAIL: aggregate ABI vector phi lowering")
+        return 1
+    if !ll_is_abi_only_vec_line("  %18 = phi { <2 x float>, <2 x float> } [ %5, %4 ], [ %16, %6 ]"):
+        print_str("FAIL: ll_is_abi_only_vec_line must accept { <2 x float>, <2 x float> } phi")
+        return 1
+
+    s2_ll := "/tmp/c2lpp_selftest_s2_" + int_to_str(getpid() as Int) + ".ll"
+    s2_out := "/tmp/c2lpp_selftest_s2_" + int_to_str(getpid() as Int) + ".lpp"
+    s2_ir := "@_ZZ4instvE3obj = linkonce_odr dso_local global i64 42, comdat, align 8\n@_ZTV4Demo = linkonce_odr dso_local constant { [3 x ptr] } { [3 x ptr] [ptr null, ptr null, ptr @_Z4evalEl] }, comdat, align 8\ndefine i64 @_Z4evalEl(i64 %x) {\n  ret i64 %x\n}\ndefine i64 @test_s2(ptr %p, i64 %v, i128 %a, i128 %b) {\nentry:\n  %cx = cmpxchg weak ptr %p, i64 %v, i64 1 acq_rel acquire\n  %fr = freeze { i64, i1 } %cx\n  %ok = extractvalue { i64, i1 } %fr, 1\n  %sum = add i128 %a, %b\n  %q = udiv i128 %sum, %b\n  %tr = trunc i128 %q to i64\n  %wg = load i64, ptr @_ZZ4instvE3obj\n  %oz = zext i1 %ok to i64\n  %r = add i64 %tr, %wg\n  %r2 = add i64 %r, %oz\n  ret i64 %r2\n}\ndefine i64 @call_vtable(ptr %vt, i64 %x) {\n  %fp = load ptr, ptr %vt\n  %r = call i64 %fp(i64 %x)\n  ret i64 %r\n}\n"
+    write_file(s2_ll, s2_ir)
+    if ll_translate_file_unit(s2_ll, s2_out, true, false, "tuS2", true) != 0:
+        remove(s2_ll)
+        remove(s2_out)
+        print_str("FAIL: Stage 2 multi-unit translation failed")
+        return 1
+    s2_txt := read_file(s2_out)
+    remove(s2_ll)
+    remove(s2_out)
+    if !str_contains(s2_txt, "_vfr_1 = _vcx_1") || !str_contains(s2_txt, "_i128_add(") || !str_contains(s2_txt, "_i128_udivmod("):
+        print_str("FAIL: freeze pair copy or i128 lowering")
+        return 1
+    if !str_contains(s2_txt, "_c2lpp_wglob_reg_init(") || !str_contains(s2_txt, "_c2lpp_wglob_get(") || str_contains(s2_txt, "def __c2lpp_ga__ZZ4instvE3obj()"):
+        print_str("FAIL: linkonce_odr weak-global merging")
+        return 1
+    if !str_contains(s2_txt, "def _c2lpp_xcall_tuS2(") || !str_contains(s2_txt, "_c2lpp_xcall_all(") || !str_contains(s2_txt, int_to_str(ll_fn_id_hash("@_Z4evalEl"))):
+        print_str("FAIL: cross-TU indirect dispatch / comdat vtable init")
+        return 1
+    if !str_contains(rt_txt, "def _c2lpp_xcall_all(") || !str_contains(rt_txt, "def _c2lpp_wglob_get(") || !str_contains(rt_txt, "def _i128_udivmod(") || !str_contains(rt_txt, "def __c2lpp_ga___dso_handle("):
+        print_str("FAIL: Stage 2 shared runtime helpers")
+        return 1
+
+    print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Multi-File C++/Rust/LLVM-IR + Cross-TU Vtables + Weak-Globals + i128 + ABI-Vec + Freestanding + L1 Bloom Safety)")
     return 0
 
 def run_bench() -> Int:
