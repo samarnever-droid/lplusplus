@@ -329,7 +329,62 @@ def run_selftest() -> Int:
         print_str("FAIL: freestanding prelude _safe_halt / duplicate shim guard")
         return 1
 
-    print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Streaming LLVM-IR-to-L++ + Freestanding + L1 Bloom Safety)")
+    # 7. Verify ABI <2 x float> / <2 x i32> / <4 x i1> -> i4 scalar lowering
+    abi_in := [
+        "define <2 x float> @mk_v2(float %a, float %b) {",
+        "  %v0 = insertelement <2 x float> poison, float %a, i64 0",
+        "  %v1 = insertelement <2 x float> %v0, float %b, i64 1",
+        "  %e0 = extractelement <2 x float> %v1, i64 0",
+        "  %c0 = fcmp olt float %e0, 0.0",
+        "  %m0 = insertelement <4 x i1> poison, i1 %c0, i64 0",
+        "  %m1 = insertelement <4 x i1> %m0, i1 %c0, i64 1",
+        "  %m2 = insertelement <4 x i1> %m1, i1 %c0, i64 2",
+        "  %m3 = insertelement <4 x i1> %m2, i1 %c0, i64 3",
+        "  %bits = bitcast <4 x i1> %m3 to i4",
+        "  ret <2 x float> %v1",
+        "}"
+    ]
+    abi_txt := str_join(ll_lower_abi_vectors_lines(abi_in), "\n")
+    if ll_vector_type(abi_txt) || !str_contains(abi_txt, "@__c2lpp_v2f_set0") || !str_contains(abi_txt, "@__c2lpp_pack4_i1") || !str_contains(abi_txt, "define i64 @mk_v2"):
+        print_str("FAIL: ABI vector lowering")
+        return 1
+
+    # 8. Verify C++ global_ctors sorting, atomicrmw ops, C++ ABI helpers, float intrinsics, and multi-unit isolation
+    cpp_ll := "/tmp/c2lpp_selftest_cpp_" + int_to_str(getpid() as Int) + ".ll"
+    cpp_out := "/tmp/c2lpp_selftest_cpp_" + int_to_str(getpid() as Int) + ".lpp"
+    cpp_ir := "@g_ext = external global i32\n@g_pub = global i32 7\n@g_guard = global i64 0\n@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ctor_late, ptr null }, { i32, ptr, ptr } { i32 101, ptr @ctor_early, ptr null }]\ndefine internal void @ctor_early() {\n  ret void\n}\ndefine internal void @ctor_late() {\n  ret void\n}\ndefine linkonce_odr i32 @inline_helper(i32 %x) {\n  ret i32 %x\n}\ndeclare ptr @_Znwm(i64)\ndeclare void @_ZdlPv(ptr)\ndeclare i32 @__cxa_guard_acquire(ptr)\ndeclare void @__cxa_guard_release(ptr)\ndeclare double @llvm.minnum.f64(double, double)\ndeclare double @llvm.maxnum.f64(double, double)\ndefine i64 @test_cpp(ptr %p, i64 %v, double %a, double %b) {\n  %r1 = atomicrmw nand ptr %p, i64 %v seq_cst\n  %r2 = atomicrmw umax ptr %p, i64 %r1 seq_cst\n  %cx = cmpxchg ptr %p, i64 %r2, i64 %v seq_cst seq_cst\n  %ok = extractvalue { i64, i1 } %cx, 1\n  %mn = call double @llvm.minnum.f64(double %a, double %b)\n  %mx = call double @llvm.maxnum.f64(double %a, double %b)\n  %m = call ptr @_Znwm(i64 16)\n  call void @_ZdlPv(ptr %m)\n  %gq = call i32 @__cxa_guard_acquire(ptr @g_guard)\n  call void @__cxa_guard_release(ptr @g_guard)\n  %eg = load i32, ptr @g_ext\n  %z = zext i1 %ok to i64\n  %s = add i64 %z, %r2\n  ret i64 %s\n}\n"
+    write_file(cpp_ll, cpp_ir)
+    if ll_translate_file_unit(cpp_ll, cpp_out, true, false, "tuA", true) != 0:
+        remove(cpp_ll)
+        remove(cpp_out)
+        print_str("FAIL: multi-unit C++ translation failed")
+        return 1
+    cpp_txt := read_file(cpp_out)
+    remove(cpp_ll)
+    remove(cpp_out)
+    ep_early := str_find(cpp_txt, "_u_tuA_ctor_early()")
+    ep_late := str_find(cpp_txt, "_u_tuA_ctor_late()")
+    if ep_early < 0 || ep_late < 0 || ep_early > ep_late:
+        print_str("FAIL: @llvm.global_ctors priority order")
+        return 1
+    if !str_contains(cpp_txt, "_atomic_rmw64(6,") || !str_contains(cpp_txt, "_atomic_rmw64(9,") || !str_contains(cpp_txt, "_atomic_cmpxchg64("):
+        print_str("FAIL: atomicrmw nand/umax or cmpxchg lowering")
+        return 1
+    if !str_contains(cpp_txt, "_fminnum(") || !str_contains(cpp_txt, "_fmaxnum("):
+        print_str("FAIL: llvm.minnum/maxnum lowering")
+        return 1
+    if !str_contains(cpp_txt, "def _gbase_tuA()") || !str_contains(cpp_txt, "def c2lpp_init_tuA()") || !str_contains(cpp_txt, "def __c2lpp_ga_g_pub()") || !str_contains(cpp_txt, "def __c2lpp_ga_g_ext() -> Int") || !str_contains(cpp_txt, "def _u_tuA_inline_helper("):
+        print_str("FAIL: multi-unit symbol isolation / extern global accessor")
+        return 1
+    rt_tmp := "/tmp/c2lpp_selftest_rt_" + int_to_str(getpid() as Int) + ".lpp"
+    ll_emit_shared_runtime_file(rt_tmp, true, false, false, ["tuA"])
+    rt_txt := read_file(rt_tmp)
+    remove(rt_tmp)
+    if !str_contains(rt_txt, "def _Znwm(") || !str_contains(rt_txt, "_safe_malloc(") || !str_contains(rt_txt, "def __cxa_guard_acquire(") || !str_contains(rt_txt, "def c2lpp_init_all_units():"):
+        print_str("FAIL: shared C++ runtime helpers")
+        return 1
+
+    print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Multi-File C++/LLVM-IR-to-L++ + ABI-Vec + Freestanding + L1 Bloom Safety)")
     return 0
 
 def run_bench() -> Int:
@@ -352,11 +407,91 @@ def run_bench() -> Int:
     print_str(str_concat("elapsed_ms=", int_to_str(t1 - t0)))
     return 0
 
-# The scalar emitter reports vectors before opening the output. Use the
-# matching LLVM toolchain only when necessary, and run the same preflight
-# on the result. Never emit partial scalar approximations of vector code.
+def is_cpp_path(p: Str) -> Bool:
+    return str_ends_with(p, ".cpp") || str_ends_with(p, ".cc") || str_ends_with(p, ".cxx") || str_ends_with(p, ".CPP")
+
+def emit_f32_libm_shim(out_path: Str) -> Int:
+    lines := [
+        "#include <math.h>",
+        "double _c2lpp_f32_acosf(double x) { return (double)acosf((float)x); }",
+        "double _c2lpp_f32_asinf(double x) { return (double)asinf((float)x); }",
+        "double _c2lpp_f32_atanf(double x) { return (double)atanf((float)x); }",
+        "double _c2lpp_f32_atan2f(double y, double x) { return (double)atan2f((float)y, (float)x); }",
+        "double _c2lpp_f32_cosf(double x) { return (double)cosf((float)x); }",
+        "double _c2lpp_f32_sinf(double x) { return (double)sinf((float)x); }",
+        "double _c2lpp_f32_tanf(double x) { return (double)tanf((float)x); }",
+        "double _c2lpp_f32_fmodf(double x, double y) { return (double)fmodf((float)x, (float)y); }",
+        "double _c2lpp_f32_sqrtf(double x) { return (double)sqrtf((float)x); }",
+        "double _c2lpp_f32_powf(double x, double y) { return (double)powf((float)x, (float)y); }",
+        "double _c2lpp_f32_expf(double x) { return (double)expf((float)x); }",
+        "double _c2lpp_f32_exp2f(double x) { return (double)exp2f((float)x); }",
+        "double _c2lpp_f32_logf(double x) { return (double)logf((float)x); }",
+        "double _c2lpp_f32_log2f(double x) { return (double)log2f((float)x); }",
+        "double _c2lpp_f32_log10f(double x) { return (double)log10f((float)x); }",
+        "double _c2lpp_f32_ldexpf(double x, long long e) { return (double)ldexpf((float)x, (int)e); }",
+        "double _c2lpp_f32_floorf(double x) { return (double)floorf((float)x); }",
+        "double _c2lpp_f32_ceilf(double x) { return (double)ceilf((float)x); }",
+        "double _c2lpp_f32_roundf(double x) { return (double)roundf((float)x); }",
+        "double _c2lpp_f32_truncf(double x) { return (double)truncf((float)x); }",
+        "double _c2lpp_f32_rintf(double x) { return (double)rintf((float)x); }",
+        "double _c2lpp_f32_fabsf(double x) { return (double)fabsf((float)x); }",
+        "double _c2lpp_f32_copysignf(double x, double y) { return (double)copysignf((float)x, (float)y); }",
+        "double _c2lpp_f32_fmaf(double x, double y, double z) { return (double)fmaf((float)x, (float)y, (float)z); }",
+        "double _c2lpp_f32_coshf(double x) { return (double)coshf((float)x); }",
+        "double _c2lpp_f32_sinhf(double x) { return (double)sinhf((float)x); }",
+        "double _c2lpp_f32_tanhf(double x) { return (double)tanhf((float)x); }",
+        "double _c2lpp_f32_hypotf(double x, double y) { return (double)hypotf((float)x, (float)y); }",
+        "double _c2lpp_f32_cbrtf(double x) { return (double)cbrtf((float)x); }",
+        "double _c2lpp_f32_acoshf(double x) { return (double)acoshf((float)x); }",
+        "double _c2lpp_f32_asinhf(double x) { return (double)asinhf((float)x); }",
+        "double _c2lpp_f32_atanhf(double x) { return (double)atanhf((float)x); }"
+    ]
+    write_file(out_path, str_join(lines, "\n") + "\n")
+    return 0
+
+def emit_entry_main_file(out_path: Str, has_argc_argv: Bool) -> Int:
+    mut code := "extern \"C\":\n"
+    code = code + "    def c2lpp_init_all_units()\n"
+    code = code + "    def _c2lpp_build_argv() -> Int\n"
+    if has_argc_argv:
+        code = code + "    def c_main(argc: Int, argv: Int) -> Int\n\n"
+    else:
+        code = code + "    def c_main() -> Int\n\n"
+    code = code + "def main():\n"
+    code = code + "    c2lpp_init_all_units()\n"
+    if has_argc_argv:
+        code = code + "    _argc := args_count()\n"
+        code = code + "    _argv := _c2lpp_build_argv()\n"
+        code = code + "    rc := c_main(_argc, _argv)\n"
+    else:
+        code = code + "    rc := c_main()\n"
+    code = code + "    if rc != 0:\n"
+    code = code + "        exit(rc)\n"
+    write_file(out_path, code)
+    return 0
+
+def split_csv_units(csv: Str) -> List[Str]:
+    mut out := list_new()
+    n := str_len(csv)
+    mut start := 0
+    mut i := 0
+    while i < n:
+        if str_substr(csv, i, 1) == ",":
+            tok := str_trim(str_substr(csv, start, i - start))
+            if str_len(tok) > 0:
+                list_push(out, tok)
+            start = i + 1
+        i = i + 1
+    tail := str_trim(str_substr(csv, start, n - start))
+    if str_len(tail) > 0:
+        list_push(out, tail)
+    return out
+
 def translate_ir_module(path: Str, output: Str, safety: Bool, freestanding: Bool) -> Int:
-    rc := ll_translate_file_opts(path, output, safety, freestanding)
+    return translate_ir_module_unit(path, output, safety, freestanding, "", false)
+
+def translate_ir_module_unit(path: Str, output: Str, safety: Bool, freestanding: Bool, unit_id: Str, no_runtime: Bool) -> Int:
+    rc := ll_translate_file_unit(path, output, safety, freestanding, unit_id, no_runtime)
     if rc != LL_NEEDS_SCALARIZATION:
         return rc
     mut tmp := env_get("TMPDIR")
@@ -374,10 +509,10 @@ def translate_ir_module(path: Str, output: Str, safety: Bool, freestanding: Bool
     cmd := ["opt", "-S", "-passes=scalarizer", "-scalarize-load-store", "-o", str_concat(scalar, ""), source]
     mut result := 1
     if exec_argv(cmd) == 0:
-        result = ll_translate_file_opts(scalar, output, safety, freestanding)
+        result = ll_translate_file_unit(scalar, output, safety, freestanding, unit_id, no_runtime)
         if result == LL_NEEDS_SCALARIZATION:
             if ll_expand_vector_reductions(scalar, scalar_red):
-                result = ll_translate_file_opts(scalar_red, output, safety, freestanding)
+                result = ll_translate_file_unit(scalar_red, output, safety, freestanding, unit_id, no_runtime)
                 remove(scalar_red)
             if result == LL_NEEDS_SCALARIZATION:
                 print_str("FAIL: LLVM IR still contains unsupported vectors after scalarization")
@@ -388,7 +523,7 @@ def translate_ir_module(path: Str, output: Str, safety: Bool, freestanding: Bool
     rmdir(dir)
     return result
 
-def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestanding: Bool, auto_deps: Bool, o0: Bool, extra_flags: List[Str], inc_dirs: List[Str]) -> Int:
+def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestanding: Bool, auto_deps: Bool, o0: Bool, is_cpp: Bool, unit_id: Str, no_runtime: Bool, extra_flags: List[Str], inc_dirs: List[Str]) -> Int:
     if file_exists(in_path) == 0:
         print_str(str_concat("FAIL: input file not found: ", in_path))
         return 1
@@ -412,9 +547,20 @@ def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestandin
         list_push(temp_lls, str_concat(ll_p, ""))
         list_push(ll_files, str_concat(ll_p, ""))
         mut cmd := list_new()
-        list_push(cmd, "clang")
+        if is_cpp || is_cpp_path(src_c):
+            list_push(cmd, "clang++")
+            list_push(cmd, "-fno-exceptions")
+            list_push(cmd, "-fno-rtti")
+        else:
+            list_push(cmd, "clang")
         if o0:
             list_push(cmd, "-O0")
+        elif is_cpp || is_cpp_path(src_c):
+            list_push(cmd, "-O2")
+            list_push(cmd, "-fno-pic")
+            list_push(cmd, "-fno-vectorize")
+            list_push(cmd, "-fno-slp-vectorize")
+            list_push(cmd, "-fno-unroll-loops")
         else:
             list_push(cmd, "-O1")
             list_push(cmd, "-fno-pic")
@@ -459,7 +605,7 @@ def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestandin
         final_ll = linked_ll
     if env_get("BENCHMARK") == "1":
         print_str("C2LPP_CLANG_NS: " + int_to_str(time_ns() - clang_started))
-    trc := translate_ir_module(final_ll, out_path, safety, freestanding)
+    trc := translate_ir_module_unit(final_ll, out_path, safety, freestanding, unit_id, no_runtime)
     cleanup_paths(temp_lls)
     return trc
 
@@ -487,12 +633,63 @@ def main():
 
     first := args_get(1)
     if first == "--help" || first == "-h":
-        print_str("c2lpp v0.11.0 — C-to-L++ Translator & Safety Compiler")
+        print_str("c2lpp v0.11.0 — Multi-File C & C++ (-fno-exceptions -fno-rtti) to L++ Translator & Safety Compiler")
         print_str("Usage:")
-        print_str("  c2lpp <input.h|input.c> [-o output.lpp] [--safety=true|false] [--freestanding] [--auto-deps] [-- <clang flags...>]")
-        print_str("  c2lpp --full <input.c> [-o output.lpp] [--safety=true|false] [--freestanding] [--auto-deps] [-I...]")
-        print_str("  c2lpp --from-ll <input.ll> -o <output.lpp> [--safety=true|false] [--freestanding]")
+        print_str("  c2lpp <input.h|input.c|input.cpp> [-o output.lpp] [--cpp] [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [--auto-deps] [-- <clang flags...>]")
+        print_str("  c2lpp <a.cpp> <b.cpp> ... -o <out_dir> [--cpp] [--safety=true|false] [-- <clang flags...>]")
+        print_str("  c2lpp --full <input.c|input.cpp> [-o output.lpp] [--cpp] [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [-I...]")
+        print_str("  c2lpp --from-ll <input.ll> -o <output.lpp> [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding]")
+        print_str("  c2lpp --emit-runtime <out.lpp> [--units u1,u2,...] [--safety=true|false] [--freestanding]")
+        print_str("  c2lpp --emit-f32-shim <out.c>")
+        print_str("  c2lpp --emit-entry <out.lpp> [--argc-argv]")
         print_str("  c2lpp --selftest | --bench")
+        return
+    if first == "--emit-f32-shim" && argc >= 3:
+        rc := emit_f32_libm_shim(args_get(2))
+        if rc != 0:
+            exit(rc)
+        return
+    if first == "--emit-entry" && argc >= 3:
+        mut has_aa := false
+        if argc >= 4 && args_get(3) == "--argc-argv":
+            has_aa = true
+        rc := emit_entry_main_file(args_get(2), has_aa)
+        if rc != 0:
+            exit(rc)
+        return
+    if first == "--emit-runtime" && argc >= 3:
+        mut rt_out := args_get(2)
+        mut safety := false
+        mut freestanding := false
+        mut units_csv := ""
+        mut ri := 3
+        while ri < argc:
+            ra := args_get(ri)
+            mut nxt := ""
+            if ri + 1 < argc:
+                nxt = args_get(ri + 1)
+            if ra == "--units" && ri + 1 < argc:
+                units_csv = nxt
+                ri = ri + 2
+                continue
+            if ra == "--freestanding":
+                freestanding = true
+                ri = ri + 1
+                continue
+            sf := parse_safety_flag(ra, nxt)
+            if sf > 0:
+                safety = true
+                ri = ri + sf
+                continue
+            if sf < 0:
+                safety = false
+                ri = ri + (-sf)
+                continue
+            ri = ri + 1
+        unit_list := split_csv_units(units_csv)
+        rc := ll_emit_shared_runtime_file(rt_out, safety, false, freestanding, unit_list)
+        if rc != 0:
+            exit(rc)
         return
     if first == "--selftest":
         code := run_selftest()
@@ -506,12 +703,27 @@ def main():
     if first == "--from-ll" && argc >= 5 && args_get(3) == "-o":
         mut safety := false
         mut freestanding := false
+        mut unit_id := ""
+        mut no_runtime := false
         mut si := 5
         while si < argc:
             sa := args_get(si)
             mut nxt := ""
             if si + 1 < argc:
                 nxt = args_get(si + 1)
+            if sa == "--unit" && si + 1 < argc:
+                unit_id = ll_sanitize_name(nxt)
+                no_runtime = true
+                si = si + 2
+                continue
+            if sa == "--no-runtime":
+                no_runtime = true
+                si = si + 1
+                continue
+            if sa == "--with-runtime":
+                no_runtime = false
+                si = si + 1
+                continue
             sf := parse_safety_flag(sa, nxt)
             if sf > 0:
                 safety = true
@@ -524,7 +736,7 @@ def main():
             if sa == "--freestanding":
                 freestanding = true
             si = si + 1
-        rc := translate_ir_module(args_get(2), args_get(4), safety, freestanding)
+        rc := translate_ir_module_unit(args_get(2), args_get(4), safety, freestanding, unit_id, no_runtime)
         if rc != 0:
             exit(rc)
         return
@@ -536,12 +748,16 @@ def main():
         if first == "--full":
             require_c = true
 
-    mut in_path := ""
+    mut in_paths := list_new()
     mut out_path := ""
     mut safety := false
     mut freestanding := false
     mut auto_deps := false
     mut o0 := false
+    mut is_cpp := false
+    mut unit_id := ""
+    mut no_runtime := false
+    mut force_runtime := false
     mut clang_flags := list_new()
     mut inc_dirs := list_new()
     mut after_dashdash := false
@@ -564,6 +780,23 @@ def main():
         if a == "-o" && ai + 1 < argc:
             out_path = nxt
             ai = ai + 2
+            continue
+        if a == "--unit" && ai + 1 < argc:
+            unit_id = ll_sanitize_name(nxt)
+            no_runtime = true
+            ai = ai + 2
+            continue
+        if a == "--no-runtime":
+            no_runtime = true
+            ai = ai + 1
+            continue
+        if a == "--with-runtime":
+            force_runtime = true
+            ai = ai + 1
+            continue
+        if a == "--cpp":
+            is_cpp = true
+            ai = ai + 1
             continue
         if a == "--O0":
             o0 = true
@@ -591,23 +824,60 @@ def main():
             list_push(clang_flags, a)
             ai = ai + 1
             continue
-        if str_len(in_path) == 0 && !str_starts_with(a, "-"):
-            in_path = a
+        if !str_starts_with(a, "-"):
+            list_push(in_paths, a)
             ai = ai + 1
             continue
         list_push(clang_flags, a)
         ai = ai + 1
 
-    if str_len(in_path) == 0:
+    if force_runtime:
+        no_runtime = false
+
+    if len(in_paths) == 0:
         print_str("FAIL: input file required")
         exit(1)
+
+    # Multi-file separate-compilation driver: translate each TU independently into out_dir/
+    if len(in_paths) > 1:
+        if str_len(out_path) == 0:
+            print_str("FAIL: -o <out_dir> required for multi-file translation")
+            exit(1)
+        mut out_dir := str_concat(out_path, "")
+        if str_ends_with(out_dir, "/"):
+            out_dir = str_substr(out_dir, 0, str_len(out_dir) - 1)
+        mkdir(out_dir, 493 as I32)
+        mut units := list_new()
+        mut mi := 0
+        while mi < len(in_paths):
+            mp := in_paths[mi]
+            uid := str_concat("u", str_concat(int_to_str(mi), str_concat("_", ll_sanitize_name(path_stem(mp)))))
+            list_push(units, str_concat(uid, ""))
+            tu_out := str_concat(out_dir, str_concat("/", str_concat(uid, ".lpp")))
+            mut mrc := 0
+            if str_ends_with(mp, ".ll"):
+                mrc = translate_ir_module_unit(mp, tu_out, safety, freestanding, uid, true)
+            else:
+                mrc = run_llvm_ir_translate(mp, tu_out, safety, freestanding, false, o0, is_cpp || is_cpp_path(mp), str_concat(uid, ""), true, clang_flags, inc_dirs)
+            if mrc != 0:
+                print_str(str_concat("FAIL: multi-file translation failed on ", mp))
+                exit(mrc)
+            mi = mi + 1
+        rt_out := str_concat(out_dir, "/c2lpp_rt.lpp")
+        ll_emit_shared_runtime_file(rt_out, safety, false, freestanding, units)
+        emit_f32_libm_shim(str_concat(out_dir, "/c2lpp_f32_shim.c"))
+        emit_entry_main_file(str_concat(out_dir, "/c2lpp_entry.lpp"), false)
+        print_str(str_concat("c2lpp multi-file: emitted ", str_concat(int_to_str(len(units)), str_concat(" separate units + runtime + f32 shim + entry into ", out_dir))))
+        return
+
+    in_path := str_concat(in_paths[0], "")
     if file_exists(in_path) == 0:
         print_str(str_concat("FAIL: input file not found: ", in_path))
         exit(1)
 
     if str_ends_with(in_path, ".h") || str_ends_with(in_path, ".hh") || str_ends_with(in_path, ".hpp"):
         if require_c:
-            print_str("FAIL: --full requires a C source file")
+            print_str("FAIL: --full requires a C/C++ source file")
             exit(1)
         src := read_file(in_path)
         translated := c2lpp_translate(src)
@@ -626,7 +896,7 @@ def main():
             print_stdout = true
             out_path = str_concat("/tmp/c2lpp_", str_concat(int_to_str(getpid() as Int), "_stdout.lpp"))
 
-    trc := run_llvm_ir_translate(in_path, str_concat(out_path, ""), safety, freestanding, auto_deps, o0, clang_flags, inc_dirs)
+    trc := run_llvm_ir_translate(in_path, str_concat(out_path, ""), safety, freestanding, auto_deps, o0, is_cpp || is_cpp_path(in_path), unit_id, no_runtime, clang_flags, inc_dirs)
     if trc != 0:
         if print_stdout:
             remove(out_path)

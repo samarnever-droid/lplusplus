@@ -344,6 +344,198 @@ def ll_expand_vector_reductions(in_path: Str, out_path: Str) -> Bool:
     fclose(fp)
     return true
 
+# Lower x86-64 SysV ABI 2-lane vector types (<2 x float>, <2 x i32>) and
+# <4 x i1> -> i4 bitcast packs to pure scalar IR (i64 / float / i32 / i4).
+def ll_replace_all(s: Str, old_s: Str, new_s: Str) -> Str:
+    if !str_contains(s, old_s):
+        return s
+    return str_replace(s, old_s, new_s)
+
+def ll_rewrite_abi_vec_types(line: Str) -> Str:
+    if str_starts_with(str_trim(line), "declare ") && str_contains(line, "@llvm."):
+        return line
+    mut s := line
+    if str_contains(s, "<2 x float>"):
+        s = ll_replace_all(s, "<2 x float>", "i64")
+    if str_contains(s, "<2 x i32>"):
+        s = ll_replace_all(s, "<2 x i32>", "i64")
+    return s
+
+def ll_lower_abi_vectors_lines(lines: List[Str]) -> List[Str]:
+    mut out := list_new()
+    mut v4i1_idx := map_new()
+    mut v4i1_l0 := list_new()
+    mut v4i1_l1 := list_new()
+    mut v4i1_l2 := list_new()
+    mut v4i1_l3 := list_new()
+    mut cur_in_fn := false
+    mut i := 0
+    n := len(lines)
+    while i < n:
+        raw := lines[i]
+        tr := str_trim(raw)
+        if str_starts_with(tr, "define "):
+            cur_in_fn = true
+            v4i1_idx = map_new()
+            v4i1_l0 = list_new()
+            v4i1_l1 = list_new()
+            v4i1_l2 = list_new()
+            v4i1_l3 = list_new()
+            list_push(out, ll_rewrite_abi_vec_types(raw))
+            i = i + 1
+            continue
+        if tr == "}" && cur_in_fn:
+            cur_in_fn = false
+            list_push(out, raw)
+            i = i + 1
+            continue
+        if !cur_in_fn || (!str_contains(tr, "<2 x float>") && !str_contains(tr, "<2 x i32>") && !str_contains(tr, "<4 x i1>")):
+            list_push(out, raw)
+            i = i + 1
+            continue
+        eq := str_find(tr, " = ")
+        if eq > 0 && str_starts_with(tr, "%"):
+            lhs := str_trim(str_substr(tr, 0, eq))
+            rhs := str_trim(str_substr(tr, eq + 3, str_len(tr) - eq - 3))
+            # Track <4 x i1> lane insertions and lower bitcast <4 x i1> %v to i4
+            if str_starts_with(rhs, "insertelement <4 x i1> "):
+                rest := str_trim(str_substr(rhs, 23, str_len(rhs) - 23))
+                parts := ll_split_top_level(rest)
+                if len(parts) >= 3:
+                    base := str_trim(parts[0])
+                    vtv := ll_split_type_and_val(parts[1])
+                    val := str_trim(vtv[1])
+                    itv := ll_split_type_and_val(parts[2])
+                    lane := str_trim(itv[1])
+                    mut l0 := "false"
+                    mut l1 := "false"
+                    mut l2 := "false"
+                    mut l3 := "false"
+                    if map_has(v4i1_idx, base):
+                        bi := map_get(v4i1_idx, base)
+                        l0 = v4i1_l0[bi]
+                        l1 = v4i1_l1[bi]
+                        l2 = v4i1_l2[bi]
+                        l3 = v4i1_l3[bi]
+                    if lane == "0":
+                        l0 = val
+                    elif lane == "1":
+                        l1 = val
+                    elif lane == "2":
+                        l2 = val
+                    elif lane == "3":
+                        l3 = val
+                    ni := len(v4i1_l0)
+                    list_push(v4i1_l0, l0)
+                    list_push(v4i1_l1, l1)
+                    list_push(v4i1_l2, l2)
+                    list_push(v4i1_l3, l3)
+                    map_put(v4i1_idx, str_concat(lhs, ""), ni)
+                    i = i + 1
+                    continue
+            if str_starts_with(rhs, "bitcast <4 x i1> ") && str_contains(rhs, " to i4"):
+                vrest := str_trim(str_substr(rhs, 17, str_len(rhs) - 17))
+                top := str_find(vrest, " to i4")
+                vname := str_trim(str_substr(vrest, 0, top))
+                if map_has(v4i1_idx, vname):
+                    bi := map_get(v4i1_idx, vname)
+                    l0 := v4i1_l0[bi]
+                    l1 := v4i1_l1[bi]
+                    l2 := v4i1_l2[bi]
+                    l3 := v4i1_l3[bi]
+                    list_push(out, "  " + lhs + " = call i4 @__c2lpp_pack4_i1(i1 " + l0 + ", i1 " + l1 + ", i1 " + l2 + ", i1 " + l3 + ")")
+                    i = i + 1
+                    continue
+            # Lower insertelement <2 x float> / <2 x i32>
+            if str_starts_with(rhs, "insertelement <2 x float> "):
+                rest := str_trim(str_substr(rhs, 26, str_len(rhs) - 26))
+                parts := ll_split_top_level(rest)
+                if len(parts) >= 3:
+                    mut base := str_trim(parts[0])
+                    if base == "poison" || base == "undef" || base == "zeroinitializer":
+                        base = "0"
+                    vtv := ll_split_type_and_val(parts[1])
+                    val := str_trim(vtv[1])
+                    itv := ll_split_type_and_val(parts[2])
+                    lane := str_trim(itv[1])
+                    if lane == "0":
+                        list_push(out, "  " + lhs + " = call i64 @__c2lpp_v2f_set0(i64 " + base + ", float " + val + ")")
+                    else:
+                        list_push(out, "  " + lhs + " = call i64 @__c2lpp_v2f_set1(i64 " + base + ", float " + val + ")")
+                    i = i + 1
+                    continue
+            if str_starts_with(rhs, "insertelement <2 x i32> "):
+                rest := str_trim(str_substr(rhs, 24, str_len(rhs) - 24))
+                parts := ll_split_top_level(rest)
+                if len(parts) >= 3:
+                    mut base := str_trim(parts[0])
+                    if base == "poison" || base == "undef" || base == "zeroinitializer":
+                        base = "0"
+                    vtv := ll_split_type_and_val(parts[1])
+                    val := str_trim(vtv[1])
+                    itv := ll_split_type_and_val(parts[2])
+                    lane := str_trim(itv[1])
+                    if lane == "0":
+                        list_push(out, "  " + lhs + " = call i64 @__c2lpp_v2i_set0(i64 " + base + ", i32 " + val + ")")
+                    else:
+                        list_push(out, "  " + lhs + " = call i64 @__c2lpp_v2i_set1(i64 " + base + ", i32 " + val + ")")
+                    i = i + 1
+                    continue
+            # Lower extractelement <2 x float> / <2 x i32>
+            if str_starts_with(rhs, "extractelement <2 x float> "):
+                rest := str_trim(str_substr(rhs, 27, str_len(rhs) - 27))
+                parts := ll_split_top_level(rest)
+                if len(parts) >= 2:
+                    vec := str_trim(parts[0])
+                    itv := ll_split_type_and_val(parts[1])
+                    lane := str_trim(itv[1])
+                    if lane == "0":
+                        list_push(out, "  " + lhs + " = call float @__c2lpp_v2f_get0(i64 " + vec + ")")
+                    else:
+                        list_push(out, "  " + lhs + " = call float @__c2lpp_v2f_get1(i64 " + vec + ")")
+                    i = i + 1
+                    continue
+            if str_starts_with(rhs, "extractelement <2 x i32> "):
+                rest := str_trim(str_substr(rhs, 25, str_len(rhs) - 25))
+                parts := ll_split_top_level(rest)
+                if len(parts) >= 2:
+                    vec := str_trim(parts[0])
+                    itv := ll_split_type_and_val(parts[1])
+                    lane := str_trim(itv[1])
+                    if lane == "0":
+                        list_push(out, "  " + lhs + " = call i32 @__c2lpp_v2i_get0(i64 " + vec + ")")
+                    else:
+                        list_push(out, "  " + lhs + " = call i32 @__c2lpp_v2i_get1(i64 " + vec + ")")
+                    i = i + 1
+                    continue
+            # Lower bitcast i64 <-> <2 x float> / <2 x i32> as identity add i64 %x, 0
+            if (str_starts_with(rhs, "bitcast i64 ") && (str_ends_with(rhs, " to <2 x float>") || str_ends_with(rhs, " to <2 x i32>"))) || (str_starts_with(rhs, "bitcast <2 x float> ") && str_ends_with(rhs, " to i64")) || (str_starts_with(rhs, "bitcast <2 x i32> ") && str_ends_with(rhs, " to i64")):
+                top := str_find(rhs, " to ")
+                src_tv := ll_split_type_and_val(str_substr(rhs, 8, top - 8))
+                list_push(out, "  " + lhs + " = add i64 " + str_trim(src_tv[1]) + ", 0")
+                i = i + 1
+                continue
+        list_push(out, ll_rewrite_abi_vec_types(raw))
+        i = i + 1
+    return out
+
+def ll_lower_abi_vectors(in_path: Str, out_path: Str) -> Bool:
+    lines := ll_read_all_lines(in_path)
+    if len(lines) == 0:
+        return false
+    rewritten := ll_lower_abi_vectors_lines(lines)
+    fp := fopen(out_path, "w")
+    unsafe:
+        if ptr_is_null(fp as Ptr[U8]):
+            return false
+    mut i := 0
+    while i < len(rewritten):
+        fputs(rewritten[i], fp)
+        fputs("\n", fp)
+        i = i + 1
+    fclose(fp)
+    return true
+
 def ll_read_all_lines(path: Str) -> List[Str]:
     raw := read_file(path)
     if str_len(raw) == 0:
@@ -397,13 +589,13 @@ def ll_strip_attrs(s_in: Str) -> Str:
     mut ti := 0
     while ti < len(toks):
         t := toks[ti]
-        if t == "noundef" || t == "signext" || t == "zeroext" || t == "nonnull" || t == "readonly" || t == "writeonly" || t == "readnone" || t == "allocptr" || t == "writable" || t == "dead_on_unwind" || t == "nocapture" || t == "noalias" || t == "returned" || t == "inreg" || t == "swiftself" || t == "immarg" || t == "dso_local" || t == "internal" || t == "private" || t == "external" || t == "linkonce_odr" || t == "weak" || t == "common" || t == "unnamed_addr" || t == "local_unnamed_addr" || t == "hidden" || t == "protected" || t == "fastcc" || t == "ccc" || t == "tail" || t == "musttail" || t == "notail" || t == "nuw" || t == "nsw" || t == "exact" || t == "inbounds" || t == "volatile" || t == "disjoint" || t == "nneg" || t == "nusw" || t == "fast" || t == "nnan" || t == "ninf" || t == "nsz" || t == "arcp" || t == "contract" || t == "afn" || t == "reassoc":
+        if t == "noundef" || t == "signext" || t == "zeroext" || t == "nonnull" || t == "readonly" || t == "writeonly" || t == "readnone" || t == "allocptr" || t == "writable" || t == "dead_on_unwind" || t == "nocapture" || t == "noalias" || t == "returned" || t == "inreg" || t == "swiftself" || t == "immarg" || t == "dso_local" || t == "internal" || t == "private" || t == "external" || t == "linkonce" || t == "linkonce_odr" || t == "weak" || t == "weak_odr" || t == "available_externally" || t == "common" || t == "unnamed_addr" || t == "local_unnamed_addr" || t == "hidden" || t == "protected" || t == "fastcc" || t == "ccc" || t == "coldcc" || t == "x86_thiscallcc" || t == "tail" || t == "musttail" || t == "notail" || t == "nuw" || t == "nsw" || t == "exact" || t == "inbounds" || t == "volatile" || t == "disjoint" || t == "nneg" || t == "nusw" || t == "fast" || t == "nnan" || t == "ninf" || t == "nsz" || t == "arcp" || t == "contract" || t == "afn" || t == "reassoc" || t == "comdat" || t == "nofree" || t == "nosync" || t == "willreturn" || t == "speculatable" || t == "convergent" || t == "nounwind":
             ti = ti + 1
             continue
-        if t == "align" || t == "addrspace":
+        if t == "align" || t == "addrspace" || t == "section":
             ti = ti + 2
             continue
-        if str_starts_with(t, "dereferenceable") || str_starts_with(t, "align(") || str_starts_with(t, "byval(") || str_starts_with(t, "sret(") || str_starts_with(t, "nofree") || str_starts_with(t, "nosync") || str_starts_with(t, "willreturn") || str_starts_with(t, "memory(") || str_starts_with(t, "range(") || str_starts_with(t, "captures(") || str_starts_with(t, "initializes("):
+        if str_starts_with(t, "dereferenceable") || str_starts_with(t, "align(") || str_starts_with(t, "byval(") || str_starts_with(t, "sret(") || str_starts_with(t, "nofree") || str_starts_with(t, "nosync") || str_starts_with(t, "willreturn") || str_starts_with(t, "memory(") || str_starts_with(t, "range(") || str_starts_with(t, "captures(") || str_starts_with(t, "initializes(") || str_starts_with(t, "comdat(") || str_starts_with(t, "allocsize("):
             ti = ti + 1
             continue
         list_push(out, t)
@@ -451,6 +643,15 @@ struct LLModule:
     stat_checked_dyn: Int
     fn_no_free: Map[Str, Int]
     fn_param_may_be_stack: Map[Str, Int]
+    unit_id: Str
+    no_runtime: Bool
+    extern_globals: Map[Str, Int]
+    extern_global_list: List[Str]
+    global_is_export: Map[Str, Int]
+    ctor_prios: List[Int]
+    ctor_fns: List[Str]
+    used_f32_libm: Map[Str, Int]
+    used_f32_libm_list: List[Str]
 
 def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     mut id_to_name := list_new()
@@ -461,7 +662,76 @@ def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     list_push(sigs, "")
     mut ret_tys := list_new()
     list_push(ret_tys, "")
-    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new())
+    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new())
+
+def ll_is_tu_local_linkage(line: Str) -> Bool:
+    return str_contains(line, " internal ") || str_contains(line, " private ") || str_contains(line, " linkonce_odr ") || str_contains(line, " weak_odr ") || str_contains(line, " linkonce ") || str_contains(line, " weak ") || str_contains(line, " available_externally ")
+
+def ll_is_f32_libm_fn(sym: Str) -> Bool:
+    return sym == "@acosf" || sym == "@asinf" || sym == "@atanf" || sym == "@atan2f" || sym == "@cosf" || sym == "@sinf" || sym == "@tanf" || sym == "@fmodf" || sym == "@sqrtf" || sym == "@powf" || sym == "@expf" || sym == "@logf" || sym == "@ldexpf" || sym == "@floorf" || sym == "@ceilf" || sym == "@roundf" || sym == "@truncf" || sym == "@rintf" || sym == "@fabsf" || sym == "@copysignf" || sym == "@fmaf" || sym == "@coshf" || sym == "@sinhf" || sym == "@tanhf" || sym == "@hypotf" || sym == "@cbrtf" || sym == "@log10f" || sym == "@exp2f" || sym == "@log2f" || sym == "@acoshf" || sym == "@asinhf" || sym == "@atanhf"
+
+def ll_is_cpp_abi_fn(sym: Str) -> Bool:
+    return sym == "@_Znwm" || sym == "@_Znam" || sym == "@_ZdlPv" || sym == "@_ZdaPv" || sym == "@_ZdlPvm" || sym == "@_ZdaPvm" || sym == "@__cxa_atexit" || sym == "@__cxa_guard_acquire" || sym == "@__cxa_guard_release" || sym == "@__cxa_guard_abort" || sym == "@__cxa_pure_virtual"
+
+def ll_parse_global_ctors_line(m: LLModule, rhs: Str):
+    # Parse: appending global [N x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @fn, ptr null }, ...]
+    br := str_find(rhs, "[")
+    if br < 0:
+        return
+    # Skip type bracket [N x ...]
+    br_end := ll_find_matching(rhs, br, "[", "]")
+    if br_end < 0:
+        return
+    rest := str_trim(str_substr(rhs, br_end + 1, str_len(rhs) - br_end - 1))
+    if !str_starts_with(rest, "["):
+        return
+    arr_end := ll_find_matching(rest, 0, "[", "]")
+    if arr_end < 0:
+        return
+    inner := str_trim(str_substr(rest, 1, arr_end - 1))
+    elems := ll_split_top_level(inner)
+    mut ei := 0
+    while ei < len(elems):
+        el := str_trim(elems[ei])
+        lb := str_find(el, "{")
+        if lb >= 0:
+            # Skip the type `{ i32, ptr, ptr }` and get the value `{ ... }`
+            rb1 := ll_find_matching(el, lb, "{", "}")
+            if rb1 > lb:
+                after := str_trim(str_substr(el, rb1 + 1, str_len(el) - rb1 - 1))
+                lb2 := str_find(after, "{")
+                if lb2 >= 0:
+                    rb2 := ll_find_matching(after, lb2, "{", "}")
+                    if rb2 > lb2:
+                        tuple_s := str_trim(str_substr(after, lb2 + 1, rb2 - lb2 - 1))
+                        fparts := ll_split_top_level(tuple_s)
+                        if len(fparts) >= 2:
+                            ptv := ll_split_type_and_val(fparts[0])
+                            ftv := ll_split_type_and_val(fparts[1])
+                            prio := ll_parse_int_str(ptv[1])
+                            fn_sym := str_trim(ftv[1])
+                            if str_starts_with(fn_sym, "@"):
+                                list_push(m.ctor_prios, prio)
+                                list_push(m.ctor_fns, fn_sym)
+        ei = ei + 1
+
+def ll_sort_ctors(m: LLModule):
+    n := len(m.ctor_prios)
+    mut i := 1
+    while i < n:
+        kp := m.ctor_prios[i]
+        kf := m.ctor_fns[i]
+        mut j := i - 1
+        while j >= 0 && m.ctor_prios[j] > kp:
+            m.ctor_prios[j + 1] = m.ctor_prios[j]
+            m.ctor_fns[j + 1] = m.ctor_fns[j]
+            j = j - 1
+        m.ctor_prios[j + 1] = kp
+        m.ctor_fns[j + 1] = kf
+        i = i + 1
+
+def ll_global_accessor_name(sym: Str) -> Str:
+    return str_concat("__c2lpp_ga_", ll_sanitize_name(str_substr(sym, 1, str_len(sym) - 1)))
 
 def ll_get_func_lpp_name(m: LLModule, sym: Str) -> Str:
     if !map_has(m.func_ids, sym):
@@ -768,6 +1038,8 @@ def ll_resolve_operand(m: LLModule, ty_in: Str, val_in: Str) -> Str:
     if str_starts_with(val, "@"):
         if map_has(m.global_offsets, val):
             return str_concat("(_gb + ", str_concat(int_to_str(map_get(m.global_offsets, val)), ")"))
+        if map_has(m.extern_globals, val):
+            return str_concat(ll_global_accessor_name(val), "()")
         if map_has(m.func_ids, val):
             ll_mark_addr_taken(m, val)
             return int_to_str(map_get(m.func_ids, val))
@@ -778,6 +1050,8 @@ def ll_resolve_operand(m: LLModule, ty_in: Str, val_in: Str) -> Str:
         boff := str_to_int(gep[1])
         if map_has(m.global_offsets, bsym):
             return str_concat("(_gb + ", str_concat(int_to_str(map_get(m.global_offsets, bsym) + boff), ")"))
+        if map_has(m.extern_globals, bsym):
+            return str_concat("(", str_concat(ll_global_accessor_name(bsym), str_concat("() + ", str_concat(int_to_str(boff), ")"))))
         return "0"
     if str_starts_with(val, "inttoptr"):
         lp := str_find(val, "(")
@@ -970,7 +1244,7 @@ def ll_resolve_gep_root(m: LLModule, p_raw: Str, gep_base_sym: Map[Str, Int], ge
 def ll_call_is_pure_intrinsic(stmt: Str) -> Bool:
     if !str_contains(stmt, "@llvm."):
         return false
-    return str_contains(stmt, "@llvm.usub.sat.") || str_contains(stmt, "@llvm.uadd.sat.") || str_contains(stmt, "@llvm.ssub.sat.") || str_contains(stmt, "@llvm.sadd.sat.") || str_contains(stmt, "@llvm.umin.") || str_contains(stmt, "@llvm.umax.") || str_contains(stmt, "@llvm.smin.") || str_contains(stmt, "@llvm.smax.") || str_contains(stmt, "@llvm.abs.") || str_contains(stmt, "@llvm.bswap.") || str_contains(stmt, "@llvm.bitreverse.") || str_contains(stmt, "@llvm.fshl.") || str_contains(stmt, "@llvm.fshr.") || str_contains(stmt, "@llvm.ctlz.") || str_contains(stmt, "@llvm.cttz.") || str_contains(stmt, "@llvm.ctpop.") || str_contains(stmt, "@llvm.expect.") || str_contains(stmt, "@llvm.objectsize.") || str_contains(stmt, "@llvm.lifetime.") || str_contains(stmt, "@llvm.fabs.") || str_contains(stmt, "@llvm.sqrt.") || str_contains(stmt, "@llvm.floor.") || str_contains(stmt, "@llvm.ceil.") || str_contains(stmt, "@llvm.trunc.") || str_contains(stmt, "@llvm.round.") || str_contains(stmt, "@llvm.copysign.") || str_contains(stmt, "@llvm.fma.") || str_contains(stmt, "@llvm.fmuladd.") || str_contains(stmt, "@llvm.minnum.") || str_contains(stmt, "@llvm.maxnum.") || str_contains(stmt, "@llvm.uadd.with.overflow.") || str_contains(stmt, "@llvm.sadd.with.overflow.") || str_contains(stmt, "@llvm.usub.with.overflow.") || str_contains(stmt, "@llvm.ssub.with.overflow.") || str_contains(stmt, "@llvm.umul.with.overflow.") || str_contains(stmt, "@llvm.smul.with.overflow.") || str_contains(stmt, "@llvm.memcpy.") || str_contains(stmt, "@llvm.memmove.") || str_contains(stmt, "@llvm.memset.")
+    return str_contains(stmt, "@llvm.usub.sat.") || str_contains(stmt, "@llvm.uadd.sat.") || str_contains(stmt, "@llvm.ssub.sat.") || str_contains(stmt, "@llvm.sadd.sat.") || str_contains(stmt, "@llvm.umin.") || str_contains(stmt, "@llvm.umax.") || str_contains(stmt, "@llvm.smin.") || str_contains(stmt, "@llvm.smax.") || str_contains(stmt, "@llvm.abs.") || str_contains(stmt, "@llvm.bswap.") || str_contains(stmt, "@llvm.bitreverse.") || str_contains(stmt, "@llvm.fshl.") || str_contains(stmt, "@llvm.fshr.") || str_contains(stmt, "@llvm.ctlz.") || str_contains(stmt, "@llvm.cttz.") || str_contains(stmt, "@llvm.ctpop.") || str_contains(stmt, "@llvm.expect.") || str_contains(stmt, "@llvm.objectsize.") || str_contains(stmt, "@llvm.lifetime.") || str_contains(stmt, "@llvm.fabs.") || str_contains(stmt, "@llvm.sqrt.") || str_contains(stmt, "@llvm.floor.") || str_contains(stmt, "@llvm.ceil.") || str_contains(stmt, "@llvm.trunc.") || str_contains(stmt, "@llvm.round.") || str_contains(stmt, "@llvm.copysign.") || str_contains(stmt, "@llvm.fma.") || str_contains(stmt, "@llvm.fmuladd.") || str_contains(stmt, "@llvm.minnum.") || str_contains(stmt, "@llvm.maxnum.") || str_contains(stmt, "@llvm.minimum.") || str_contains(stmt, "@llvm.maximum.") || str_contains(stmt, "@__c2lpp_v2") || str_contains(stmt, "@__c2lpp_pack4_i1") || str_contains(stmt, "@llvm.uadd.with.overflow.") || str_contains(stmt, "@llvm.sadd.with.overflow.") || str_contains(stmt, "@llvm.usub.with.overflow.") || str_contains(stmt, "@llvm.ssub.with.overflow.") || str_contains(stmt, "@llvm.umul.with.overflow.") || str_contains(stmt, "@llvm.smul.with.overflow.") || str_contains(stmt, "@llvm.memcpy.") || str_contains(stmt, "@llvm.memmove.") || str_contains(stmt, "@llvm.memset.")
 
 def ll_call_direct_callee(stmt: Str) -> Str:
     if str_contains(stmt, "asm "):
@@ -1645,7 +1919,14 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
         emitted_in_bb = emitted_in_bb + 1
 
         if s == "fence" || str_starts_with(s, "fence "):
-            list_push(out, str_concat(ind, "memory_barrier()\n"))
+            if m.freestanding:
+                list_push(out, str_concat(ind, "memory_barrier()\n"))
+            elif str_contains(s, " acquire"):
+                list_push(out, str_concat(ind, "atomic_fence_acq()\n"))
+            elif str_contains(s, " release"):
+                list_push(out, str_concat(ind, "atomic_fence_rel()\n"))
+            else:
+                list_push(out, str_concat(ind, "atomic_fence()\n"))
             continue
 
         # --- Terminators ---
@@ -1661,9 +1942,13 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
             elif str_starts_with(ret_rest, "{"):
                 cb := ll_find_matching(ret_rest, 0, "{", "}")
                 rval := str_trim(str_substr(ret_rest, cb + 1, str_len(ret_rest) - cb - 1))
-                rv := ll_ssa_lookup(m, rval)
-                list_push(out, str_concat(ind, str_concat("_ret1_set(", str_concat(rv, "_1)\n"))))
-                list_push(out, str_concat(ind, str_concat("return ", str_concat(rv, "\n"))))
+                if rval == "zeroinitializer" || rval == "undef" || rval == "poison":
+                    list_push(out, str_concat(ind, "_ret1_set(0)\n"))
+                    list_push(out, str_concat(ind, "return 0\n"))
+                else:
+                    rv := ll_ssa_lookup(m, rval)
+                    list_push(out, str_concat(ind, str_concat("_ret1_set(", str_concat(rv, "_1)\n"))))
+                    list_push(out, str_concat(ind, str_concat("return ", str_concat(rv, "\n"))))
             else:
                 tv := ll_split_type_and_val(ret_rest)
                 val_expr := ll_resolve_operand(m, tv[0], tv[1])
@@ -2170,6 +2455,12 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (", str_concat(se, ") as Int\n")))))
                     elif op == "fptoui":
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _fptoui64(", str_concat(se, ")\n")))))
+                    elif op == "bitcast" && src_ty == "float" && dst_ty == "i32":
+                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (f64_to_f32_bits(", str_concat(se, ") & 4294967295)\n")))))
+                    elif op == "bitcast" && src_ty == "i32" && dst_ty == "float":
+                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = f32_bits_to_f64((", str_concat(se, ") & 4294967295)\n")))))
+                    elif op == "fptrunc" && dst_ty == "float":
+                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = f32_bits_to_f64(f64_to_f32_bits(", str_concat(se, ") & 4294967295)\n")))))
                     elif op == "bitcast" && ll_is_float_type(src_ty) && !ll_is_float_type(dst_ty):
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _f64_to_i64(", str_concat(se, ")\n")))))
                     elif op == "bitcast" && !ll_is_float_type(src_ty) && ll_is_float_type(dst_ty):
@@ -2270,6 +2561,18 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                         op_code = 3
                     elif aop == "or":
                         op_code = 4
+                    elif aop == "xor":
+                        op_code = 5
+                    elif aop == "nand":
+                        op_code = 6
+                    elif aop == "max":
+                        op_code = 7
+                    elif aop == "min":
+                        op_code = 8
+                    elif aop == "umax":
+                        op_code = 9
+                    elif aop == "umin":
+                        op_code = 10
                     arest2 := str_trim(str_substr(arest, asp + 1, str_len(arest) - asp - 1))
                     aparts := ll_split_top_level(arest2)
                     if len(aparts) >= 2:
@@ -2299,7 +2602,9 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     agg_tv := ll_split_type_and_val(iparts[0])
                     agg_val := str_trim(agg_tv[1])
                     val_tv := ll_split_type_and_val(iparts[1])
-                    ve := ll_resolve_operand(m, val_tv[0], val_tv[1])
+                    mut ve := ll_resolve_operand(m, val_tv[0], val_tv[1])
+                    if ll_is_float_type(val_tv[0]):
+                        ve = str_concat("_f64_to_i64(", str_concat(ve, ")"))
                     idx_s := str_trim(iparts[2])
                     agg_is_zero := agg_val == "poison" || agg_val == "undef" || agg_val == "zeroinitializer"
                     mut agg_e := "0"
@@ -2320,12 +2625,23 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                 eparts := ll_split_top_level(evrest)
                 if len(eparts) >= 2:
                     agg_tv := ll_split_type_and_val(eparts[0])
+                    agg_ty := str_trim(agg_tv[0])
                     agg_e := ll_ssa_lookup(m, str_trim(agg_tv[1]))
                     idx_s := str_trim(eparts[1])
+                    mut field_e := agg_e
                     if idx_s == "1":
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(agg_e, "_1\n")))))
+                        field_e = str_concat(agg_e, "_1")
+                    # Check if extracted aggregate field is float/double
+                    mut field_is_fp := false
+                    if str_starts_with(agg_ty, "{") && str_ends_with(agg_ty, "}"):
+                        afields := ll_split_top_level(str_trim(str_substr(agg_ty, 1, str_len(agg_ty) - 2)))
+                        fidx := str_to_int(idx_s)
+                        if fidx >= 0 && fidx < len(afields) && ll_is_float_type(afields[fidx]):
+                            field_is_fp = true
+                    if field_is_fp:
+                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _i64_to_f64(", str_concat(field_e, ")\n")))))
                     else:
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(agg_e, "\n")))))
+                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(field_e, "\n")))))
                 continue
 
             sp := str_find(rhs, " ")
@@ -2356,11 +2672,21 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                             sign = "-"
                         elif op == "fmul":
                             sign = "*"
-                        list_push(out, lhs + " = (" + ae + ") " + sign + " (" + be + ")\n")
+                        fexpr := "(" + ae + ") " + sign + " (" + be + ")"
+                        if bty == "float":
+                            list_push(out, lhs + " = f32_bits_to_f64(f64_to_f32_bits(" + fexpr + ") & 4294967295)\n")
+                        else:
+                            list_push(out, lhs + " = " + fexpr + "\n")
                     elif op == "fdiv":
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (", str_concat(ae, str_concat(") / (", str_concat(be, ")\n")))))))
+                        if bty == "float":
+                            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = f32_bits_to_f64(f64_to_f32_bits((", str_concat(ae, str_concat(") / (", str_concat(be, ")) & 4294967295)\n")))))))
+                        else:
+                            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (", str_concat(ae, str_concat(") / (", str_concat(be, ")\n")))))))
                     elif op == "frem":
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fmod(", str_concat(ae, str_concat(", ", str_concat(be, ")\n")))))))
+                        if bty == "float":
+                            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = f32_bits_to_f64(f64_to_f32_bits(fmod(", str_concat(ae, str_concat(", ", str_concat(be, ")) & 4294967295)\n")))))))
+                        else:
+                            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fmod(", str_concat(ae, str_concat(", ", str_concat(be, ")\n")))))))
                     elif op == "sdiv":
                         if m.safety_mode:
                             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _safe_sdiv(", str_concat(ll_sign_ext_expr(bty, ae), str_concat(", ", str_concat(ll_sign_ext_expr(bty, be), ")\n")))))))
@@ -2750,7 +3076,10 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
         list_push(param_decls, "_va: Int")
 
     ret_lpp := ll_lpp_type_for(ret_ty)
-    mut def_hdr := str_concat("def ", str_concat(lpp_name, str_concat("(", str_concat(str_join(param_decls, ", "), ")"))))
+    mut def_hdr := ""
+    if str_len(m.unit_id) > 0 && str_starts_with(lpp_name, "_") && !str_starts_with(lpp_name, "_u_"):
+        def_hdr = str_concat("@export_name(\"", str_concat(lpp_name, "\")\n"))
+    def_hdr = str_concat(def_hdr, str_concat("def ", str_concat(lpp_name, str_concat("(", str_concat(str_join(param_decls, ", "), ")")))))
     if ret_lpp != "Void":
         def_hdr = str_concat(def_hdr, str_concat(" -> ", ret_lpp))
     def_hdr = str_concat(def_hdr, ":\n    unsafe:\n")
@@ -2843,6 +3172,17 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                     if !str_starts_with(rhs, "atomicrmw "):
                         map_put(var_is_pair, lhs, 1)
                         map_put(cross_bb, lhs, 1)
+                elif str_starts_with(rhs, "extractvalue "):
+                    evrest := str_trim(str_substr(rhs, 13, str_len(rhs) - 13))
+                    eparts := ll_split_top_level(evrest)
+                    if len(eparts) >= 2:
+                        agg_tv := ll_split_type_and_val(eparts[0])
+                        agg_ty := str_trim(agg_tv[0])
+                        if str_starts_with(agg_ty, "{") && str_ends_with(agg_ty, "}"):
+                            afields := ll_split_top_level(str_trim(str_substr(agg_ty, 1, str_len(agg_ty) - 2)))
+                            fidx := str_to_int(str_trim(eparts[1]))
+                            if fidx >= 0 && fidx < len(afields) && ll_is_float_type(afields[fidx]):
+                                map_put(var_is_float, lhs, 1)
                 elif str_starts_with(rhs, "call ") || str_starts_with(rhs, "tail call ") || str_starts_with(rhs, "musttail call ") || str_starts_with(rhs, "notail call "):
                     if !ll_call_is_pure_intrinsic(rhs):
                         is_leaf_fn = false
@@ -3062,7 +3402,10 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     if m.freestanding && (uses_gb || (m.safety_mode && m.global_total > 0)):
         fputs("        _gb := static_zero_buf(9006, " + int_to_str(m.global_total + 64) + ")\n", fp)
     elif uses_gb:
-        fputs("        _gb := _gbase()\n", fp)
+        if str_len(m.unit_id) > 0:
+            fputs(str_concat("        _gb := _gbase_", str_concat(m.unit_id, "()\n")), fp)
+        else:
+            fputs("        _gb := _gbase()\n", fp)
 
     # Allocate shadow stack frame if needed (inline .bss offset when single-threaded/freestanding)
     frame_size = ll_align_up(frame_size, 16)
@@ -3543,7 +3886,10 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         return
     if str_starts_with(callee, "@llvm.sqrt."):
         if str_len(lhs) > 0:
-            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = sqrt_f64(", str_concat(arg_exprs[0], ")\n")))))
+            if str_ends_with(callee, ".f32"):
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = f32_bits_to_f64(f64_to_f32_bits(sqrt_f64(", str_concat(arg_exprs[0], ")) & 4294967295)\n")))))
+            else:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = sqrt_f64(", str_concat(arg_exprs[0], ")\n")))))
         return
     if str_starts_with(callee, "@llvm.pow."):
         if str_len(lhs) > 0:
@@ -3593,13 +3939,68 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = llrint(", str_concat(arg_exprs[0], ")\n")))))
         return
-    if str_starts_with(callee, "@llvm.fma.") || str_starts_with(callee, "@llvm.fmuladd."):
+    if str_starts_with(callee, "@llvm.fma."):
         if str_len(lhs) > 0:
-            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fma_f64(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], str_concat(", ", str_concat(arg_exprs[2], ")\n")))))))))
+            if str_ends_with(callee, ".f32"):
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = f32_bits_to_f64(f64_to_f32_bits(fma_f64(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], str_concat(", ", str_concat(arg_exprs[2], ")) & 4294967295)\n")))))))))
+            else:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fma_f64(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], str_concat(", ", str_concat(arg_exprs[2], ")\n")))))))))
+        return
+    if str_starts_with(callee, "@llvm.fmuladd."):
+        if str_len(lhs) > 0:
+            if str_ends_with(callee, ".f32"):
+                mul_s := "f32_bits_to_f64(f64_to_f32_bits((" + arg_exprs[0] + ") * (" + arg_exprs[1] + ")) & 4294967295)"
+                list_push(out, ind + lhs + " = f32_bits_to_f64(f64_to_f32_bits((" + mul_s + ") + (" + arg_exprs[2] + ")) & 4294967295)\n")
+            else:
+                list_push(out, ind + lhs + " = ((" + arg_exprs[0] + ") * (" + arg_exprs[1] + ")) + (" + arg_exprs[2] + ")\n")
         return
     if str_starts_with(callee, "@llvm.fabs."):
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fabs_f64(", str_concat(arg_exprs[0], ")\n")))))
+        return
+    if str_starts_with(callee, "@llvm.minnum.") || str_starts_with(callee, "@llvm.minimum."):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _fminnum(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], ")\n")))))))
+        return
+    if str_starts_with(callee, "@llvm.maxnum.") || str_starts_with(callee, "@llvm.maximum."):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _fmaxnum(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], ")\n")))))))
+        return
+    if callee == "@__c2lpp_v2f_set0":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (((", str_concat(arg_exprs[0], str_concat(") & (-4294967296)) | (f64_to_f32_bits(", str_concat(arg_exprs[1], ") & 4294967295))\n")))))))
+        return
+    if callee == "@__c2lpp_v2f_set1":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (((", str_concat(arg_exprs[0], str_concat(") & 4294967295) | ((f64_to_f32_bits(", str_concat(arg_exprs[1], ") & 4294967295) << 32))\n")))))))
+        return
+    if callee == "@__c2lpp_v2f_get0":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _v2f_get0(", str_concat(arg_exprs[0], ")\n")))))
+        return
+    if callee == "@__c2lpp_v2f_get1":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _v2f_get1(", str_concat(arg_exprs[0], ")\n")))))
+        return
+    if callee == "@__c2lpp_v2i_set0":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (((", str_concat(arg_exprs[0], str_concat(") & (-4294967296)) | ((", str_concat(arg_exprs[1], ") & 4294967295))\n")))))))
+        return
+    if callee == "@__c2lpp_v2i_set1":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (((", str_concat(arg_exprs[0], str_concat(") & 4294967295) | (((", str_concat(arg_exprs[1], ") & 4294967295) << 32))\n")))))))
+        return
+    if callee == "@__c2lpp_v2i_get0":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _v2i_get0(", str_concat(arg_exprs[0], ")\n")))))
+        return
+    if callee == "@__c2lpp_v2i_get1":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _v2i_get1(", str_concat(arg_exprs[0], ")\n")))))
+        return
+    if callee == "@__c2lpp_pack4_i1":
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ((", str_concat(arg_exprs[0], str_concat(" & 1) | ((", str_concat(arg_exprs[1], str_concat(" & 1) << 1) | ((", str_concat(arg_exprs[2], str_concat(" & 1) << 2) | ((", str_concat(arg_exprs[3], " & 1) << 3))\n")))))))))))
         return
 
     # --- Direct Call to @func ---
@@ -3704,6 +4105,14 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
             while len(arg_exprs) < want_n:
                 list_push(arg_exprs, "0")
 
+        # Route float32 libm calls to bit-exact C wrappers (avoids f64 ABI mismatch)
+        if !m.freestanding && ll_is_f32_libm_fn(callee):
+            f32_raw := str_substr(callee, 1, str_len(callee) - 1)
+            target_name = str_concat("_c2lpp_f32_", f32_raw)
+            if !map_has(m.used_f32_libm, f32_raw):
+                map_put(m.used_f32_libm, f32_raw, 1)
+                list_push(m.used_f32_libm_list, str_concat(f32_raw, ""))
+
         call_s := str_concat(target_name, str_concat("(", str_concat(str_join(arg_exprs, ", "), ")")))
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(call_s, "\n")))))
@@ -3728,7 +4137,10 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
     while ai < len(arg_exprs):
         list_push(call_args, arg_exprs[ai])
         ai = ai + 1
-    call_s := str_concat("_call_ind_", str_concat(sig, str_concat("(", str_concat(str_join(call_args, ", "), ")"))))
+    mut ind_prefix := "_call_ind_"
+    if str_len(m.unit_id) > 0:
+        ind_prefix = str_concat("_call_ind_", str_concat(m.unit_id, "_"))
+    call_s := str_concat(ind_prefix, str_concat(sig, str_concat("(", str_concat(str_join(call_args, ", "), ")"))))
     if str_len(lhs) > 0:
         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(call_s, "\n")))))
         if str_starts_with(ret_ty, "{"):
@@ -3780,16 +4192,46 @@ def ll_scan_call_stack_args(cg_op: Str, cur_def_fn: Str, tgt: Str, cur_fn_stk_ss
         ak = ak + 1
 
 def ll_translate_file(ll_path: Str, out_path: Str, safety_mode: Bool) -> Int:
-    return ll_translate_file_opts(ll_path, out_path, safety_mode, false)
+    return ll_translate_file_unit(ll_path, out_path, safety_mode, false, "", false)
 
 def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, freestanding: Bool) -> Int:
+    return ll_translate_file_unit(ll_path, out_path, safety_mode, freestanding, "", false)
+
+def ll_is_abi_only_vec_line(line: Str) -> Bool:
+    tr := str_trim(line)
+    if str_starts_with(tr, "declare "):
+        return true
+    if str_contains(tr, "<4 x float>") || str_contains(tr, "<4 x i32>") || str_contains(tr, "<4 x i64>") || str_contains(tr, "<2 x double>") || str_contains(tr, "<2 x i64>") || str_contains(tr, "<8 x ") || str_contains(tr, "<16 x ") || str_contains(tr, "<vscale x "):
+        return false
+    if str_starts_with(tr, "define ") || str_starts_with(tr, "ret ") || str_starts_with(tr, "call ") || str_starts_with(tr, "tail call "):
+        return true
+    if str_contains(tr, " = insertelement <2 x float> ") || str_contains(tr, " = insertelement <2 x i32> ") || str_contains(tr, " = extractelement <2 x float> ") || str_contains(tr, " = extractelement <2 x i32> ") || str_contains(tr, " = insertelement <4 x i1> "):
+        return true
+    if str_contains(tr, " = insertvalue ") || str_contains(tr, " = extractvalue ") || str_contains(tr, " = getelementptr "):
+        return true
+    if str_contains(tr, " = call ") || str_contains(tr, " = tail call "):
+        return true
+    if str_contains(tr, " = bitcast ") && (str_contains(tr, " to <2 x float>") || str_contains(tr, " to <2 x i32>") || str_contains(tr, " to i64") || str_contains(tr, " to i4")):
+        return true
+    return false
+
+def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, freestanding: Bool, unit_id: Str, no_runtime: Bool) -> Int:
     started := time_ns()
-    lines := ll_read_all_lines(ll_path)
+    raw_lines := ll_read_all_lines(ll_path)
     parsed := time_ns()
-    n_lines := len(lines)
-    if n_lines == 0:
+    if len(raw_lines) == 0:
         return 1
+    mut vi_chk := 0
+    while vi_chk < len(raw_lines):
+        rln := raw_lines[vi_chk]
+        if ll_vector_type(rln) && !ll_is_abi_only_vec_line(rln):
+            return LL_NEEDS_SCALARIZATION
+        vi_chk = vi_chk + 1
+    lines := ll_lower_abi_vectors_lines(raw_lines)
+    n_lines := len(lines)
     mut m := ll_module_new(safety_mode, freestanding)
+    m.unit_id = str_concat(unit_id, "")
+    m.no_runtime = no_runtime
 
     # Pass 1: Collect struct types, globals, aliases, defined functions, and external declares
     mut cur_def_fn := ""
@@ -3852,7 +4294,17 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             eq := str_find(ln, " = ")
             gname := str_trim(str_substr(ln, 0, eq))
             mut rhs := str_trim(str_substr(ln, eq + 3, str_len(ln) - eq - 3))
+            if gname == "@llvm.global_ctors":
+                ll_parse_global_ctors_line(m, rhs)
+                i = i + 1
+                continue
             if str_starts_with(gname, "@llvm.") || str_contains(rhs, "appending "):
+                i = i + 1
+                continue
+            if str_starts_with(rhs, "external ") && (str_contains(rhs, " global ") || str_contains(rhs, " constant ")):
+                if !map_has(m.extern_globals, gname):
+                    map_put(m.extern_globals, gname, 1)
+                    list_push(m.extern_global_list, str_concat(gname, ""))
                 i = i + 1
                 continue
             if str_starts_with(rhs, "alias ") || str_contains(rhs, " alias "):
@@ -3889,6 +4341,9 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 gpos = str_find(rhs, "constant ")
                 klen = 9
             if gpos >= 0:
+                is_local_g := str_starts_with(rhs, "private ") || str_starts_with(rhs, "internal ") || str_contains(rhs, " private ") || str_contains(rhs, " internal ") || str_starts_with(gname, "@.str") || str_starts_with(gname, "@__const.")
+                if !is_local_g && str_len(unit_id) > 0:
+                    map_put(m.global_is_export, gname, 1)
                 body := str_trim(str_substr(rhs, gpos + klen, str_len(rhs) - gpos - klen))
                 tv := ll_split_type_and_val(body)
                 gty := tv[0]
@@ -3919,6 +4374,10 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 mut lpp_n := ll_sanitize_name(str_substr(sym, 1, str_len(sym) - 1))
                 if sym == "@main":
                     lpp_n = "c_main"
+                elif str_len(unit_id) > 0 && ll_is_tu_local_linkage(ln):
+                    lpp_n = str_concat("_u_", str_concat(unit_id, str_concat("_", lpp_n)))
+                elif str_len(unit_id) > 0 && ll_is_cpp_abi_fn(sym):
+                    lpp_n = str_concat("_u_", str_concat(unit_id, str_concat("_", lpp_n)))
                 list_push(m.func_lpp_names, lpp_n)
                 list_push(m.func_sigs, info[2])
                 list_push(m.func_ret_tys, info[1])
@@ -3958,7 +4417,7 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     m.uses_qsort = true
                     ll_register_ind_sig(m, "i_ii")
                 is_prelude_alloc := safety_mode && (sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free")
-                is_prelude_fn := sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free" || sym == "@memcpy" || sym == "@memmove" || sym == "@memset" || sym == "@memcmp" || sym == "@exp" || sym == "@exp2" || sym == "@log" || sym == "@log10" || sym == "@rint" || sym == "@round" || sym == "@trunc" || sym == "@lrint" || sym == "@llrint" || sym == "@fabs" || sym == "@fdopen" || sym == "@vprintf" || sym == "@vfprintf" || sym == "@vsnprintf" || sym == "@vsprintf" || sym == "@__isoc99_vsscanf" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@__isoc99_sscanf" || sym == "@pthread_create" || sym == "@pthread_once" || sym == "@qsort" || sym == "@sigaction" || sym == "@__sysv_signal" || sym == "@exit" || sym == "@floor" || sym == "@ceil" || sym == "@pow" || sym == "@sqrt" || sym == "@abs" || sym == "@min" || sym == "@max" || sym == "@cos" || sym == "@sin" || sym == "@tan" || sym == "@fmod"
+                is_prelude_fn := sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free" || sym == "@memcpy" || sym == "@memmove" || sym == "@memset" || sym == "@memcmp" || sym == "@exp" || sym == "@exp2" || sym == "@log" || sym == "@log10" || sym == "@rint" || sym == "@round" || sym == "@trunc" || sym == "@lrint" || sym == "@llrint" || sym == "@fabs" || sym == "@fdopen" || sym == "@vprintf" || sym == "@vfprintf" || sym == "@vsnprintf" || sym == "@vsprintf" || sym == "@__isoc99_vsscanf" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@__isoc99_sscanf" || sym == "@pthread_create" || sym == "@pthread_once" || sym == "@qsort" || sym == "@sigaction" || sym == "@__sysv_signal" || sym == "@exit" || sym == "@floor" || sym == "@ceil" || sym == "@pow" || sym == "@sqrt" || sym == "@abs" || sym == "@min" || sym == "@max" || sym == "@cos" || sym == "@sin" || sym == "@tan" || sym == "@fmod" || ll_is_cpp_abi_fn(sym) || ll_is_f32_libm_fn(sym)
                 if !str_starts_with(sym, "@llvm."):
                     if !map_has(m.extern_defined, sym):
                         map_put(m.extern_defined, sym, 1)
@@ -4077,12 +4536,45 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         if ptr_is_null(fp as Ptr[U8]):
             return 1
 
-    # Emit runtime prelude
-    ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding, def_fn_defined)
+    # Emit runtime prelude or shared-runtime imports for separate-compilation units
+    if no_runtime:
+        ll_emit_unit_runtime_imports(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding, str_concat(unit_id, ""))
+    else:
+        ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding, def_fn_defined)
+
+    # Also record float32 libm calls in declare lines so extern "C" emits wrappers
+    mut fi_chk := 0
+    while fi_chk < n_lines:
+        fln := lines[fi_chk]
+        if str_starts_with(fln, "declare "):
+            finfo := ll_parse_func_header(fln)
+            if len(finfo) >= 5 && ll_is_f32_libm_fn(finfo[0]):
+                f32_n := str_substr(finfo[0], 1, str_len(finfo[0]) - 1)
+                if !map_has(m.used_f32_libm, f32_n):
+                    map_put(m.used_f32_libm, f32_n, 1)
+                    list_push(m.used_f32_libm_list, str_concat(f32_n, ""))
+        fi_chk = fi_chk + 1
 
     # Emit external declarations (C/POSIX on hosted targets, cross-TU symbols on freestanding)
-    if len(m.extern_names) > 0:
+    if len(m.extern_names) > 0 || len(m.extern_global_list) > 0 || len(m.used_f32_libm_list) > 0:
         fputs("extern \"C\":\n", fp)
+        mut f32i := 0
+        while f32i < len(m.used_f32_libm_list):
+            f32n := m.used_f32_libm_list[f32i]
+            if f32n == "atan2f" || f32n == "fmodf" || f32n == "powf" || f32n == "copysignf" || f32n == "hypotf":
+                fputs(str_concat("    def _c2lpp_f32_", str_concat(f32n, "(a0: Float, a1: Float) -> Float\n")), fp)
+            elif f32n == "ldexpf":
+                fputs(str_concat("    def _c2lpp_f32_", str_concat(f32n, "(a0: Float, a1: Int) -> Float\n")), fp)
+            elif f32n == "fmaf":
+                fputs(str_concat("    def _c2lpp_f32_", str_concat(f32n, "(a0: Float, a1: Float, a2: Float) -> Float\n")), fp)
+            else:
+                fputs(str_concat("    def _c2lpp_f32_", str_concat(f32n, "(a0: Float) -> Float\n")), fp)
+            f32i = f32i + 1
+        mut egi := 0
+        while egi < len(m.extern_global_list):
+            eg_sym := m.extern_global_list[egi]
+            fputs(str_concat("    def ", str_concat(ll_global_accessor_name(eg_sym), "() -> Int\n")), fp)
+            egi = egi + 1
         mut ei := 0
         while ei < len(m.extern_names):
             esym := m.extern_names[ei]
@@ -4120,6 +4612,19 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             ei = ei + 1
         fputs("\n", fp)
 
+    # Export address accessors for strong globals in separate-compilation mode
+    if str_len(unit_id) > 0:
+        mut xgi := 0
+        while xgi < len(m.global_names):
+            xgn := m.global_names[xgi]
+            if map_has(m.global_is_export, xgn):
+                xgoff := map_get(m.global_offsets, xgn)
+                acc_n := ll_global_accessor_name(xgn)
+                fputs(str_concat("@export_name(\"", str_concat(acc_n, "\")\n")), fp)
+                fputs(str_concat("def ", str_concat(acc_n, "() -> Int:\n")), fp)
+                fputs(str_concat("    return _gbase_", str_concat(unit_id, str_concat("() + ", str_concat(int_to_str(xgoff), "\n\n")))), fp)
+            xgi = xgi + 1
+
     # Emit chunked global initializers
     mut init_stmts := list_new()
     mut gi := 0
@@ -4131,10 +4636,18 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         ll_emit_global_init_val(m, gty, ginit, goff, init_stmts)
         gi = gi + 1
 
+    mut init_pfx := "_init_g_"
+    mut init_fn := "c2lpp_init_globals"
+    mut gbase_fn := "_gbase()"
+    if str_len(unit_id) > 0:
+        init_pfx = str_concat("_init_g_", str_concat(unit_id, "_"))
+        init_fn = str_concat("c2lpp_init_", unit_id)
+        gbase_fn = str_concat("_gbase_", str_concat(unit_id, "()"))
+
     mut chunk_id := 0
     mut si := 0
     while si < len(init_stmts):
-        fputs(str_concat("def _init_g_", str_concat(int_to_str(chunk_id), "(g: Int):\n")), fp)
+        fputs(str_concat("def ", str_concat(init_pfx, str_concat(int_to_str(chunk_id), "(g: Int):\n"))), fp)
         mut c := 0
         while si < len(init_stmts) && c < 300:
             fputs(str_concat(init_stmts[si], "\n"), fp)
@@ -4143,14 +4656,23 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("\n", fp)
         chunk_id = chunk_id + 1
 
-    fputs("def c2lpp_init_globals():\n", fp)
-    fputs("    if _ld64(_cb()) != 0:\n", fp)
-    fputs("        return\n", fp)
-    fputs("    _c2lpp_alloc_runtime()\n", fp)
-    fputs("    g := _gbase()\n", fp)
+    ll_sort_ctors(m)
+
+    fputs(str_concat("def ", str_concat(init_fn, "():\n")), fp)
+    if str_len(unit_id) > 0:
+        fputs("    _c2lpp_alloc_runtime()\n", fp)
+        fputs(str_concat("    g := ", str_concat(gbase_fn, "\n")), fp)
+        fputs("    if _ld64(g) != 0:\n", fp)
+        fputs("        return\n", fp)
+        fputs("    _st64(g, 1)\n", fp)
+    else:
+        fputs("    if _ld64(_cb()) != 0:\n", fp)
+        fputs("        return\n", fp)
+        fputs("    _c2lpp_alloc_runtime()\n", fp)
+        fputs(str_concat("    g := ", str_concat(gbase_fn, "\n")), fp)
     mut ci := 0
     while ci < chunk_id:
-        fputs(str_concat("    _init_g_", str_concat(int_to_str(ci), "(g)\n")), fp)
+        fputs(str_concat("    ", str_concat(init_pfx, str_concat(int_to_str(ci), "(g)\n"))), fp)
         ci = ci + 1
     if !freestanding && (map_has(m.global_offsets, "@stdin") || map_has(m.global_offsets, "@stdout") || map_has(m.global_offsets, "@stderr")):
         fputs("    _std_m := calloc(8, 1)\n", fp)
@@ -4162,6 +4684,12 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             fputs(str_concat("    _st64(g + ", str_concat(int_to_str(map_get(m.global_offsets, "@stdout")), ", fdopen(1, _std_m + 4))\n")), fp)
         if map_has(m.global_offsets, "@stderr"):
             fputs(str_concat("    _st64(g + ", str_concat(int_to_str(map_get(m.global_offsets, "@stderr")), ", fdopen(2, _std_m + 4))\n")), fp)
+    mut cti := 0
+    while cti < len(m.ctor_fns):
+        cfn := m.ctor_fns[cti]
+        if map_has(m.func_ids, cfn):
+            fputs(str_concat("    ", str_concat(ll_get_func_lpp_name(m, cfn), "()\n")), fp)
+        cti = cti + 1
     fputs("\n", fp)
 
     # Pass 2: Emit all defined functions
@@ -4179,6 +4707,48 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             function_analysis_ns = function_analysis_ns + ll_emit_function(m, hdr, body, fp)
             fn_count = fn_count + 1
         i = i + 1
+
+    # Pass 2b: Emit exported forwarding trampolines for C++ @alias functions (e.g. C1->C2, D1->D2)
+    if str_len(unit_id) > 0:
+        mut af_i := 0
+        while af_i < len(m.alias_names):
+            an := m.alias_names[af_i]
+            atgt := m.alias_targets[af_i]
+            if map_has(alias_fn_map, an) && map_has(m.func_ids, atgt):
+                a_lpp := ll_sanitize_name(str_substr(an, 1, str_len(an) - 1))
+                t_lpp := ll_get_func_lpp_name(m, atgt)
+                if a_lpp != t_lpp:
+                    asig := ll_get_func_sig(m, atgt)
+                    aus := str_find(asig, "_")
+                    aret_ch := str_substr(asig, 0, aus)
+                    apchars := str_substr(asig, aus + 1, str_len(asig) - aus - 1)
+                    mut apdecls := list_new()
+                    mut apargs := list_new()
+                    mut api := 0
+                    while api < str_len(apchars):
+                        apc := str_substr(apchars, api, 1)
+                        apn := str_concat("_aa", int_to_str(api))
+                        mut apty := "Int"
+                        if apc == "f":
+                            apty = "Float"
+                        list_push(apdecls, str_concat(apn, str_concat(": ", apty)))
+                        list_push(apargs, apn)
+                        api = api + 1
+                    mut ahdr := ""
+                    if str_starts_with(a_lpp, "_"):
+                        ahdr = str_concat("@export_name(\"", str_concat(a_lpp, "\")\n"))
+                    ahdr = str_concat(ahdr, str_concat("def ", str_concat(a_lpp, str_concat("(", str_concat(str_join(apdecls, ", "), ")")))))
+                    if aret_ch == "i":
+                        ahdr = str_concat(ahdr, " -> Int")
+                    elif aret_ch == "f":
+                        ahdr = str_concat(ahdr, " -> Float")
+                    fputs(str_concat(ahdr, ":\n"), fp)
+                    acall := str_concat(t_lpp, str_concat("(", str_concat(str_join(apargs, ", "), ")")))
+                    if aret_ch == "v":
+                        fputs(str_concat("    ", str_concat(acall, "\n\n")), fp)
+                    else:
+                        fputs(str_concat("    return ", str_concat(acall, "\n\n")), fp)
+            af_i = af_i + 1
 
     # Pass 3: Emit indirect call dispatchers for every needed signature
     mut di := 0
@@ -4200,7 +4770,10 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             list_push(pdecls, str_concat(aname, str_concat(": ", pty)))
             list_push(pargs, aname)
             pi = pi + 1
-        mut dhdr := str_concat("def _call_ind_", str_concat(sig, str_concat("(", str_concat(str_join(pdecls, ", "), ")"))))
+        mut dhdr_pfx := "_call_ind_"
+        if str_len(unit_id) > 0:
+            dhdr_pfx = str_concat("_call_ind_", str_concat(unit_id, "_"))
+        mut dhdr := str_concat("def ", str_concat(dhdr_pfx, str_concat(sig, str_concat("(", str_concat(str_join(pdecls, ", "), ")")))))
         if ret_ch == "i":
             dhdr = str_concat(dhdr, " -> Int")
         elif ret_ch == "f":
@@ -4359,8 +4932,8 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("    _c2lpp_qsort_rec(base, 0, nmemb - 1, sz, cmp_fid, tmp)\n", fp)
         fputs("    free(tmp)\n\n", fp)
 
-    # Auto-emit L++ entry point if C code defined @main
-    if map_has(m.func_ids, "@main"):
+    # Auto-emit L++ entry point if C code defined @main (only in standalone mode; multi-file driver emits main())
+    if !no_runtime && map_has(m.func_ids, "@main"):
         msig := ll_get_func_sig(m, "@main")
         mus := str_find(msig, "_")
         mret := str_substr(msig, 0, mus)
