@@ -752,59 +752,11 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
     fputs("        ptr_write[U32](addr as Ptr[U32], (f64_to_f32_bits(v) & 4294967295) as U32)\n\n", fp)
 
     # Width sign/zero extension & arithmetic helpers
-    fputs("def _sext1(v: Int) -> Int:\n", fp)
-    fputs("    if (v & 1) != 0:\n", fp)
-    fputs("        return -1\n", fp)
-    fputs("    return 0\n\n", fp)
-
-    fputs("def _sext8(v: Int) -> Int:\n", fp)
-    fputs("    b := v & 255\n", fp)
-    fputs("    if b >= 128:\n", fp)
-    fputs("        return b - 256\n", fp)
-    fputs("    return b\n\n", fp)
-
-    fputs("def _sext16(v: Int) -> Int:\n", fp)
-    fputs("    w := v & 65535\n", fp)
-    fputs("    if w >= 32768:\n", fp)
-    fputs("        return w - 65536\n", fp)
-    fputs("    return w\n\n", fp)
-
     fputs("def _sext32(v: Int) -> Int:\n", fp)
     fputs("    d := v & 4294967295\n", fp)
     fputs("    if d >= 2147483648:\n", fp)
     fputs("        return d - 4294967296\n", fp)
     fputs("    return d\n\n", fp)
-
-    fputs("def _udiv64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return unchecked_udiv(a, b)\n\n", fp)
-
-    fputs("def _urem64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return unchecked_urem(a, b)\n\n", fp)
-
-    fputs("def _lshr64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    return ((a as U64) >> ((b & 63) as U64)) as Int\n\n", fp)
-
-    fputs("def _ult64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    if (a as U64) < (b as U64):\n", fp)
-    fputs("        return 1\n", fp)
-    fputs("    return 0\n\n", fp)
-
-    fputs("def _ule64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    if (a as U64) <= (b as U64):\n", fp)
-    fputs("        return 1\n", fp)
-    fputs("    return 0\n\n", fp)
-
-    fputs("def _ugt64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    if (a as U64) > (b as U64):\n", fp)
-    fputs("        return 1\n", fp)
-    fputs("    return 0\n\n", fp)
-
-    fputs("def _uge64(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    if (a as U64) >= (b as U64):\n", fp)
-    fputs("        return 1\n", fp)
-    fputs("    return 0\n\n", fp)
 
     fputs("def _fptoui64(v: Float) -> Int:\n", fp)
     fputs("    if v >= 9223372036854775808.0:\n", fp)
@@ -819,46 +771,6 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
     fputs("def _fabs(v: Float) -> Float:\n", fp)
     fputs("    unsafe:\n", fp)
     fputs("        return fabs_f64(v)\n\n", fp)
-
-    fputs("def _bswap16(v: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return bswap16_raw(v)\n\n", fp)
-
-    fputs("def _bswap32(v: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return bswap32_raw(v)\n\n", fp)
-
-    fputs("def _bswap64(v: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return bswap64_raw(v)\n\n", fp)
-
-    fputs("def _fshl32(hi: Int, lo: Int, s: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return fshl32_raw(hi, lo, s)\n\n", fp)
-
-    fputs("def _fshr32(hi: Int, lo: Int, s: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return fshr32_raw(hi, lo, s)\n\n", fp)
-
-    fputs("def _fshl64(hi: Int, lo: Int, s: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return fshl64_raw(hi, lo, s)\n\n", fp)
-
-    fputs("def _fshr64(hi: Int, lo: Int, s: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return fshr64_raw(hi, lo, s)\n\n", fp)
-
-    fputs("def _ctpop64(v: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return ctpop64(v)\n\n", fp)
-
-    fputs("def _umin(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return umin64(a, b)\n\n", fp)
-
-    fputs("def _umax(a: Int, b: Int) -> Int:\n", fp)
-    fputs("    unsafe:\n", fp)
-    fputs("        return umax64(a, b)\n\n", fp)
 
     fputs("def _load_rel(base: Int, off: Int) -> Int:\n", fp)
     fputs("    unsafe:\n", fp)
@@ -1209,6 +1121,8 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
     fputs("    cb := _cb()\n", fp)
     fputs("    if _ld64(cb) != 0:\n", fp)
     fputs("        return\n", fp)
+    if safety_mode && freestanding:
+        fputs("    if (_gbase() as U64) < (4096 as U64):\n        _safe_halt()\n", fp)
     fputs("    _st64(cb, 1)\n", fp)
     if uses_pthreads && !freestanding:
         fputs("    _st64(cb + 24, lpp_atomic_new(0))\n", fp)
@@ -1223,8 +1137,6 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
     if safety_mode && !freestanding:
         fputs(str_concat("    lpp_safe_set_regions(_stk_base(), _stk_end(), _gbase(), _gbase() + ", str_concat(int_to_str(gbuf_sz), ")\n")), fp)
         fputs("    lpp_install_uaf_trap()\n", fp)
-    elif safety_mode:
-        fputs("    _st64(cb + 96, _stk_end() - 1)\n", fp)
     fputs("\n", fp)
 
     if safety_mode:
@@ -1492,86 +1404,28 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
         fputs("@cold\n", fp)
         fputs("@noinline\n", fp)
         fputs("@guard_readonly\n", fp)
-        fputs("def _chk_low(addr: Int, sz: Int):\n", fp)
-        fputs("    if (addr as U64) < (4096 as U64):\n", fp)
-        ll_emit_trap_code(fp, "        ", 1, freestanding)
-        fputs("    sb := _stk_base()\n", fp)
-        fputs(str_concat("    if ((addr - sb) as U64) < (", str_concat(int_to_str(stk_sz), " as U64):\n")), fp)
-        if uses_pthreads && !freestanding:
-            fputs("        if addr + sz > _sp_get():\n", fp)
-        else:
-            fputs("        if (addr - sb) + sz > _ld64(_cb() + 8):\n", fp)
-        ll_emit_trap_code(fp, "            ", 2, freestanding)
-        fputs("\n", fp)
-
-        fputs("@cold\n", fp)
-        fputs("@noinline\n", fp)
-        fputs("@guard_readonly\n", fp)
-        fputs("def _chk_slow(addr: Int, sz: Int):\n", fp)
-        fputs("    if (addr as U64) < (_stk_end() as U64):\n", fp)
-        fputs("        _chk_low(addr, sz)\n", fp)
-        fputs("    if _ld64(_cb() + 80) != 0:\n", fp)
-        fputs("        unsafe:\n", fp)
-        fputs("            if (ptr_read[U8]((_stk_end() + ((((addr as U64) >> (4 as U64)) as Int) & 8191)) as Ptr[U8]) as Int) != 0:\n", fp)
-        fputs("                _chk_heap(addr, sz)\n\n", fp)
-
-        fputs("@inline\n", fp)
+        # The caller has already tried the permanent global range. Keep
+        # the shadow stack limit live, including across indirect calls.
         fputs("def _chk(addr: Int, sz: Int):\n", fp)
-        fputs("    if (addr as U64) <= (_ld64(_cb() + 96) as U64):\n", fp)
-        fputs("        _chk_slow(addr, sz)\n\n", fp)
-
-        fputs("@inline\n", fp)
-        fputs("def _chk_d(addr: Int, sz: Int, lim: Int):\n", fp)
-        fputs("    if (addr as U64) <= (lim as U64):\n", fp)
-        fputs("        _chk_slow(addr, sz)\n\n", fp)
-
-        fputs("def _sld8(addr: Int) -> Int:\n", fp)
-        fputs("    _chk(addr, 1)\n", fp)
-        fputs("    return _ld8(addr)\n\n", fp)
-
-        fputs("def _sld16(addr: Int) -> Int:\n", fp)
-        fputs("    _chk(addr, 2)\n", fp)
-        fputs("    return _ld16(addr)\n\n", fp)
-
-        fputs("def _sld32(addr: Int) -> Int:\n", fp)
-        fputs("    _chk(addr, 4)\n", fp)
-        fputs("    return _ld32(addr)\n\n", fp)
-
-        fputs("def _sld64(addr: Int) -> Int:\n", fp)
-        fputs("    _chk(addr, 8)\n", fp)
-        fputs("    return _ld64(addr)\n\n", fp)
-
-        fputs("def _sldf32(addr: Int) -> Float:\n", fp)
-        fputs("    _chk(addr, 4)\n", fp)
-        fputs("    return _ldf32(addr)\n\n", fp)
-
-        fputs("def _sldf64(addr: Int) -> Float:\n", fp)
-        fputs("    _chk(addr, 8)\n", fp)
-        fputs("    return _ldf64(addr)\n\n", fp)
-
-        fputs("def _sst8(addr: Int, v: Int):\n", fp)
-        fputs("    _chk(addr, 1)\n", fp)
-        fputs("    _st8(addr, v)\n\n", fp)
-
-        fputs("def _sst16(addr: Int, v: Int):\n", fp)
-        fputs("    _chk(addr, 2)\n", fp)
-        fputs("    _st16(addr, v)\n\n", fp)
-
-        fputs("def _sst32(addr: Int, v: Int):\n", fp)
-        fputs("    _chk(addr, 4)\n", fp)
-        fputs("    _st32(addr, v)\n\n", fp)
-
-        fputs("def _sst64(addr: Int, v: Int):\n", fp)
-        fputs("    _chk(addr, 8)\n", fp)
-        fputs("    _st64(addr, v)\n\n", fp)
-
-        fputs("def _sstf32(addr: Int, v: Float):\n", fp)
-        fputs("    _chk(addr, 4)\n", fp)
-        fputs("    _stf32(addr, v)\n\n", fp)
-
-        fputs("def _sstf64(addr: Int, v: Float):\n", fp)
-        fputs("    _chk(addr, 8)\n", fp)
-        fputs("    _stf64(addr, v)\n\n", fp)
+        fputs("    if (addr as U64) < (4096 as U64) || sz < 0:\n", fp)
+        fputs("        _safe_halt()\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        cb := static_zero_buf(9001, 128)\n", fp)
+        fputs("        off := addr - static_zero_buf(9005, " + int_to_str(stk_sz + 8192) + ")\n", fp)
+        fputs("        if (off as U64) < (" + int_to_str(stk_sz) + " as U64):\n", fp)
+        fputs("            if sz > ptr_read[Int]((cb + 8) as Ptr[Int]) - off:\n", fp)
+        fputs("                _safe_halt()\n", fp)
+        fputs("            return\n", fp)
+        if total_global_bytes > 0:
+            fputs("        goff := addr - static_zero_buf(9006, " + int_to_str(gbuf_sz) + ")\n", fp)
+            fputs("        if (goff as U64) < (" + int_to_str(total_global_bytes) + " as U64):\n", fp)
+            fputs("            if sz > " + int_to_str(total_global_bytes) + " - goff:\n", fp)
+            fputs("                _safe_halt()\n", fp)
+            fputs("            return\n", fp)
+        # All freed and sub-eight-byte blocks are in the Bloom filter.
+        # A wider access can also exceed a live non-Bloom allocation.
+        fputs("        if sz > 8 || (ptr_read[Int]((cb + 80) as Ptr[Int]) != 0 && _bloom_has(addr) != 0):\n", fp)
+        fputs("            _chk_heap(addr, sz)\n\n", fp)
 
         fputs("def _safe_sdiv(a: Int, b: Int) -> Int:\n", fp)
         fputs("    if b == 0:\n", fp)
@@ -1605,7 +1459,6 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
         fputs("    if sz >= 0 && sz < 8:\n", fp)
         fputs("        _bloom_set(ptr)\n", fp)
         fputs("        _st64(_cb() + 80, _ld64(_cb() + 80) + 1)\n", fp)
-        fputs("        _st64(_cb() + 96, -1)\n", fp)
         fputs("    mut idx := (((ptr as U64) >> (4 as U64)) ^ ((ptr as U64) >> (18 as U64))) as Int\n", fp)
         fputs(str_concat("    idx = idx & ", str_concat(ht_mask_s, "\n")), fp)
         fputs("    mut probes := 0\n", fp)
@@ -1736,7 +1589,6 @@ def ll_emit_runtime_prelude(fp: RawPtr, total_global_bytes: Int, safety_mode: Bo
         fputs("    if old_sz >= 0:\n", fp)
         fputs("        _bloom_set(p)\n", fp)
         fputs("        _st64(_cb() + 80, _ld64(_cb() + 80) + 1)\n", fp)
-        fputs("        _st64(_cb() + 96, -1)\n", fp)
         fputs("        tbl := _ht_base()\n", fp)
         fputs("        mut idx := (((p as U64) >> (4 as U64)) ^ ((p as U64) >> (18 as U64))) as Int\n", fp)
         fputs(str_concat("        idx = idx & ", str_concat(ht_mask_s, "\n")), fp)

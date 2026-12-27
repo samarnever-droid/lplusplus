@@ -79,6 +79,7 @@ def ll_strip_attrs(s_in: Str) -> Str:
 struct LLModule:
     tenv: LLTypeEnv
     global_offsets: Map[Str, Int]
+    global_sizes: Map[Str, Int]
     global_names: List[Str]
     global_types: List[Str]
     global_inits: List[Str]
@@ -124,7 +125,7 @@ def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     list_push(sigs, "")
     mut ret_tys := list_new()
     list_push(ret_tys, "")
-    return LLModule(ll_type_env_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new())
+    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new())
 
 def ll_get_func_lpp_name(m: LLModule, sym: Str) -> Str:
     if !map_has(m.func_ids, sym):
@@ -800,7 +801,7 @@ def ll_try_prove_counting_phi(bbi: Int, lhs_tok: Str, rhs: Str, label_to_bb: Map
                     plbl = str_substr(plbl, 1, str_len(plbl) - 1)
                 if !str_starts_with(v_s, "%") && !str_starts_with(v_s, "@"):
                     cv0 := ll_parse_int_str(v_s)
-                    if cv0 >= 0 && cv0 <= 65535:
+                    if int_to_str(cv0) == v_s && cv0 >= 0 && cv0 <= 65535:
                         has_init_c = true
                         init_v = cv0
                 elif str_starts_with(v_s, "%") && map_has(label_to_bb, plbl):
@@ -809,6 +810,8 @@ def ll_try_prove_counting_phi(bbi: Int, lhs_tok: Str, rhs: Str, label_to_bb: Map
         pi = pi + 1
     if !has_init_c || latch_bb < 0 || str_len(step_tok) == 0:
         return
+    mut stride := 0
+    mut tests_current := false
     mut found_inc := false
     mut cmp_tok := ""
     mut cmp_pred := ""
@@ -830,7 +833,10 @@ def ll_try_prove_counting_phi(bbi: Int, lhs_tok: Str, rhs: Str, label_to_bb: Map
                 ap := ll_split_top_level(arest)
                 if len(ap) >= 2:
                     av := ll_split_type_and_val(ap[0])
-                    if av[0] == phi_ty && str_trim(av[1]) == lhs_tok && str_trim(ap[1]) == "1":
+                    delta := str_trim(ap[1])
+                    step := ll_parse_int_str(delta)
+                    if av[0] == phi_ty && str_trim(av[1]) == lhs_tok && int_to_str(step) == delta && step > 0 && step <= 65536:
+                        stride = step
                         found_inc = true
             elif found_inc && str_starts_with(lrhs, "icmp "):
                 irest := str_trim(str_substr(lrhs, 5, str_len(lrhs) - 5))
@@ -842,9 +848,11 @@ def ll_try_prove_counting_phi(bbi: Int, lhs_tok: Str, rhs: Str, label_to_bb: Map
                         if len(ip) >= 2:
                             av := ll_split_type_and_val(ip[0])
                             btok := str_trim(ip[1])
-                            if av[0] == phi_ty && str_trim(av[1]) == step_tok && !str_starts_with(btok, "%") && !str_starts_with(btok, "@"):
+                            candidate := str_trim(av[1])
+                            if av[0] == phi_ty && (candidate == step_tok || candidate == lhs_tok):
                                 kv2 := ll_parse_int_str(btok)
-                                if kv2 >= 1 && kv2 <= 65536:
+                                if int_to_str(kv2) == btok && kv2 >= 1 && kv2 <= 65536:
+                                    tests_current = candidate == lhs_tok
                                     cmp_tok = ltok
                                     cmp_pred = pr_p
                                     bound_k = kv2
@@ -867,9 +875,18 @@ def ll_try_prove_counting_phi(bbi: Int, lhs_tok: Str, rhs: Str, label_to_bb: Map
                     if map_has(label_to_bb, tl) && map_has(label_to_bb, fl):
                         tbb := map_get(label_to_bb, tl)
                         fbb := map_get(label_to_bb, fl)
-                        if (cmp_pred == "eq" && fbb == bbi && tbb != bbi && init_v < bound_k) || (cmp_pred == "ult" && tbb == bbi && fbb != bbi && init_v < bound_k):
-                            map_put(known_u_max, str_concat(lhs_tok, ""), bound_k - 1)
+                        if init_v >= bound_k:
                             return
+                        # Values stay below 2^17, so neither i32 nor i64
+                        # can wrap before exit. Equality requires reachability.
+                        if cmp_pred == "eq" && fbb == bbi && tbb != bbi && !tests_current && (bound_k - init_v) % stride == 0:
+                            map_put(known_u_max, lhs_tok, bound_k - 1)
+                        if cmp_pred == "ult" && tbb == bbi && fbb != bbi:
+                            mut top := bound_k - 1
+                            if tests_current:
+                                top = top + stride
+                            map_put(known_u_max, lhs_tok, top)
+                        return
 
 def ll_seed_max_map(dst: Map[Str, Int], dst_keys: List[Str], src: Map[Str, Int], src_keys: List[Str]):
     mut i := 0
@@ -961,21 +978,40 @@ def ll_compute_seg_max_span(m: LLModule, body_lines: List[Str], start_idx: Int, 
                                 map_put(spans, str_concat(root, ""), req)
     return spans
 
-def ll_is_statically_safe_ptr(m: LLModule, ptr_expr: Str, raw_sym: Str, access_sz: Int, frame_size: Int, checked_ptrs: Map[Str, Int], known_stack_off: Map[Str, Int], known_global_off: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], stack_derived: Map[Str, Int]) -> Bool:
+# Per-function facts for freestanding guards. Array bounds refer to the
+# declared global, never the size of a type asserted by a GEP.
+struct LLGuardFacts:
+    params: Map[Str, Int]
+    starts: Map[Str, Int]
+    sizes: Map[Str, Int]
+    prefix: List[Int]
+    can_hoist: Bool
+
+def ll_is_statically_safe_ptr(m: LLModule, facts: LLGuardFacts, ptr_expr: Str, raw_sym: Str, access_sz: Int, frame_size: Int, checked_ptrs: Map[Str, Int], known_stack_off: Map[Str, Int], known_global_off: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], stack_derived: Map[Str, Int]) -> Bool:
     if !m.safety_mode:
         return true
+    if m.freestanding && map_has(facts.sizes, raw_sym):
+        start := map_get(facts.starts, raw_sym)
+        size := map_get(facts.sizes, raw_sym)
+        if map_has(known_global_off, raw_sym):
+            top := map_get(known_global_off, raw_sym)
+            if top >= start && top - start <= size - access_sz:
+                m.stat_proven_global = m.stat_proven_global + 1
+                return true
+        m.stat_checked_dyn = m.stat_checked_dyn + 1
+        return false
     # Tier 0a: Static entry-block alloca `(_sp + K)` proven within frame_size (0 runtime overhead!)
     if str_starts_with(ptr_expr, "(_sp + ") && str_ends_with(ptr_expr, ")") && !str_contains(ptr_expr, "*"):
         num_s := str_substr(ptr_expr, 7, str_len(ptr_expr) - 8)
         if !str_contains(num_s, "(") && !str_contains(num_s, " "):
             off := str_to_int(num_s)
-            if off >= 0 && off + access_sz <= frame_size:
+            if off >= 0 && off <= frame_size - access_sz:
                 m.stat_proven_stack = m.stat_proven_stack + 1
                 return true
     # Tier 0a2: Constant-offset GEP derived from a static stack alloca in this function
     if str_len(raw_sym) > 0 && map_has(known_stack_off, raw_sym):
         off := map_get(known_stack_off, raw_sym)
-        if off >= 0 && off + access_sz <= frame_size:
+        if off >= 0 && off <= frame_size - access_sz:
             m.stat_proven_stack = m.stat_proven_stack + 1
             return true
     # Tier 0b: Static global `(_gb + K)` proven within global_total (0 runtime overhead!)
@@ -983,13 +1019,13 @@ def ll_is_statically_safe_ptr(m: LLModule, ptr_expr: Str, raw_sym: Str, access_s
         num_s := str_substr(ptr_expr, 7, str_len(ptr_expr) - 8)
         if !str_contains(num_s, "(") && !str_contains(num_s, " "):
             off := str_to_int(num_s)
-            if off >= 0 && off + access_sz <= m.global_total:
+            if off >= 0 && off <= m.global_total - access_sz:
                 m.stat_proven_global = m.stat_proven_global + 1
                 return true
     # Tier 0b2: Constant-offset GEP derived from a static global in this function
     if str_len(raw_sym) > 0 && map_has(known_global_off, raw_sym):
         off := map_get(known_global_off, raw_sym)
-        if off >= 0 && off + access_sz <= m.global_total:
+        if off >= 0 && off <= m.global_total - access_sz:
             m.stat_proven_global = m.stat_proven_global + 1
             return true
     # Tier 0d (Hosted Hardware-MMU): non-stack pointers (heap/NULL/globals) are trapped by MMU + SA_SIGINFO (0 insns!)
@@ -1017,18 +1053,37 @@ def ll_is_statically_safe_ptr(m: LLModule, ptr_expr: Str, raw_sym: Str, access_s
     m.stat_checked_dyn = m.stat_checked_dyn + 1
     return false
 
-def ll_emit_chk_with_fast8(m: LLModule, bbi: Int, num_bbs: Int, chk_sym: Str, chk_expr: Str, chk_span: Int, use_dg: Bool, cross_bb: Map[Str, Int], fast8_ptrs: Map[Str, Int], fast8_keys: List[Str], fast8_next: List[Int], record_entry: Bool, entry_fast8: Map[Str, Int], entry_fast8_keys: List[Str], ind: Str, out: List[Str]):
+# A single unsigned comparison proves both ends of a constant-width
+# access are inside the permanent global arena. No stack or heap lifetime
+# fact is cached. Misses always consult the current runtime state.
+def ll_emit_guard(m: LLModule, facts: LLGuardFacts, addr: Str, width: Int, out: List[Str]):
+    size := int_to_str(width)
     if !m.freestanding:
-        list_push(out, str_concat(ind, str_concat("_chk_stk(", str_concat(chk_expr, str_concat(", ", str_concat(int_to_str(chk_span), ")\n"))))))
+        list_push(out, "_chk_stk(" + addr + ", " + size + ")\n")
         return
-    mut chk_fn := "_chk("
-    mut chk_tail := str_concat(", ", str_concat(int_to_str(chk_span), ")\n"))
-    if use_dg:
-        chk_fn = "_chk_d("
-        chk_tail = str_concat(", ", str_concat(int_to_str(chk_span), ", _dg)\n"))
-    list_push(out, str_concat(ind, str_concat(chk_fn, str_concat(chk_expr, chk_tail))))
+    # Only a mandatory first access on an immutable argument can move.
+    # Calls that might invalidate the check exclude the entire function.
+    invariant := facts.can_hoist && len(out) == 0 && map_has(facts.params, addr)
+    if width > 0 && width <= m.global_total:
+        limit := int_to_str(m.global_total - width)
+        list_push(out, "if ((" + addr + " - _gb) as U64) > (" + limit + " as U64):\n")
+        list_push(out, "    _chk(" + addr + ", " + size + ")\n")
+    else:
+        list_push(out, "_chk(" + addr + ", " + size + ")\n")
+    if invariant:
+        facts.prefix[len(facts.prefix) - 1] = len(out)
 
-def ll_emit_coalesced_chk(m: LLModule, bbi: Int, num_bbs: Int, ptr_expr: Str, raw_sym: Str, access_sz: Int, use_dg: Bool, checked_ptrs: Map[Str, Int], checked_keys: List[Str], seg_max_span: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], alloca_offs: Map[Str, Int], cross_bb: Map[Str, Int], cur_bb_defs: Map[Str, Int], fast8_ptrs: Map[Str, Int], fast8_keys: List[Str], fast8_next: List[Int], record_entry: Bool, entry_checked: Map[Str, Int], entry_checked_keys: List[Str], entry_fast8: Map[Str, Int], entry_fast8_keys: List[Str], ind: Str, out: List[Str]):
+def ll_emit_coalesced_chk(m: LLModule, facts: LLGuardFacts, num_bbs: Int, ptr_expr: Str, raw_sym: Str, access_sz: Int, checked_ptrs: Map[Str, Int], checked_keys: List[Str], seg_max_span: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], alloca_offs: Map[Str, Int], cross_bb: Map[Str, Int], cur_bb_defs: Map[Str, Int], record_entry: Bool, entry_checked: Map[Str, Int], entry_checked_keys: List[Str], out: List[Str]):
+    if m.freestanding && map_has(facts.sizes, raw_sym):
+        # Validate at the dereference, not at GEP creation (one-past is legal).
+        start := map_get(facts.starts, raw_sym)
+        limit := map_get(facts.sizes, raw_sym) - access_sz
+        if limit < 0:
+            list_push(out, "_safe_halt()\n")
+        else:
+            list_push(out, "if ((" + ptr_expr + " - (_gb + " + int_to_str(start) + ")) as U64) > (" + int_to_str(limit) + " as U64):\n")
+            list_push(out, "    _safe_halt()\n")
+        return
     if str_starts_with(raw_sym, "%"):
         mut ro := list_new()
         list_push(ro, 0)
@@ -1037,10 +1092,10 @@ def ll_emit_coalesced_chk(m: LLModule, bbi: Int, num_bbs: Int, ptr_expr: Str, ra
         can_use_root := (num_bbs <= 1) || map_has(cur_bb_defs, root) || map_has(cross_bb, ll_ssa_var(root))
         if can_use_root && str_starts_with(root, "%") && roff >= 0 && roff <= 4096 && !map_has(alloca_offs, ll_ssa_var(root)) && map_has(seg_max_span, root):
             span := map_get(seg_max_span, root)
-            if span > roff + access_sz || root != raw_sym:
+            if span >= roff + access_sz && (span > roff + access_sz || root != raw_sym):
                 if !map_has(checked_ptrs, root) || map_get(checked_ptrs, root) < span:
                     root_expr := ll_ssa_lookup(m, root)
-                    ll_emit_chk_with_fast8(m, bbi, num_bbs, root, root_expr, span, use_dg, cross_bb, fast8_ptrs, fast8_keys, fast8_next, record_entry, entry_fast8, entry_fast8_keys, ind, out)
+                    ll_emit_guard(m, facts, root_expr, span, out)
                     if !map_has(checked_ptrs, root):
                         list_push(checked_keys, str_concat(root, ""))
                     map_put(checked_ptrs, str_concat(root, ""), span)
@@ -1049,7 +1104,21 @@ def ll_emit_coalesced_chk(m: LLModule, bbi: Int, num_bbs: Int, ptr_expr: Str, ra
                             list_push(entry_checked_keys, str_concat(root, ""))
                         map_put(entry_checked, str_concat(root, ""), span)
                     return
-    ll_emit_chk_with_fast8(m, bbi, num_bbs, raw_sym, ptr_expr, access_sz, use_dg, cross_bb, fast8_ptrs, fast8_keys, fast8_next, record_entry, entry_fast8, entry_fast8_keys, ind, out)
+    # Different GEP names can denote the same field. Canonicalize
+    # constant offsets only. Reuse the same dominance and lifetime barriers
+    # as a direct pointer check, without widening an unknown allocation.
+    if m.freestanding && map_has(gep_base_sym, raw_sym):
+        mut offset := [0]
+        base := ll_resolve_gep_root(m, raw_sym, gep_base_sym, gep_base_off, offset)
+        field := base + ":" + int_to_str(offset[0])
+        if map_has(checked_ptrs, field) && map_get(checked_ptrs, field) >= access_sz:
+            m.stat_checked_dyn = m.stat_checked_dyn - 1
+            m.stat_proven_dom = m.stat_proven_dom + 1
+            return
+        if !map_has(checked_ptrs, field):
+            list_push(checked_keys, str_concat(field, ""))
+        map_put(checked_ptrs, field, access_sz)
+    ll_emit_guard(m, facts, ptr_expr, access_sz, out)
     if str_len(raw_sym) > 0:
         if !map_has(checked_ptrs, raw_sym):
             list_push(checked_keys, str_concat(raw_sym, ""))
@@ -1186,20 +1255,17 @@ def ll_bind_int(m: LLModule, name: Str, lhs: Str, expr: Str, uses: Map[Str, Int]
             return
     list_push(out, lhs + " = " + expr + "\n")
 
-def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str], bb_starts: List[Int], bb_ends: List[Int], label_to_bb: Map[Str, Int], alloca_offs: Map[Str, Int], edge_phi_map: Map[Str, Int], edge_phi_lists: List[List[Str]], cross_bb: Map[Str, Int], frame_size: Int, ret_lpp: Str, known_stack_off: Map[Str, Int], known_global_off: Map[Str, Int], known_u_max: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], stack_derived: Map[Str, Int], is_leaf_fn: Bool, use_dg: Bool, single_pred: List[Int], bb_preds: List[List[Int]], bb_has_call: List[Int], idom: List[Int], entry_checked: Map[Str, Int], entry_checked_keys: List[Str], entry_fast8: Map[Str, Int], entry_fast8_keys: List[Str], bb_exit_checked: List[Map[Str, Int]], bb_exit_keys: List[List[Str]], bb_exit_fast8: List[Map[Str, Int]], bb_exit_fast8_keys: List[List[Str]], fast8_next: List[Int], conditions: List[Str], cases: List[Str], uses: Map[Str, Int], ind: Str, out: List[Str]):
+def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, body_lines: List[Str], bb_starts: List[Int], bb_ends: List[Int], alloca_offs: Map[Str, Int], cross_bb: Map[Str, Int], frame_size: Int, ret_lpp: Str, known_stack_off: Map[Str, Int], known_global_off: Map[Str, Int], known_u_max: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], stack_derived: Map[Str, Int], is_leaf_fn: Bool, single_pred: List[Int], bb_preds: List[List[Int]], bb_has_call: List[Int], idom: List[Int], entry_checked: Map[Str, Int], entry_checked_keys: List[Str], bb_exit_checked: List[Map[Str, Int]], bb_exit_keys: List[List[Str]], conditions: List[Str], cases: List[Str], uses: Map[Str, Int], ind: Str, out: List[Str]):
     mut idx := bb_starts[bbi]
     end_idx := bb_ends[bbi]
     mut emitted_in_bb := 0
     mut checked_ptrs := map_new()
     mut checked_keys := list_new()
-    mut fast8_ptrs := map_new()
-    mut fast8_keys := list_new()
     mut cur_bb_defs := map_new()
     record_entry := is_leaf_fn && bbi == 0
     if m.safety_mode:
         if is_leaf_fn && bbi > 0:
             ll_seed_max_map(checked_ptrs, checked_keys, entry_checked, entry_checked_keys)
-            ll_seed_max_map(fast8_ptrs, fast8_keys, entry_fast8, entry_fast8_keys)
         if num_bbs > 1 && bbi > 0:
             sp_bb := single_pred[bbi]
             mut dom_bb := -1
@@ -1222,7 +1288,6 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                         dom_bb = cand
             if dom_bb >= 0:
                 ll_seed_max_map(checked_ptrs, checked_keys, bb_exit_checked[dom_bb], bb_exit_keys[dom_bb])
-                ll_seed_max_map(fast8_ptrs, fast8_keys, bb_exit_fast8[dom_bb], bb_exit_fast8_keys[dom_bb])
     mut seg_max_span := ll_compute_seg_max_span(m, body_lines, idx, end_idx, gep_base_sym, gep_base_off)
     while idx < end_idx:
         s := ll_strip_trailing_meta(body_lines[idx])
@@ -1326,9 +1391,9 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                     p_raw = str_substr(p_raw, 0, psp)
                 sptr := ll_resolve_operand(m, pv[0], p_raw)
                 st_sz := ll_access_size(sty)
-                st_safe := ll_is_statically_safe_ptr(m, sptr, p_raw, st_sz, frame_size, checked_ptrs, known_stack_off, known_global_off, gep_base_sym, gep_base_off, stack_derived)
+                st_safe := ll_is_statically_safe_ptr(m, facts, sptr, p_raw, st_sz, frame_size, checked_ptrs, known_stack_off, known_global_off, gep_base_sym, gep_base_off, stack_derived)
                 if !st_safe:
-                    ll_emit_coalesced_chk(m, bbi, num_bbs, sptr, p_raw, st_sz, use_dg, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, fast8_ptrs, fast8_keys, fast8_next, record_entry, entry_checked, entry_checked_keys, entry_fast8, entry_fast8_keys, ind, out)
+                    ll_emit_coalesced_chk(m, facts, num_bbs, sptr, p_raw, st_sz, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, record_entry, entry_checked, entry_checked_keys, out)
                 if sty == "i1" || sty == "i8":
                     list_push(out, str_concat(ind, str_concat("ptr_write[U8]((", str_concat(sptr, str_concat(") as Ptr[U8], ((", str_concat(sval, ") & 255) as U8)\n"))))))
                 elif sty == "i16":
@@ -1355,8 +1420,6 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
             if !ll_call_is_safe_nonfree(m, s):
                 checked_ptrs = map_new()
                 checked_keys = list_new()
-                fast8_ptrs = map_new()
-                fast8_keys = list_new()
                 seg_max_span = ll_compute_seg_max_span(m, body_lines, idx, end_idx, gep_base_sym, gep_base_off)
             continue
 
@@ -1400,9 +1463,9 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                         p_raw = str_substr(p_raw, 0, psp)
                     lptr := ll_resolve_operand(m, pv[0], p_raw)
                     ld_sz := ll_access_size(lty)
-                    ld_safe := ll_is_statically_safe_ptr(m, lptr, p_raw, ld_sz, frame_size, checked_ptrs, known_stack_off, known_global_off, gep_base_sym, gep_base_off, stack_derived)
+                    ld_safe := ll_is_statically_safe_ptr(m, facts, lptr, p_raw, ld_sz, frame_size, checked_ptrs, known_stack_off, known_global_off, gep_base_sym, gep_base_off, stack_derived)
                     if !ld_safe:
-                        ll_emit_coalesced_chk(m, bbi, num_bbs, lptr, p_raw, ld_sz, use_dg, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, fast8_ptrs, fast8_keys, fast8_next, record_entry, entry_checked, entry_checked_keys, entry_fast8, entry_fast8_keys, ind, out)
+                        ll_emit_coalesced_chk(m, facts, num_bbs, lptr, p_raw, ld_sz, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, record_entry, entry_checked, entry_checked_keys, out)
                     if m.safety_mode:
                         ld_tok := str_trim(str_substr(s, 0, eq))
                         if lty == "i1":
@@ -1534,6 +1597,9 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                                     cur_ty = fields[fidx]
                         gi = gi + 1
                     lhs_tok := str_trim(str_substr(s, 0, eq))
+                    if m.safety_mode && m.freestanding && str_starts_with(gparts[0], "[") && map_has(m.global_sizes, pv[1]):
+                        map_put(facts.starts, lhs_tok, map_get(m.global_offsets, pv[1]))
+                        map_put(facts.sizes, lhs_tok, map_get(m.global_sizes, pv[1]))
                     if !has_dyn:
                         if base_kind == 1 && const_acc >= 0:
                             map_put(known_stack_off, lhs_tok, const_acc)
@@ -1557,8 +1623,6 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                 if !ll_call_is_safe_nonfree(m, rhs):
                     checked_ptrs = map_new()
                     checked_keys = list_new()
-                    fast8_ptrs = map_new()
-                    fast8_keys = list_new()
                     seg_max_span = ll_compute_seg_max_span(m, body_lines, idx, end_idx, gep_base_sym, gep_base_off)
                 continue
 
@@ -1987,7 +2051,7 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                             mut amax := -1
                             if !str_starts_with(b_tok, "%") && !str_starts_with(b_tok, "@"):
                                 cval := ll_parse_int_str(b_tok)
-                                if cval >= 0 && cval <= 1048576:
+                                if int_to_str(cval) == b_tok && cval >= 0 && cval <= 1048576:
                                     amax = cval
                             if str_starts_with(a_tok, "%") && map_has(known_u_max, a_tok):
                                 pmax := map_get(known_u_max, a_tok)
@@ -1996,10 +2060,22 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                             if amax >= 0:
                                 map_put(known_u_max, str_trim(str_substr(s, 0, eq)), amax)
                         ll_bind_int(m, raw_lhs, lhs, ae + " & " + be, uses, cross_bb, out)
-                    elif op == "or":
-                        ll_bind_int(m, raw_lhs, lhs, ae + " | " + be, uses, cross_bb, out)
-                    elif op == "xor":
-                        ll_bind_int(m, raw_lhs, lhs, ae + " ^ " + be, uses, cross_bb, out)
+                    elif op == "or" || op == "xor":
+                        # Neither operation can set bits above the highest
+                        # possible set bit of either nonnegative operand.
+                        left := str_trim(av[1])
+                        right := str_trim(bparts[1])
+                        if m.safety_mode && map_has(known_u_max, left) && map_has(known_u_max, right):
+                            hi := map_get(known_u_max, left) | map_get(known_u_max, right)
+                            if hi >= 0 && hi <= 1048576:
+                                mut mask := 0
+                                while mask < hi:
+                                    mask = (mask << 1) | 1
+                                map_put(known_u_max, def_tok, mask)
+                        mut bit_op := " | "
+                        if op == "xor":
+                            bit_op = " ^ "
+                        ll_bind_int(m, raw_lhs, lhs, ae + bit_op + be, uses, cross_bb, out)
                     elif op == "shl":
                         list_push(out, ind + lhs + " = (" + ae + ") << " + shift + "\n")
                     elif op == "ashr":
@@ -2010,7 +2086,7 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
                             a_tok := str_trim(av[1])
                             if !str_starts_with(b_tok, "%") && !str_starts_with(b_tok, "@"):
                                 sh := ll_parse_int_str(b_tok)
-                                if sh >= 0 && sh < 64:
+                                if int_to_str(sh) == b_tok && sh >= 0 && sh < 64:
                                     mut base_max := -1
                                     if str_starts_with(a_tok, "%") && map_has(known_u_max, a_tok):
                                         base_max = map_get(known_u_max, a_tok)
@@ -2029,8 +2105,6 @@ def ll_emit_single_bb(m: LLModule, bbi: Int, num_bbs: Int, body_lines: List[Str]
     if m.safety_mode && num_bbs > 1:
         bb_exit_checked[bbi] = checked_ptrs
         bb_exit_keys[bbi] = checked_keys
-        bb_exit_fast8[bbi] = fast8_ptrs
-        bb_exit_fast8_keys[bbi] = fast8_keys
 
 # Lower each block once in source order. Scheduling must not change the SSA
 # facts used by the safety pass or move phi copies across an incoming edge.
@@ -2043,6 +2117,7 @@ struct LLFlow:
     copies: List[List[Str]]
     joins: List[Int]
     follows: List[Int]
+    prefix: List[Int]
     budget: Int
 
 def ll_append_block(lines: List[Str], ind: Str, out: List[Str]):
@@ -2177,13 +2252,21 @@ def ll_region(g: LLFlow, start: Int, stop: Int, header: Int, follow: Int, openin
         g.budget = g.budget - 1
         inner := ind + "    "
         if g.follows[b] >= 0 && !first:
+            # The header is reached at least once here. Its prefix executes
+            # after incoming phi copies and before any body side effect.
+            for i in 0..g.prefix[b]:
+                list_push(out, ind + g.code[b][i])
             list_push(out, ind + "while true:\n")
             if !ll_region(g, b, -1, b, g.follows[b], true, inner, out):
                 return false
             b = g.follows[b]
             continue
+        if first && g.prefix[b] > 0:
+            for i in g.prefix[b]..len(g.code[b]):
+                list_push(out, ind + g.code[b][i])
+        else:
+            ll_append_block(g.code[b], ind, out)
         first = false
-        ll_append_block(g.code[b], ind, out)
         edges := g.succ[b]
         if len(edges) == 0:
             return true
@@ -2209,7 +2292,7 @@ def ll_region(g: LLFlow, start: Int, stop: Int, header: Int, follow: Int, openin
         mut f := edges[1]
         # Short-circuit triangle: both tests can enter the same long arm.
         # Evaluate the second test only on its incoming edge, preserving
-        # loads and traps. A shared arm with phi copies needs separate edges.
+        # loads and traps. Keep phi copies on their respective edges.
         mut folded := false
         mut side := 0
         while side < 2 && !folded:
@@ -2218,12 +2301,17 @@ def ll_region(g: LLFlow, start: Int, stop: Int, header: Int, follow: Int, openin
             dst := g.succ[test]
             if g.conditions[test] != "switch" && shared != join && test != join && test != header && test != follow && test != b && g.follows[test] < 0 && len(dst) == 2 && (dst[0] == shared || dst[1] == shared):
                 suffix := ":" + int_to_str(shared)
-                if !map_has(g.edge_map, int_to_str(b) + suffix) && !map_has(g.edge_map, int_to_str(test) + suffix):
+                if shared != test && dst[0] != dst[1]:
                     gate := "_take" + int_to_str(g.budget)
                     if side == 1:
                         cond = "!(" + cond + ")"
                     list_push(out, ind + "mut " + gate + " := " + cond + "\n")
-                    list_push(out, ind + "if !" + gate + ":\n")
+                    if map_has(g.edge_map, int_to_str(b) + suffix):
+                        list_push(out, ind + "if " + gate + ":\n")
+                        ll_write_edge(g, b, shared, inner, out)
+                        list_push(out, ind + "else:\n")
+                    else:
+                        list_push(out, ind + "if !" + gate + ":\n")
                     ll_write_edge(g, b, test, inner, out)
                     ll_append_block(g.code[test], inner, out)
                     t = shared
@@ -2233,6 +2321,9 @@ def ll_region(g: LLFlow, start: Int, stop: Int, header: Int, follow: Int, openin
                         f = dst[0]
                         next_cond = "!(" + next_cond + ")"
                     list_push(out, inner + gate + " = " + next_cond + "\n")
+                    if map_has(g.edge_map, int_to_str(test) + suffix):
+                        list_push(out, inner + "if " + gate + ":\n")
+                        ll_write_edge(g, test, shared, inner + "    ", out)
                     ll_write_edge(g, test, f, inner, no)
                     cond = gate
                     folded = true
@@ -2581,6 +2672,9 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                                     mut pred_bb := 0
                                     if map_has(label_to_bb, pred_lbl):
                                         pred_bb = map_get(label_to_bb, pred_lbl)
+                                    if lhs == val_expr:
+                                        pi = pi + 1
+                                        continue
                                     ekey := str_concat(int_to_str(pred_bb), str_concat(":", int_to_str(bbi)))
                                     if !map_has(edge_phi_map, ekey):
                                         map_put(edge_phi_map, ekey, len(edge_phi_lists))
@@ -2593,7 +2687,9 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
 
     analysis_ns = analysis_ns + (time_ns() - body_analysis_started)
     # Cache global base once per function if referenced
-    if uses_gb:
+    if m.freestanding && (uses_gb || (m.safety_mode && m.global_total > 0)):
+        fputs("        _gb := static_zero_buf(9006, " + int_to_str(m.global_total + 64) + ")\n", fp)
+    elif uses_gb:
         fputs("        _gb := _gbase()\n", fp)
 
     # Allocate shadow stack frame if needed (inline .bss offset when single-threaded/freestanding)
@@ -2602,8 +2698,17 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
         if m.uses_pthreads && !m.freestanding:
             fputs(str_concat("        _sp := _sp_alloc(", str_concat(int_to_str(frame_size), ")\n")), fp)
         else:
-            fputs("        _sp_slot := (_cb() + 8) as Ptr[Int]\n        _sp_off := ptr_read[Int](_sp_slot)\n", fp)
-            fputs("        _sp := _stk_base() + _sp_off\n", fp)
+            if m.freestanding:
+                fputs("        _sp_slot := (static_zero_buf(9001, 128) + 8) as Ptr[Int]\n        _sp_off := ptr_read[Int](_sp_slot)\n", fp)
+                if m.safety_mode:
+                    if frame_size > 65536:
+                        fputs("        _safe_halt()\n", fp)
+                    else:
+                        fputs("        if (_sp_off as U64) > (" + int_to_str(65536 - frame_size) + " as U64):\n            _safe_halt()\n", fp)
+                fputs("        _sp := static_zero_buf(9005, 73728) + _sp_off\n", fp)
+            else:
+                fputs("        _sp_slot := (_cb() + 8) as Ptr[Int]\n        _sp_off := ptr_read[Int](_sp_slot)\n", fp)
+                fputs("        _sp := _stk_base() + _sp_off\n", fp)
             fputs(str_concat("        ptr_write[Int](_sp_slot, _sp_off + ", str_concat(int_to_str(frame_size), ")\n")), fp)
 
     # Declare only cross-BB vars + pooled block-local temps (_ti0.._ti{max_ti-1}, _tf0.._tf{max_tf-1})
@@ -2626,8 +2731,6 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     mut bb_has_call := list_new()
     mut bb_exit_checked := list_new()
     mut bb_exit_keys := list_new()
-    mut bb_exit_fast8 := list_new()
-    mut bb_exit_fast8_keys := list_new()
     mut bbi_init := 0
     while bbi_init < num_bbs:
         list_push(pred_count, 0)
@@ -2637,8 +2740,6 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
         list_push(bb_has_call, 0)
         list_push(bb_exit_checked, map_new())
         list_push(bb_exit_keys, list_new())
-        list_push(bb_exit_fast8, map_new())
-        list_push(bb_exit_fast8_keys, list_new())
         bbi_init = bbi_init + 1
     pred_count[0] = 1
     mut idom := list_new()
@@ -2697,15 +2798,9 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     analysis_ns = analysis_ns + (time_ns() - cfg_started)
     # Pass C: Lower blocks before choosing a layout.
     fn_no_free := is_leaf_fn || map_has(m.fn_no_free, sym)
-    use_dg := m.safety_mode && m.freestanding && fn_no_free && !m.uses_pthreads
-    if use_dg:
-        fputs("        _dg := _ld64(_cb() + 96)\n", fp)
     mut entry_checked := map_new()
     mut entry_checked_keys := list_new()
-    mut entry_fast8 := map_new()
-    mut entry_fast8_keys := list_new()
-    mut fast8_next := list_new()
-    list_push(fast8_next, 0)
+    facts := LLGuardFacts(param_set, map_new(), map_new(), list_new(), is_leaf_fn && m.freestanding)
     mut locals_used := map_new()
     mut blocks := list_new()
     mut conditions := list_new()
@@ -2715,7 +2810,8 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
         mut block := list_new()
         list_push(conditions, "")
         list_push(cases, list_new())
-        ll_emit_single_bb(m, bbi, num_bbs, body_lines, bb_starts, bb_ends, label_to_bb, alloca_offs, edge_phi_map, edge_phi_lists, cross_bb, frame_size, ret_lpp, known_stack_off, known_global_off, known_u_max, gep_base_sym, gep_base_off, stack_derived, fn_no_free, use_dg, single_pred, bb_preds, bb_has_call, idom, entry_checked, entry_checked_keys, entry_fast8, entry_fast8_keys, bb_exit_checked, bb_exit_keys, bb_exit_fast8, bb_exit_fast8_keys, fast8_next, conditions, cases[bbi], uses, "", block)
+        list_push(facts.prefix, 0)
+        ll_emit_single_bb(m, facts, bbi, num_bbs, body_lines, bb_starts, bb_ends, alloca_offs, cross_bb, frame_size, ret_lpp, known_stack_off, known_global_off, known_u_max, gep_base_sym, gep_base_off, stack_derived, fn_no_free, single_pred, bb_preds, bb_has_call, idom, entry_checked, entry_checked_keys, bb_exit_checked, bb_exit_keys, conditions, cases[bbi], uses, "", block)
         for stmt in block:
             line := str_trim(stmt)
             if str_starts_with(line, "_ti") || str_starts_with(line, "_tf"):
@@ -2738,7 +2834,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     if num_bbs == 1 && len(bb_succs[0]) == 0:
         ll_append_block(blocks[0], "        ", layout)
     else:
-        flow := LLFlow(blocks, conditions, cases, bb_succs, edge_phi_map, edge_phi_lists, list_new(), list_new(), 2 * num_bbs + 8)
+        flow := LLFlow(blocks, conditions, cases, bb_succs, edge_phi_map, edge_phi_lists, list_new(), list_new(), facts.prefix, 2 * num_bbs + 8)
         if num_bbs > 256 || !ll_plan_regions(flow, bb_preds, idom) || !ll_region(flow, 0, num_bbs, -1, -1, false, "        ", layout):
             layout = list_new()
             list_push(layout, "        mut _bb := 0\n")
@@ -2949,7 +3045,10 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         return
     if str_starts_with(callee, "@llvm.ctlz.i64"):
         if str_len(lhs) > 0:
-            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _ctlz64(", str_concat(arg_exprs[0], ")\n")))))
+            if len(arg_exprs) > 1 && arg_exprs[1] == "1":
+                list_push(out, lhs + " = ctlz64(" + arg_exprs[0] + ")\n")
+            else:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _ctlz64(", str_concat(arg_exprs[0], ")\n")))))
         return
     if str_starts_with(callee, "@llvm.cttz.i32"):
         if str_len(lhs) > 0:
@@ -2957,7 +3056,10 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         return
     if str_starts_with(callee, "@llvm.cttz.i64"):
         if str_len(lhs) > 0:
-            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _cttz64(", str_concat(arg_exprs[0], ")\n")))))
+            if len(arg_exprs) > 1 && arg_exprs[1] == "1":
+                list_push(out, lhs + " = cttz64(" + arg_exprs[0] + ")\n")
+            else:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _cttz64(", str_concat(arg_exprs[0], ")\n")))))
         return
     if str_starts_with(callee, "@llvm.uadd.sat."):
         if str_len(lhs) > 0:
@@ -3424,6 +3526,7 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     alloc_sz = 1
                 m.global_total = off + alloc_sz
                 map_put(m.global_offsets, gname, off)
+                map_put(m.global_sizes, gname, gsz)
                 list_push(m.global_names, gname)
                 list_push(m.global_types, gty)
                 list_push(m.global_inits, ginit)

@@ -242,14 +242,33 @@ def run_selftest() -> Int:
     mut succ := [[1], [1, 2], list_new()]
     mut preds := [list_new(), [0, 1], [1]]
     dom := ll_compute_idom(3, preds, succ, 0)
-    flow := LLFlow([["x = 1\n"], ["y = x + 1\n"], ["return y\n"]], ["", "y < 4", ""], list_new(), succ, edge_map, moves, list_new(), list_new(), 16)
+    flow := LLFlow([["x = 1\n"], ["check(arg)\n", "y = x + 1\n"], ["return y\n"]], ["", "y < 4", ""], list_new(), succ, edge_map, moves, list_new(), list_new(), [0, 1, 0], 16)
     mut lines := list_new()
     if !ll_plan_regions(flow, preds, dom) || !ll_region(flow, 0, 3, -1, -1, false, "", lines):
         print_str("FAIL: LLVM loop layout")
         return 1
     loop_text := str_join(lines, "")
-    if !str_contains(loop_text, "while true:\n    y = x + 1\n    if y < 4:\n") || !str_ends_with(loop_text, "        continue\n    break\nreturn y\n"):
+    if !str_contains(loop_text, "check(arg)\nwhile true:\n    y = x + 1\n    if y < 4:\n") || !str_ends_with(loop_text, "        continue\n    break\nreturn y\n"):
         print_str("FAIL: LLVM loop edges")
+        return 1
+
+    # Stride two reaches 9 from 1. Testing equality with 8 would
+    # never terminate, so that variant must not prove a finite bound.
+    mut labels := map_new()
+    map_put(labels, "loop", 1)
+    map_put(labels, "exit", 2)
+    mut upper := map_new()
+    phi := "phi i64 [ 1, %entry ], [ %next, %loop ]"
+    mut latch := ["%next = add i64 %i, 2", "%done = icmp eq i64 %next, 8", "br i1 %done, label %exit, label %loop"]
+    ll_try_prove_counting_phi(1, "%i", phi, labels, latch, [0, 0], [0, 3], upper)
+    if map_has(upper, "%i"):
+        print_str("FAIL: unreachable equality bound")
+        return 1
+    latch[1] = "%done = icmp ult i64 %i, 8"
+    latch[2] = "br i1 %done, label %loop, label %exit"
+    ll_try_prove_counting_phi(1, "%i", phi, labels, latch, [0, 0], [0, 3], upper)
+    if !map_has(upper, "%i") || map_get(upper, "%i") != 9:
+        print_str("FAIL: pre-increment stride bound")
         return 1
 
     print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Streaming LLVM-IR-to-L++ + Freestanding + L1 Bloom Safety)")
