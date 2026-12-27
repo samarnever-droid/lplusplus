@@ -166,6 +166,10 @@ install_source() {
         mkdir -p "$LIB_DIR/runtime"
         cp -r "$PROJECT_DIR/runtime/." "$LIB_DIR/runtime/"
     fi
+    if [ -d "$PROJECT_DIR/stdlib" ]; then
+        rm -rf "$LIB_DIR/stdlib"
+        cp -r "$PROJECT_DIR/stdlib" "$LIB_DIR/stdlib"
+    fi
     if command -v cc >/dev/null 2>&1; then
         if ! cc -O2 -fPIC -c "$LIB_DIR/lpp_runtime.c" -o "$LIB_DIR/lpp_runtime.o"; then
             printf '%s\n' "ERROR: failed to compile lpp_runtime.c (host runtime)." >&2
@@ -206,10 +210,14 @@ if [ -x "$BIN_DIR/keel" ]; then
 else
     printf '%s\n' "Installed commands: lpp, lpp-link"
 fi
-printf '%s\n' "Requested release: $VERSION"
-if [ -n "${RELEASE_TARGET:-}" ]; then
-    printf '%s\n' "Release asset: $RELEASE_TARGET"
-    printf '%s\n' "Download URL: $RELEASE_URL"
+if [ "${LPP_FROM_SOURCE:-0}" = "1" ]; then
+    printf '%s\n' "Install mode: source"
+else
+    printf '%s\n' "Requested release: $VERSION"
+    if [ -n "${RELEASE_TARGET:-}" ]; then
+        printf '%s\n' "Release asset: $RELEASE_TARGET"
+        printf '%s\n' "Download URL: $RELEASE_URL"
+    fi
 fi
 if [ -n "$INSTALLED_VERSION" ]; then
     printf '%s\n' "Installed version: $INSTALLED_VERSION"

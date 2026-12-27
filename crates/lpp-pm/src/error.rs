@@ -146,7 +146,7 @@ impl std::fmt::Display for PmError {
             Self::PathDepOutsideWorkspace { dep, from } => {
                 write!(
                     f,
-                    "E6019: path dependency '{dep}' (from '{from}') is not a workspace member"
+                    "E6019: path dependency '{dep}' (from '{from}') is not a workspace member (hint: add a parent Keel.toml with [workspace] members = [...] including both packages)"
                 )
             }
             Self::BadMemberPattern(p) => {

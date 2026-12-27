@@ -349,6 +349,14 @@ def main():
         return
 
     first := args_get(1)
+    if first == "--help" || first == "-h":
+        print_str("c2lpp v0.11.0 — C-to-L++ Translator & Safety Compiler")
+        print_str("Usage:")
+        print_str("  c2lpp <input.h|input.c> [-o output.lpp] [--safety=true|false] [--freestanding] [--auto-deps] [-- <clang flags...>]")
+        print_str("  c2lpp --full <input.c> [-o output.lpp] [--safety=true|false] [--freestanding] [--auto-deps] [-I...]")
+        print_str("  c2lpp --from-ll <input.ll> -o <output.lpp> [--safety=true|false] [--freestanding]")
+        print_str("  c2lpp --selftest | --bench")
+        return
     if first == "--selftest":
         code := run_selftest()
         if code != 0:
@@ -399,9 +407,20 @@ def main():
     mut o0 := false
     mut clang_flags := list_new()
     mut inc_dirs := list_new()
+    mut after_dashdash := false
     mut ai := start_idx
     while ai < argc:
         a := args_get(ai)
+        if after_dashdash:
+            if str_starts_with(a, "-I") && str_len(a) > 2:
+                list_push(inc_dirs, str_substr(a, 2, str_len(a) - 2))
+            list_push(clang_flags, a)
+            ai = ai + 1
+            continue
+        if a == "--":
+            after_dashdash = true
+            ai = ai + 1
+            continue
         mut nxt := ""
         if ai + 1 < argc:
             nxt = args_get(ai + 1)

@@ -283,13 +283,6 @@ pub(crate) fn discover_package_dependencies(entry: &Path, package_name: &str) ->
     let mut seen_names = std::collections::BTreeSet::new();
     seen_names.insert(package_name.to_string());
 
-    if package_name != "stdlib"
-        && let Some(stdlib) = bundled_stdlib_dir()
-    {
-        seen_names.insert("stdlib".to_string());
-        deps.push(PackageSpec::new("stdlib", stdlib));
-    }
-
     let abs_entry = if entry.is_absolute() {
         entry.to_path_buf()
     } else {
@@ -297,6 +290,28 @@ pub(crate) fn discover_package_dependencies(entry: &Path, package_name: &str) ->
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(entry)
     };
+
+    // When compiling a test file under `<pkg>/tests/*.lpp`, make the owning
+    // package's `src/` directory searchable so tests can import sibling
+    // package modules (e.g. `keel test` on packages with `src/*.lpp`).
+    if let Some(entry_dir) = abs_entry.parent()
+        && entry_dir.file_name().is_some_and(|n| n == "tests")
+        && let Some(pkg_root) = entry_dir.parent()
+    {
+        let pkg_src = pkg_root.join("src");
+        let has_manifest =
+            pkg_root.join("Keel.toml").is_file() || pkg_root.join("lpp.toml").is_file();
+        if has_manifest && pkg_src.is_dir() && seen_names.insert("self-src".to_string()) {
+            deps.push(PackageSpec::new("self-src", pkg_src));
+        }
+    }
+
+    if package_name != "stdlib"
+        && let Some(stdlib) = bundled_stdlib_dir()
+    {
+        seen_names.insert("stdlib".to_string());
+        deps.push(PackageSpec::new("stdlib", stdlib));
+    }
 
     let mut search_dir = abs_entry.parent().map(Path::to_path_buf);
     for _ in 0..16 {
@@ -1520,6 +1535,51 @@ mod tests {
         let compiled = compile_entry_with_options(
             &entry,
             "app",
+            BackendChoice::Cranelift,
+            CompileOptions::for_backend(BackendChoice::Cranelift),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
+    }
+
+    #[test]
+    fn tests_dir_discovers_sibling_package_src() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("lpp-test-src-dep-{nanos}"));
+        let src_dir = root.join("src");
+        let tests_dir = root.join("tests");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::write(
+            root.join("Keel.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("helper.lpp"),
+            "def meaning() -> Int:\n    return 42\n",
+        )
+        .unwrap();
+        let test_entry = tests_dir.join("t_helper.lpp");
+        std::fs::write(
+            &test_entry,
+            "import helper\ndef main():\n    print(meaning())\n",
+        )
+        .unwrap();
+
+        let deps = discover_package_dependencies(&test_entry, "t_helper");
+        assert!(
+            deps.iter()
+                .any(|d| d.name == "self-src" && d.source_root == src_dir),
+            "expected sibling src dir in {deps:?}"
+        );
+
+        let compiled = compile_entry_with_options(
+            &test_entry,
+            "t_helper",
             BackendChoice::Cranelift,
             CompileOptions::for_backend(BackendChoice::Cranelift),
         );
