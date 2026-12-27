@@ -234,6 +234,16 @@ def run_selftest() -> Int:
         print_str("FAIL: LLVM vector type detection")
         return 1
 
+    # A second GEP still belongs to the original array even if its
+    # byte offset is negative and the upper bound alone is insufficient.
+    bounds := LLGuardFacts(map_new(), map_new(), map_new(), list_new(), false)
+    map_put(bounds.starts, "%p", 16)
+    map_put(bounds.sizes, "%p", 8)
+    ll_inherit_object(bounds, "%q", "%p")
+    if map_get(bounds.starts, "%q") != 16 || map_get(bounds.sizes, "%q") != 8:
+        print_str("FAIL: chained LLVM array bounds")
+        return 1
+
     # A loop-carried swap must read the old x before either phi overwrites it.
     mut edge_map := map_new()
     map_put(edge_map, "1:1", 0)

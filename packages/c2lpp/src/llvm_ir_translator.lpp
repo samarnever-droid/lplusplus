@@ -1017,6 +1017,16 @@ struct LLGuardFacts:
     prefix: List[Int]
     can_hoist: Bool
 
+def ll_inherit_object(facts: LLGuardFacts, dst: Str, src: Str):
+    if map_has(facts.sizes, src):
+        map_put(facts.starts, dst, map_get(facts.starts, src))
+        map_put(facts.sizes, dst, map_get(facts.sizes, src))
+
+def ll_index_address(base: Str, index: Str, stride: Int) -> Str:
+    if stride == 1:
+        return "(" + base + " + (" + index + "))"
+    return "(" + base + " + (" + index + ") * " + int_to_str(stride) + ")"
+
 def ll_is_statically_safe_ptr(m: LLModule, facts: LLGuardFacts, ptr_expr: Str, raw_sym: Str, access_sz: Int, frame_size: Int, checked_ptrs: Map[Str, Int], known_stack_off: Map[Str, Int], known_global_off: Map[Str, Int], gep_base_sym: Map[Str, Int], gep_base_off: Map[Str, Int], stack_derived: Map[Str, Int]) -> Bool:
     if !m.safety_mode:
         return true
@@ -1273,6 +1283,8 @@ def ll_propagate_stack_derived(body_lines: List[Str], stack_derived: Map[Str, In
 # never fold a load, call, division or guard, even when its result is dead.
 # The use scan marks phi operands and escaping definitions as cross-block.
 def ll_bind_int(m: LLModule, name: Str, lhs: Str, expr: Str, uses: Map[Str, Int], cross_bb: Map[Str, Int], out: List[Str]):
+    if lhs == expr:
+        return
     if !map_has(cross_bb, name):
         if !map_has(uses, name):
             return
@@ -1577,7 +1589,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                                 bounded_ok = false
                                 base_kind = 0
                                 idx_e := ll_sign_ext_expr(ity, ll_ssa_lookup(m, ival_raw))
-                                addr_expr = str_concat("(", str_concat(addr_expr, str_concat(" + (", str_concat(idx_e, str_concat(") * ", str_concat(int_to_str(stride), ")"))))))
+                                addr_expr = ll_index_address(addr_expr, idx_e, stride)
                         else:
                             if str_starts_with(cur_ty, "["):
                                 elem_ty := ll_array_elem_type(cur_ty)
@@ -1611,7 +1623,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                                         bounded_ok = false
                                         base_kind = 0
                                     idx_e := ll_sign_ext_expr(ity, ll_ssa_lookup(m, ival_raw))
-                                    addr_expr = str_concat("(", str_concat(addr_expr, str_concat(" + (", str_concat(idx_e, str_concat(") * ", str_concat(int_to_str(stride), ")"))))))
+                                    addr_expr = ll_index_address(addr_expr, idx_e, stride)
                                 cur_ty = elem_ty
                             else:
                                 fidx := ll_parse_int_str(ival_raw)
@@ -1630,21 +1642,21 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     if m.safety_mode && m.freestanding && str_starts_with(gparts[0], "[") && map_has(m.global_sizes, pv[1]):
                         map_put(facts.starts, lhs_tok, map_get(m.global_offsets, pv[1]))
                         map_put(facts.sizes, lhs_tok, map_get(m.global_sizes, pv[1]))
-                    if !has_dyn:
-                        if base_kind == 1 && const_acc >= 0:
-                            map_put(known_stack_off, lhs_tok, const_acc)
-                        elif base_kind == 2 && const_acc >= 0:
-                            map_put(known_global_off, lhs_tok, const_acc)
-                        elif m.safety_mode && str_starts_with(pv[1], "%") && const_acc >= 0 && const_acc <= 4096:
-                            gsym_idx := len(m.cur_gep_syms)
-                            list_push(m.cur_gep_syms, str_concat(pv[1], ""))
-                            map_put(gep_base_sym, lhs_tok, gsym_idx)
-                            map_put(gep_base_off, lhs_tok, const_acc)
-                    elif m.safety_mode && bounded_ok && const_acc >= 0 && max_acc >= const_acc:
+                    elif m.safety_mode && m.freestanding:
+                        ll_inherit_object(facts, lhs_tok, pv[1])
+                    # The base offset may be an upper bound. A subtraction
+                    # can underflow at the lower end even when the resulting
+                    # maximum looks valid. Keep the object guard in that case.
+                    if m.safety_mode && bounded_ok && const_acc >= 0 && max_acc >= const_acc:
                         if base_kind == 1:
                             map_put(known_stack_off, lhs_tok, max_acc)
                         elif base_kind == 2:
                             map_put(known_global_off, lhs_tok, max_acc)
+                        elif !has_dyn && str_starts_with(pv[1], "%") && const_acc <= 4096:
+                            gsym_idx := len(m.cur_gep_syms)
+                            list_push(m.cur_gep_syms, str_concat(pv[1], ""))
+                            map_put(gep_base_sym, lhs_tok, gsym_idx)
+                            map_put(gep_base_off, lhs_tok, const_acc)
                     ll_bind_int(m, raw_lhs, lhs, addr_expr, uses, cross_bb, out)
                 continue
 
@@ -1774,6 +1786,8 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                         t_sym := str_trim(tv[1])
                         f_sym := str_trim(fv[1])
                         if str_starts_with(t_sym, "%") && str_starts_with(f_sym, "%"):
+                            if map_has(facts.starts, t_sym) && map_has(facts.starts, f_sym) && map_get(facts.starts, t_sym) == map_get(facts.starts, f_sym):
+                                ll_inherit_object(facts, lhs_tok, t_sym)
                             if map_has(known_stack_off, t_sym) && map_has(known_stack_off, f_sym):
                                 mut moff := map_get(known_stack_off, t_sym)
                                 foff := map_get(known_stack_off, f_sym)
@@ -1855,6 +1869,8 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     elif op == "bitcast" && !ll_is_float_type(src_ty) && ll_is_float_type(dst_ty):
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _i64_to_f64(", str_concat(se, ")\n")))))
                     else:
+                        if m.safety_mode && (op == "bitcast" || (op == "ptrtoint" && dst_ty == "i64") || (op == "inttoptr" && src_ty == "i64")):
+                            ll_inherit_object(facts, def_tok, str_trim(sv[1]))
                         if m.safety_mode && op == "bitcast":
                             lhs_tok := str_trim(str_substr(s, 0, eq))
                             src_sym := str_trim(sv[1])
@@ -1891,6 +1907,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                 if m.safety_mode && str_starts_with(str_trim(fv[1]), "%"):
                     lhs_tok := str_trim(str_substr(s, 0, eq))
                     src_sym := str_trim(fv[1])
+                    ll_inherit_object(facts, lhs_tok, src_sym)
                     if map_has(known_stack_off, src_sym):
                         map_put(known_stack_off, lhs_tok, map_get(known_stack_off, src_sym))
                     elif map_has(known_global_off, src_sym):
@@ -2464,6 +2481,8 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     # Pass B1: Collect SSA defs, def_bb, static allocas, float types, and phi markers
     mut all_vars := list_new()
     mut all_var_bbs := list_new()
+    mut cast_dsts := list_new()
+    mut cast_srcs := list_new()
     mut seen_vars := map_new()
     mut def_bb := map_new()
     mut cross_bb := map_new()
@@ -2497,6 +2516,14 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                 lhs_tok := str_trim(str_substr(s, 0, eq))
                 lhs := ll_ssa_var(lhs_tok)
                 rhs := str_trim(str_substr(s, eq + 3, str_len(s) - eq - 3))
+                if (str_starts_with(rhs, "inttoptr i64 %") && str_ends_with(rhs, " to ptr")) || (str_starts_with(rhs, "ptrtoint ptr %") && str_ends_with(rhs, " to i64")):
+                    # Both prefixes end at byte 13 and both suffixes are
+                    # seven bytes. Only alias already-seen definitions.
+                    cast_tok := str_substr(rhs, 13, str_len(rhs) - 20)
+                    cast_var := ll_ssa_var(cast_tok)
+                    if map_has(def_bb, cast_var) || map_has(param_set, cast_var):
+                        list_push(cast_dsts, str_concat(lhs, ""))
+                        list_push(cast_srcs, cast_tok)
                 if !map_has(seen_vars, lhs) && !map_has(param_set, lhs):
                     map_put(seen_vars, lhs, 1)
                     map_put(def_bb, lhs, bbi)
@@ -2635,6 +2662,15 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                 idx = idx + 1
             bbi = bbi + 1
 
+    # Fold lossless pointer copies before collecting phi moves. The source
+    # needs its own function-wide slot if a use escapes this block.
+    for i in 0..len(cast_dsts):
+        dst := cast_dsts[i]
+        src := ll_ssa_var(cast_srcs[i])
+        if map_has(cross_bb, dst):
+            map_put(cross_bb, src, 1)
+            ll_put_var_alias(m, dst, ll_ssa_lookup(m, cast_srcs[i]))
+
     # Assign block-local temp aliases (_ti0.._tiK, _tf0.._tfK) per BB
     mut max_ti := 0
     mut max_tf := 0
@@ -2646,7 +2682,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     while vi < len(all_vars):
         vn := all_vars[vi]
         vbb := all_var_bbs[vi]
-        if map_has(alloca_offs, vn):
+        if map_has(m.cur_var_map, vn):
             vi = vi + 1
             continue
         if map_has(cross_bb, vn):
