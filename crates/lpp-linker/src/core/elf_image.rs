@@ -291,7 +291,7 @@ pub(super) fn finish_elf_image(args: ElfImageContext<'_>) -> Result<(), LinkErro
         size: merged.bss_size as u64,
         link: 0,
         info: 0,
-        addralign: 16,
+        addralign: merged.bss_align.max(16) as u64,
         entsize: 0,
     });
     if has_tls {

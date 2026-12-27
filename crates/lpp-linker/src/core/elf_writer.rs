@@ -419,7 +419,8 @@ pub fn write_elf_with_options_t(
         merged.tls_align.max(1),
     );
     let data_filesz = tls_off_in_data + merged.tls.len();
-    let data_memsz = data_filesz + merged.tbss_size + merged.bss_size;
+    let bss_off_in_data = align_up(data_filesz + merged.tbss_size, merged.bss_align.max(1));
+    let data_memsz = bss_off_in_data + merged.bss_size;
 
     let tls_memsz = (merged.tls.len() + merged.tbss_size) as u64;
     let tls_align = merged.tls_align.max(1) as u64;
@@ -439,7 +440,7 @@ pub fn write_elf_with_options_t(
     let va_gotplt = data_va + gotplt_off_in_data as u64;
     let va_got = data_va + got_off_in_data as u64;
     let va_tls = data_va + tls_off_in_data as u64;
-    let va_bss = data_va + data_filesz as u64;
+    let va_bss = data_va + bss_off_in_data as u64;
 
     let sec_va = |class: SectionClass| -> u64 {
         match class {

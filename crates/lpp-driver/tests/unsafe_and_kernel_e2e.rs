@@ -257,7 +257,7 @@ fn bare_metal_x86_64_and_aarch64_kernels_compile_and_link_static_elf() {
 
     // Verify with readelf & objdump if present on Linux CI/host
     if let Ok(readelf) = Command::new("readelf")
-        .args(["-h", "-l"])
+        .args(["-h", "-l", "-S"])
         .arg(&kernel_elf)
         .output()
         && readelf.status.success()
@@ -271,6 +271,29 @@ fn bare_metal_x86_64_and_aarch64_kernels_compile_and_link_static_elf() {
             !text.contains("INTERP"),
             "freestanding kernel must have zero PT_INTERP dynamic loader:\n{text}"
         );
+        // Verify e_entry points at __lpp_mb2_entry trampoline (not raw 64-bit _start)
+        let entry_hex = text
+            .lines()
+            .find(|l| l.contains("Entry point address:"))
+            .and_then(|l| l.split_whitespace().last())
+            .expect("Entry point address line");
+        let entry_va = u64::from_str_radix(entry_hex.trim_start_matches("0x"), 16)
+            .expect("valid hex entry VA");
+        if let Ok(nm) = Command::new("nm").arg(&kernel_elf).output()
+            && nm.status.success()
+        {
+            let nm_text = String::from_utf8_lossy(&nm.stdout);
+            let mb2_entry_va = nm_text
+                .lines()
+                .find(|l| l.ends_with(" __lpp_mb2_entry"))
+                .and_then(|l| l.split_whitespace().next())
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .expect("__lpp_mb2_entry symbol in kernel ELF");
+            assert_eq!(
+                entry_va, mb2_entry_va,
+                "Multiboot2 x86_64 e_entry must point to __lpp_mb2_entry trampoline"
+            );
+        }
     }
     if let Ok(objdump) = Command::new("objdump")
         .args(["-d"])
@@ -333,4 +356,46 @@ unsafe def a64_kmain():
     let a64_bytes = std::fs::read(&a64_elf).unwrap();
     assert_eq!(&a64_bytes[0..4], b"\x7fELF");
     assert_eq!(u16::from_le_bytes([a64_bytes[18], a64_bytes[19]]), 183); // EM_AARCH64 = 183
+}
+
+#[test]
+fn link_freestanding_kernel_preserves_unresolved_symbol_names() {
+    use lpp_driver::{CompileError, link_freestanding_kernel};
+
+    let dir = workdir("freestanding_unresolved_diag");
+    let src = dir.join("missing_sym.lpp");
+    std::fs::write(
+        &src,
+        r#"
+extern "C":
+    def __lpp_nonexistent_kernel_sym()
+
+@export_name("_start")
+unsafe def kmain():
+    __lpp_nonexistent_kernel_sym()
+    while true:
+        cpu_hlt()
+"#,
+    )
+    .unwrap();
+    let mut opts = CompileOptions::for_backend(BackendChoice::Cranelift);
+    opts.target = lpp_driver::Target::X86_64None;
+    opts.multiboot2 = true;
+    let module = lpp_driver::compile_entry_with_options(
+        &src,
+        "missing_sym_kernel",
+        BackendChoice::Cranelift,
+        opts.clone(),
+    )
+    .expect("compile should succeed before static link");
+    let out = dir.join("missing_sym.elf");
+    let err = link_freestanding_kernel(&module, &opts, &out)
+        .expect_err("unresolved symbol must fail static freestanding link");
+    match err {
+        CompileError::Link(msg) => assert!(
+            msg.contains("__lpp_nonexistent_kernel_sym"),
+            "link error must name unresolved symbol, got: {msg}"
+        ),
+        other => panic!("expected CompileError::Link, got: {other:?}"),
+    }
 }

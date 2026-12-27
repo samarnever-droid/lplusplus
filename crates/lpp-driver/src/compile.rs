@@ -1257,10 +1257,17 @@ pub fn link_freestanding_kernel(
     inputs.push(kernel_obj.clone());
     inputs.push(arch_obj.clone());
 
+    let desired_entry = module.entry.clone().unwrap_or_else(|| "_start".to_string());
+    let entry = if options.multiboot2 && machine == Machine::X86_64 && desired_entry == "_start" {
+        "__lpp_mb2_entry".to_string()
+    } else {
+        desired_entry
+    };
+
     let link_opts = LinkOptions {
         format: Some(OutputFormat::Elf),
         machine: Some(machine),
-        entry: module.entry.clone().or_else(|| Some("_start".to_string())),
+        entry: Some(entry),
         image_base: Some(options.image_base.unwrap_or(default_base)),
         pie: false,
         dynamic: DynamicMode::Static,
@@ -1269,7 +1276,7 @@ pub fn link_freestanding_kernel(
 
     let result = lpp_linker::link_typed(&inputs, output, &link_opts)
         .map(|_| ())
-        .map_err(|err| CompileError::Link(err.message));
+        .map_err(|err| CompileError::Link(err.to_string()));
 
     let _ = std::fs::remove_file(&kernel_obj);
     let _ = std::fs::remove_file(&arch_obj);

@@ -1133,11 +1133,16 @@ fn bare_metal_x86_64_kernel_multiboot2_and_freestanding_arch() {
     let parsed = ReadFile::parse(&*bytes).unwrap();
     for expected in [
         "__lpp_multiboot2_header",
+        "__lpp_mb2_entry",
         "_start",
         "lpp_arch_cpu_cli",
         "lpp_arch_rdtsc",
         "lpp_arch_cpu_hlt",
         "lpp_panic_div_zero",
+        "memset",
+        "memcpy",
+        "memmove",
+        "memcmp",
         "kernel_stack",
     ] {
         assert!(
@@ -1145,6 +1150,78 @@ fn bare_metal_x86_64_kernel_multiboot2_and_freestanding_arch() {
             "missing bare-metal symbol '{expected}'"
         );
     }
+
+    // Verify .bss is 4KB-aligned even after small .data.boot contents (page tables require 4KB)
+    let bss = parsed.section_by_name(".bss").expect(".bss section");
+    assert_eq!(
+        bss.address() % 4096,
+        0,
+        ".bss VA 0x{:x} must be 4096-byte aligned for x86_64 page tables",
+        bss.address()
+    );
+    assert!(
+        bss.align() >= 4096,
+        ".bss sh_addralign {} must be >= 4096",
+        bss.align()
+    );
+
+    // Verify strong user `memset` overrides weak freestanding `memset` cleanly
+    let mut ov_obj = WriteObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let ov_text = ov_obj.section_id(StandardSection::Text);
+    let ov_off = ov_obj.append_section_data(ov_text, &[0x48, 0x89, 0xf8, 0xc3], 16);
+    add_sym(
+        &mut ov_obj,
+        b"memset",
+        SymbolSection::Section(ov_text),
+        ov_off,
+        4,
+        SymbolKind::Text,
+        SymbolScope::Linkage,
+        false,
+    );
+    let ov_start = ov_obj.append_section_data(ov_text, &[0xfa, 0xf4, 0xeb, 0xfd], 16);
+    add_sym(
+        &mut ov_obj,
+        b"_start",
+        SymbolSection::Section(ov_text),
+        ov_start,
+        4,
+        SymbolKind::Text,
+        SymbolScope::Linkage,
+        false,
+    );
+    let ov_path = td.write("override_memset.o", &ov_obj.write().unwrap());
+    let ov_out = td.out("kernel_override.elf");
+    let mb2_ov = td.write("mb2_ov.o", &multiboot2_header_object(Machine::X86_64));
+    let arch_ov = td.write("arch_ov.o", &freestanding_arch_object(Machine::X86_64));
+    let ov_opts = LinkOptions {
+        format: Some(OutputFormat::Elf),
+        machine: Some(Machine::X86_64),
+        entry: Some("__lpp_mb2_entry".into()),
+        image_base: Some(0x0010_0000),
+        pie: false,
+        dynamic: DynamicMode::Static,
+        ..Default::default()
+    };
+    link_typed(&[mb2_ov, ov_path, arch_ov], &ov_out, &ov_opts)
+        .expect("strong user memset must override weak freestanding memset");
+    let ov_bytes = std::fs::read(&ov_out).unwrap();
+    let ov_hdr = parse_elf_hdr(&ov_bytes);
+    let ov_parsed = ReadFile::parse(&*ov_bytes).unwrap();
+    let mb2_entry_sym = ov_parsed
+        .symbols()
+        .find(|s| s.name() == Ok("__lpp_mb2_entry"))
+        .expect("__lpp_mb2_entry symbol");
+    assert_eq!(
+        ov_hdr.e_entry,
+        mb2_entry_sym.address(),
+        "e_entry must point at __lpp_mb2_entry 32->64-bit trampoline"
+    );
+    let ov_memset = ov_parsed
+        .symbols()
+        .find(|s| s.name() == Ok("memset"))
+        .expect("memset symbol");
+    assert_eq!(ov_memset.size(), 4, "strong user memset must win over weak");
 }
 
 #[test]

@@ -27,6 +27,7 @@ struct Merged {
     rodata: Vec<u8>,
     data: Vec<u8>,
     bss_size: usize,
+    bss_align: usize,
     tls: Vec<u8>,
     tbss_size: usize,
     tls_align: usize,
@@ -63,6 +64,7 @@ fn merge_objects(objects: &[ObjectImage], opts: &LinkOptions) -> Result<Merged, 
     let mut rodata = Vec::new();
     let mut data = Vec::new();
     let mut bss_size = 0usize;
+    let mut bss_align = 1usize;
     let mut tls = Vec::new();
     let mut tbss_size = 0usize;
     let mut tls_align = 1usize;
@@ -100,6 +102,7 @@ fn merge_objects(objects: &[ObjectImage], opts: &LinkOptions) -> Result<Merged, 
         });
 
         tls_align = tls_align.max(obj.tls_align.max(1));
+        bss_align = bss_align.max(obj.bss_align.max(1));
 
         for &(start, len) in &obj.pdata_ranges {
             pdata_ranges.push((r + start, len));
@@ -193,6 +196,7 @@ fn merge_objects(objects: &[ObjectImage], opts: &LinkOptions) -> Result<Merged, 
         let mut off = bss_size;
         for c in commons.values() {
             let al = c.align.max(1).next_power_of_two() as usize;
+            bss_align = bss_align.max(al);
             off = align_up(off, al);
             syms.insert(
                 c.name.clone(),
@@ -216,6 +220,7 @@ fn merge_objects(objects: &[ObjectImage], opts: &LinkOptions) -> Result<Merged, 
         rodata,
         data,
         bss_size,
+        bss_align,
         tls,
         tbss_size,
         tls_align,
