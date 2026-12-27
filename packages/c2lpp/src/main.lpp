@@ -21,6 +21,8 @@ extern "C":
     def _exit(code: I32)
     def getpid() -> I32
     def remove(path: Str) -> I32
+    def mkdir(path: Str, mode: I32) -> I32
+    def rmdir(path: Str) -> I32
 
 def exec_argv(argv: List[Str]) -> Int:
     argc := len(argv)
@@ -228,6 +230,10 @@ def run_selftest() -> Int:
         print_str("FAIL: LLVM IR compound type split")
         return 1
 
+    if !ll_vector_type("%x = load <8 x i16>, ptr %p") || ll_vector_type("store i8 1, ptr %p ; <4 x i8>") || ll_vector_type("@s = constant [8 x i8] c\"<2 x i8>\"") || ll_vector_type("%t = type <{ [4 x i8], i32 }>"):
+        print_str("FAIL: LLVM vector type detection")
+        return 1
+
     # A loop-carried swap must read the old x before either phi overwrites it.
     mut edge_map := map_new()
     map_put(edge_map, "1:1", 0)
@@ -293,6 +299,37 @@ def run_bench() -> Int:
     print_str(str_concat("c2lpp checked 2M i64 write+read checksum=", int_to_str(acc)))
     print_str(str_concat("elapsed_ms=", int_to_str(t1 - t0)))
     return 0
+
+# The scalar emitter reports vectors before opening the output. Use the
+# matching LLVM toolchain only when necessary, and run the same preflight
+# on the result. Never emit partial scalar approximations of vector code.
+def translate_ir_module(path: Str, output: Str, safety: Bool, freestanding: Bool) -> Int:
+    rc := ll_translate_file_opts(path, output, safety, freestanding)
+    if rc != LL_NEEDS_SCALARIZATION:
+        return rc
+    mut tmp := env_get("TMPDIR")
+    if str_len(tmp) == 0:
+        tmp = "/tmp"
+    dir := tmp + "/c2lpp-" + int_to_str(getpid() as Int) + "-" + int_to_str(time_ns())
+    if mkdir(dir, 448 as I32) != (0 as I32):
+        print_str("FAIL: cannot create private temporary directory for LLVM scalarization")
+        return 1
+    scalar := dir + "/scalar.ll"
+    mut source := path
+    if !str_starts_with(path, "/"):
+        source = cwd() + "/" + path
+    cmd := ["opt", "-S", "-passes=scalarizer", "-scalarize-load-store", "-o", str_concat(scalar, ""), source]
+    mut result := 1
+    if exec_argv(cmd) == 0:
+        result = ll_translate_file_opts(scalar, output, safety, freestanding)
+        if result == LL_NEEDS_SCALARIZATION:
+            print_str("FAIL: LLVM IR still contains unsupported vectors after scalarization")
+            result = 1
+    else:
+        print_str("FAIL: vector IR requires compatible LLVM opt on PATH or scalar IR compiled with -fno-vectorize -fno-slp-vectorize")
+    remove(scalar)
+    rmdir(dir)
+    return result
 
 def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestanding: Bool, auto_deps: Bool, o0: Bool, extra_flags: List[Str], inc_dirs: List[Str]) -> Int:
     if file_exists(in_path) == 0:
@@ -365,7 +402,7 @@ def run_llvm_ir_translate(in_path: Str, out_path: Str, safety: Bool, freestandin
         final_ll = linked_ll
     if env_get("BENCHMARK") == "1":
         print_str("C2LPP_CLANG_NS: " + int_to_str(time_ns() - clang_started))
-    trc := ll_translate_file_opts(final_ll, out_path, safety, freestanding)
+    trc := translate_ir_module(final_ll, out_path, safety, freestanding)
     cleanup_paths(temp_lls)
     return trc
 
@@ -430,7 +467,7 @@ def main():
             if sa == "--freestanding":
                 freestanding = true
             si = si + 1
-        rc := ll_translate_file_opts(args_get(2), args_get(4), safety, freestanding)
+        rc := translate_ir_module(args_get(2), args_get(4), safety, freestanding)
         if rc != 0:
             exit(rc)
         return

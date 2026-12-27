@@ -8,6 +8,36 @@
 import ll_types
 import stream_ast
 
+const LL_NEEDS_SCALARIZATION = 2
+
+# Clang -O2 may introduce fixed vectors even into scalar C. Ignore packed
+# structs, vector-looking string data and comments. An unused intrinsic
+# declaration may remain after scalarization and requires no lowering.
+def ll_vector_type(line: Str) -> Bool:
+    if !str_contains(line, "<") || !str_contains(line, " x "):
+        return false
+    if str_starts_with(str_trim(line), "declare "):
+        return false
+    mut quoted := false
+    mut i := 0
+    n := str_len(line)
+    while i < n:
+        c := str_substr(line, i, 1)
+        if c == "\"":
+            quoted = !quoted
+        elif !quoted && c == ";":
+            break
+        elif !quoted && c == "<":
+            mut j := i + 1
+            while j < n && ll_is_digit(str_substr(line, j, 1)):
+                j = j + 1
+            if j > i + 1 && j + 3 <= n && str_substr(line, j, 3) == " x ":
+                return true
+            if i + 10 <= n && str_substr(line, i, 10) == "<vscale x ":
+                return true
+        i = i + 1
+    return false
+
 def ll_read_all_lines(path: Str) -> List[Str]:
     raw := read_file(path)
     if str_len(raw) == 0:
@@ -3428,6 +3458,8 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     mut i := 0
     while i < n_lines:
         ln := lines[i]
+        if ll_vector_type(ln):
+            return LL_NEEDS_SCALARIZATION
         if str_len(cur_def_fn) > 0:
             if str_trim(ln) == "}":
                 cur_def_fn = ""

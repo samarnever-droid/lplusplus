@@ -16,3 +16,15 @@ c2lpp header.h -o bindings.lpp
 c2lpp --selftest
 c2lpp --bench
 ```
+
+### Vectorized LLVM IR
+
+For vector instructions such as those introduced by Clang `-O2`, the CLI
+runs LLVM `opt -S -passes=scalarizer -scalarize-load-store` before translation.
+Install a matching LLVM `opt` on `PATH` for these inputs. Scalar IR does
+not require `opt`. The default C pipeline disables loop and SLP vectorization.
+
+The scalarizer writes to a private directory under `TMPDIR` (default `/tmp`).
+The CLI rejects remaining vector operations, including unsupported vector
+function signatures, before opening the output file. Safety checks apply
+to the resulting scalar IR.
