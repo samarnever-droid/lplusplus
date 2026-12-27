@@ -287,6 +287,48 @@ def run_selftest() -> Int:
         print_str("FAIL: pre-increment stride bound")
         return 1
 
+    # Verify scalarized horizontal vector reductions lower cleanly to scalar IR
+    # while leaving unrelated live insertelement definitions untouched.
+    vred_in := [
+        "define i64 @vred(i64 %a, i64 %b) {",
+        "  %v0 = insertelement <2 x i64> poison, i64 %a, i64 0",
+        "  %v1 = insertelement <2 x i64> %v0, i64 %b, i64 1",
+        "  %r = tail call i64 @llvm.vector.reduce.add.v2i64(<2 x i64> %v1)",
+        "  ret i64 %r",
+        "}"
+    ]
+    vred_out := ll_expand_vector_reductions_lines(vred_in)
+    vred_txt := str_join(vred_out, "\n")
+    if !str_contains(vred_txt, "%r = add i64 %a, %b") || ll_vector_type(vred_txt):
+        print_str("FAIL: vector reduce.add scalarization")
+        return 1
+    vred_live_in := [
+        "define <2 x i64> @vred_live(i64 %a, i64 %b) {",
+        "  %v0 = insertelement <2 x i64> poison, i64 %a, i64 0",
+        "  %v1 = insertelement <2 x i64> %v0, i64 %b, i64 1",
+        "  %r = tail call i64 @llvm.vector.reduce.or.v2i64(<2 x i64> %v1)",
+        "  ret <2 x i64> %v1",
+        "}"
+    ]
+    vred_live_txt := str_join(ll_expand_vector_reductions_lines(vred_live_in), "\n")
+    if !str_contains(vred_live_txt, "%r = or i64 %a, %b") || !str_contains(vred_live_txt, "insertelement <2 x i64> %v0"):
+        print_str("FAIL: vector reduce live insertelement retention")
+        return 1
+
+    # Verify freestanding prelude emits _safe_halt even with safety=false and
+    # skips shims defined by the translated module (e.g. lib/string.c memset).
+    mut st_defs := map_new()
+    map_put(st_defs, "@memset", 1)
+    st_tmp := "/tmp/c2lpp_selftest_prelude_" + int_to_str(getpid() as Int) + ".lpp"
+    st_fp := fopen(st_tmp, "w")
+    ll_emit_runtime_prelude_ex(st_fp, 64, false, false, true, st_defs)
+    fclose(st_fp)
+    st_txt := read_file(st_tmp)
+    remove(st_tmp)
+    if !str_contains(st_txt, "def _safe_halt():") || str_contains(st_txt, "def memset(") || !str_contains(st_txt, "def memcpy("):
+        print_str("FAIL: freestanding prelude _safe_halt / duplicate shim guard")
+        return 1
+
     print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Streaming LLVM-IR-to-L++ + Freestanding + L1 Bloom Safety)")
     return 0
 
@@ -325,6 +367,7 @@ def translate_ir_module(path: Str, output: Str, safety: Bool, freestanding: Bool
         print_str("FAIL: cannot create private temporary directory for LLVM scalarization")
         return 1
     scalar := dir + "/scalar.ll"
+    scalar_red := dir + "/scalar_red.ll"
     mut source := path
     if !str_starts_with(path, "/"):
         source = cwd() + "/" + path
@@ -333,8 +376,12 @@ def translate_ir_module(path: Str, output: Str, safety: Bool, freestanding: Bool
     if exec_argv(cmd) == 0:
         result = ll_translate_file_opts(scalar, output, safety, freestanding)
         if result == LL_NEEDS_SCALARIZATION:
-            print_str("FAIL: LLVM IR still contains unsupported vectors after scalarization")
-            result = 1
+            if ll_expand_vector_reductions(scalar, scalar_red):
+                result = ll_translate_file_opts(scalar_red, output, safety, freestanding)
+                remove(scalar_red)
+            if result == LL_NEEDS_SCALARIZATION:
+                print_str("FAIL: LLVM IR still contains unsupported vectors after scalarization")
+                result = 1
     else:
         print_str("FAIL: vector IR requires compatible LLVM opt on PATH or scalar IR compiled with -fno-vectorize -fno-slp-vectorize")
     remove(scalar)

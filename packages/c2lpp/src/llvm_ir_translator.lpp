@@ -38,6 +38,312 @@ def ll_vector_type(line: Str) -> Bool:
         i = i + 1
     return false
 
+def ll_is_ident_char(ch: Str) -> Bool:
+    if str_len(ch) == 0:
+        return false
+    c := ord(char_at(ch, 0))
+    if c >= 48 && c <= 57:
+        return true
+    if c >= 65 && c <= 90:
+        return true
+    if c >= 97 && c <= 122:
+        return true
+    return c == 95 || c == 46 || c == 36 || c == 45
+
+def ll_count_ssa_uses(lines: List[Str], start_idx: Int, end_idx: Int, uses: Map[Str, Int]):
+    mut li := start_idx
+    while li < end_idx:
+        ln := lines[li]
+        n := str_len(ln)
+        mut eq := -1
+        mut quoted := false
+        mut i := 0
+        while i < n:
+            c := str_substr(ln, i, 1)
+            if c == "\"":
+                quoted = !quoted
+            elif !quoted && c == ";":
+                break
+            elif !quoted && c == "=" && eq < 0:
+                eq = i
+                break
+            i = i + 1
+        mut pos := 0
+        if eq >= 0:
+            pos = eq + 1
+        quoted = false
+        while pos < n:
+            c := str_substr(ln, pos, 1)
+            if c == "\"":
+                quoted = !quoted
+                pos = pos + 1
+                continue
+            if !quoted && c == ";":
+                break
+            if !quoted && c == "%":
+                mut j := pos + 1
+                while j < n && ll_is_ident_char(str_substr(ln, j, 1)):
+                    j = j + 1
+                if j > pos + 1:
+                    tok := str_substr(ln, pos, j - pos)
+                    mut cur := 0
+                    if map_has(uses, tok):
+                        cur = map_get(uses, tok)
+                    map_put(uses, tok, cur + 1)
+                pos = j
+                continue
+            pos = pos + 1
+        li = li + 1
+
+def ll_parse_vec_ty(ty_in: Str) -> List[Str]:
+    ty := str_trim(ty_in)
+    if !str_starts_with(ty, "<") || !str_ends_with(ty, ">"):
+        return list_new()
+    xp := str_find(ty, " x ")
+    if xp <= 1:
+        return list_new()
+    ns := str_trim(str_substr(ty, 1, xp - 1))
+    et := str_trim(str_substr(ty, xp + 3, str_len(ty) - xp - 4))
+    if str_len(ns) == 0 || str_len(et) == 0:
+        return list_new()
+    mut i := 0
+    while i < str_len(ns):
+        if !ll_is_digit(str_substr(ns, i, 1)):
+            return list_new()
+        i = i + 1
+    mut r := list_new()
+    list_push(r, ns)
+    list_push(r, et)
+    return r
+
+def ll_reduce_op_supported(op: Str) -> Bool:
+    return op == "add" || op == "mul" || op == "and" || op == "or" || op == "xor" || op == "smin" || op == "smax" || op == "umin" || op == "umax"
+
+# After `opt -passes=scalarizer -scalarize-load-store`, clang -O2 loops with
+# horizontal reductions still leave an insertelement chain feeding
+# @llvm.vector.reduce.<op>.v<N><T>(<N x T>). Expand those reductions directly
+# to exact scalar LLVM instructions and drop insertelements only when every use
+# belongs to an expanded reduction chain.
+def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
+    mut out := list_new()
+    n := len(lines)
+    mut i := 0
+    while i < n:
+        ln := lines[i]
+        if !str_starts_with(ln, "define "):
+            list_push(out, ln)
+            i = i + 1
+            continue
+        list_push(out, ln)
+        i = i + 1
+        fn_start := i
+        while i < n && lines[i] != "}":
+            i = i + 1
+        fn_end := i
+
+        mut uses := map_new()
+        ll_count_ssa_uses(lines, fn_start, fn_end, uses)
+
+        # Track insertelement definitions in this function
+        mut def_line := map_new()
+        mut def_parent := map_new()
+        mut def_lanes := map_new()
+        mut def_n := map_new()
+        mut def_ety := map_new()
+        mut vec_vals := list_new()
+        mut parent_strs := list_new()
+        mut ety_strs := list_new()
+
+        mut li := fn_start
+        while li < fn_end:
+            tr := str_trim(lines[li])
+            eq := str_find(tr, " = insertelement <")
+            if eq > 0 && str_starts_with(tr, "%"):
+                lhs := str_trim(str_substr(tr, 0, eq))
+                rest := str_trim(str_substr(tr, eq + 17, str_len(tr) - eq - 17))
+                parts := ll_split_top_level(rest)
+                if len(parts) == 3:
+                    p0 := ll_split_type_and_val(parts[0])
+                    p1 := ll_split_type_and_val(parts[1])
+                    p2 := ll_split_type_and_val(parts[2])
+                    vt := ll_parse_vec_ty(p0[0])
+                    if len(vt) == 2 && p1[0] == vt[1] && str_starts_with(p2[0], "i"):
+                        cnt := str_to_int(vt[0])
+                        idx_s := p2[1]
+                        mut idx_ok := str_len(idx_s) > 0
+                        mut di := 0
+                        while di < str_len(idx_s):
+                            if !ll_is_digit(str_substr(idx_s, di, 1)):
+                                idx_ok = false
+                            di = di + 1
+                        if cnt >= 1 && cnt <= 64 && idx_ok:
+                            lane := str_to_int(idx_s)
+                            if lane >= 0 && lane < cnt:
+                                mut lanes := list_new()
+                                mut parent := ""
+                                mut ok := false
+                                if p0[1] == "poison" || p0[1] == "undef":
+                                    mut k := 0
+                                    while k < cnt:
+                                        list_push(lanes, "")
+                                        k = k + 1
+                                    ok = true
+                                elif p0[1] == "zeroinitializer":
+                                    mut k := 0
+                                    while k < cnt:
+                                        list_push(lanes, "0")
+                                        k = k + 1
+                                    ok = true
+                                elif map_has(def_lanes, p0[1]) && map_get(def_n, p0[1]) == cnt && ety_strs[map_get(def_ety, p0[1])] == vt[1]:
+                                    prev_id := map_get(def_lanes, p0[1])
+                                    prev := vec_vals[prev_id]
+                                    mut k := 0
+                                    while k < cnt:
+                                        list_push(lanes, prev[k])
+                                        k = k + 1
+                                    parent = p0[1]
+                                    ok = true
+                                if ok:
+                                    lanes[lane] = p1[1]
+                                    vid := len(vec_vals)
+                                    list_push(vec_vals, lanes)
+                                    pid := len(parent_strs)
+                                    list_push(parent_strs, parent)
+                                    eid := len(ety_strs)
+                                    list_push(ety_strs, vt[1])
+                                    map_put(def_line, lhs, li)
+                                    map_put(def_parent, lhs, pid)
+                                    map_put(def_lanes, lhs, vid)
+                                    map_put(def_n, lhs, cnt)
+                                    map_put(def_ety, lhs, eid)
+            li = li + 1
+
+        # Find expandable @llvm.vector.reduce.<op>.v<N><T> calls
+        mut repl_map := map_new()
+        mut repl_lists := list_new()
+        mut drop_uses := map_new()
+        mut drop_queue := list_new()
+
+        li = fn_start
+        while li < fn_end:
+            tr := str_trim(lines[li])
+            rp := str_find(tr, "@llvm.vector.reduce.")
+            if rp > 0 && str_starts_with(tr, "%") && str_contains(tr, " = ") && str_contains(tr, "call "):
+                eq := str_find(tr, " = ")
+                lhs := str_trim(str_substr(tr, 0, eq))
+                after_r := str_substr(tr, rp + 20, str_len(tr) - rp - 20)
+                lp := str_find(after_r, "(")
+                if lp > 0:
+                    name_part := str_substr(after_r, 0, lp)
+                    dot := str_find(name_part, ".v")
+                    if dot > 0:
+                        op := str_substr(name_part, 0, dot)
+                        cl := ll_find_matching(after_r, lp, "(", ")")
+                        if ll_reduce_op_supported(op) && cl > lp:
+                            arg_s := str_trim(str_substr(after_r, lp + 1, cl - lp - 1))
+                            av := ll_split_type_and_val(arg_s)
+                            vt := ll_parse_vec_ty(av[0])
+                            vname := av[1]
+                            if len(vt) == 2 && map_has(def_lanes, vname):
+                                cnt := str_to_int(vt[0])
+                                ety := vt[1]
+                                if map_get(def_n, vname) == cnt && ety_strs[map_get(def_ety, vname)] == ety && str_starts_with(ety, "i"):
+                                    vid := map_get(def_lanes, vname)
+                                    lanes := vec_vals[vid]
+                                    mut complete := true
+                                    mut k := 0
+                                    while k < cnt:
+                                        if str_len(lanes[k]) == 0:
+                                            complete = false
+                                        k = k + 1
+                                    if complete:
+                                        mut stmts := list_new()
+                                        if cnt == 1:
+                                            if op == "and":
+                                                list_push(stmts, "  " + lhs + " = and " + ety + " " + lanes[0] + ", -1")
+                                            elif op == "mul":
+                                                list_push(stmts, "  " + lhs + " = mul " + ety + " " + lanes[0] + ", 1")
+                                            elif op == "smin" || op == "smax" || op == "umin" || op == "umax":
+                                                list_push(stmts, "  " + lhs + " = call " + ety + " @llvm." + op + "." + ety + "(" + ety + " " + lanes[0] + ", " + ety + " " + lanes[0] + ")")
+                                            else:
+                                                list_push(stmts, "  " + lhs + " = " + op + " " + ety + " " + lanes[0] + ", 0")
+                                        else:
+                                            mut acc := lanes[0]
+                                            mut lane_i := 1
+                                            while lane_i < cnt:
+                                                mut dst := lhs
+                                                if lane_i < cnt - 1:
+                                                    dst = lhs + ".vr" + int_to_str(lane_i)
+                                                if op == "smin" || op == "smax" || op == "umin" || op == "umax":
+                                                    list_push(stmts, "  " + dst + " = call " + ety + " @llvm." + op + "." + ety + "(" + ety + " " + acc + ", " + ety + " " + lanes[lane_i] + ")")
+                                                else:
+                                                    list_push(stmts, "  " + dst + " = " + op + " " + ety + " " + acc + ", " + lanes[lane_i])
+                                                acc = dst
+                                                lane_i = lane_i + 1
+                                        rid := len(repl_lists)
+                                        list_push(repl_lists, stmts)
+                                        map_put(repl_map, int_to_str(li), rid)
+                                        mut du := 0
+                                        if map_has(drop_uses, vname):
+                                            du = map_get(drop_uses, vname)
+                                        map_put(drop_uses, vname, du + 1)
+                                        list_push(drop_queue, vname)
+            li = li + 1
+
+        # Propagate dead insertelement lines backwards only when total_uses == drop_uses
+        mut drop_lines := map_new()
+        mut qi := 0
+        while qi < len(drop_queue):
+            v := drop_queue[qi]
+            qi = qi + 1
+            if map_has(def_line, v) && map_has(uses, v) && map_has(drop_uses, v):
+                dl := map_get(def_line, v)
+                dl_k := int_to_str(dl)
+                if !map_has(drop_lines, dl_k) && map_get(uses, v) == map_get(drop_uses, v):
+                    map_put(drop_lines, dl_k, 1)
+                    par := parent_strs[map_get(def_parent, v)]
+                    if str_len(par) > 0:
+                        mut pdu := 0
+                        if map_has(drop_uses, par):
+                            pdu = map_get(drop_uses, par)
+                        map_put(drop_uses, par, pdu + 1)
+                        list_push(drop_queue, par)
+
+        li = fn_start
+        while li < fn_end:
+            lk := int_to_str(li)
+            if map_has(repl_map, lk):
+                stmts := repl_lists[map_get(repl_map, lk)]
+                mut si := 0
+                while si < len(stmts):
+                    list_push(out, stmts[si])
+                    si = si + 1
+            elif !map_has(drop_lines, lk):
+                list_push(out, lines[li])
+            li = li + 1
+
+        if i < n:
+            list_push(out, lines[i])
+            i = i + 1
+    return out
+
+def ll_expand_vector_reductions(in_path: Str, out_path: Str) -> Bool:
+    lines := ll_read_all_lines(in_path)
+    if len(lines) == 0:
+        return false
+    rewritten := ll_expand_vector_reductions_lines(lines)
+    fp := fopen(out_path, "w")
+    unsafe:
+        if ptr_is_null(fp as Ptr[U8]):
+            return false
+    mut i := 0
+    while i < len(rewritten):
+        fputs(rewritten[i], fp)
+        fputs("\n", fp)
+        i = i + 1
+    fclose(fp)
+    return true
+
 def ll_read_all_lines(path: Str) -> List[Str]:
     raw := read_file(path)
     if str_len(raw) == 0:
@@ -2912,6 +3218,11 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                 list_push(layout, "        return 0.0\n")
     for line in layout:
         fputs(line, fp)
+    if (ret_lpp == "Int" || ret_lpp == "Float") && (len(layout) == 0 || !str_starts_with(layout[len(layout) - 1], "        return ")):
+        if ret_lpp == "Int":
+            fputs("        return 0\n", fp)
+        else:
+            fputs("        return 0.0\n", fp)
     fputs("\n", fp)
     return analysis_ns
 
@@ -3651,7 +3962,7 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 if !str_starts_with(sym, "@llvm."):
                     if !map_has(m.extern_defined, sym):
                         map_put(m.extern_defined, sym, 1)
-                        if !freestanding && !is_prelude_alloc && !is_prelude_fn:
+                        if !is_prelude_alloc && !is_prelude_fn:
                             list_push(m.extern_names, str_concat(sym, ""))
                             list_push(m.extern_sigs, info[2])
                         if info[3] == "1":
@@ -3767,10 +4078,10 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             return 1
 
     # Emit runtime prelude
-    ll_emit_runtime_prelude(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding)
+    ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding, def_fn_defined)
 
-    # Emit external libc/POSIX declarations
-    if !freestanding && len(m.extern_names) > 0:
+    # Emit external declarations (C/POSIX on hosted targets, cross-TU symbols on freestanding)
+    if len(m.extern_names) > 0:
         fputs("extern \"C\":\n", fp)
         mut ei := 0
         while ei < len(m.extern_names):
