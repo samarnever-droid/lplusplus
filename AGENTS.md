@@ -32,7 +32,6 @@ This project is indexed by GitNexus as **lplusplus** (21104 symbols, 74797 relat
   - **LLVM Backend (`--backend llvm -O0`..`-O3`)**: Full-parity Clang-based backend supporting managed structs/enums/lists/tuples, ARC cycle collection, stack `Frame` lowering, kernel primitives, SIMD, and DWARF `-g`.
   - **WebAssembly Backend (`--backend wasm` / `--target wasm32-wasip1`, experimental)**: Compiles directly to validated `.wasm` modules with WASI filesystem preopen support.
 - **Native Linker & Tooling**: Built-in PE/COFF (Windows), ELF / static bare-metal ELF (Linux/kernels), and Mach-O (macOS) linker (`lpp-link`), plus `lpp debug`, `lpp fmt`, `lpp repl`, `lpp test`, `lpp-lsp`, and Keel (`lpp/keel migrate`).
-- **First-Class Desktop WebViews**: Native in-process embedded windowing (Microsoft Edge WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux) for desktop applications in pure L++.
 
 ---
 
@@ -352,14 +351,6 @@ def main():
 - `random() -> Int`
 - `random_range(lo: Int, hi: Int) -> Int`
 
-### 4.5. Native Desktop WebView Windowing (SamarBook / GUI Architecture)
-- `webview_window_create(title: Str, width: Int, height: Int, flags: Int) -> Int`
-- `webview_navigate(handle: Int, url_or_path: Str)`
-- `webview_set_html(handle: Int, html_content: Str)`
-- `webview_run(handle: Int)` — Runs native OS event loop until window closes.
-- `webview_terminate(handle: Int)`
-- `webview_destroy(handle: Int)`
-
 ---
 
 ## 5. Building an App in L++ (Project Blueprint)
@@ -373,9 +364,6 @@ my-app/
 │   ├── main.lpp           # Main entry point (def main())
 │   ├── app.lpp            # Business logic / services
 │   └── models.lpp         # Data structures & structs
-├── ui/                    # (Optional) HTML/JS/React/TanStack assets for WebView apps
-│   ├── index.html
-│   └── assets/
 └── tests/
     └── test_main.lpp      # Unit tests
 ```
@@ -397,29 +385,6 @@ lpp-json = "1.2.0"
 lpp-math = "0.4.0"
 ```
 
-### 5.3. Native WebView Desktop Application Template
-```lpp
-# src/main.lpp
-def main():
-    print_str("Starting L++ Desktop Application...")
-    
-    # 1. Create in-process native OS WebView window (WebView2 / WKWebView / WebKitGTK)
-    wv := webview_window_create("My L++ Application", 1280, 800, 0)
-    if wv < 0:
-        print_str("Error: Failed to initialize native window")
-        return
-
-    # 2. Load bundled UI or URL
-    webview_navigate(wv, "ui/index.html")
-
-    # 3. Enter native event loop
-    webview_run(wv)
-    
-    # 4. Clean up on exit
-    webview_destroy(wv)
-    print_str("Application closed cleanly.")
-```
-
 ---
 
 ## 6. Rules for AI Generating L++ Code
@@ -428,4 +393,3 @@ def main():
 3. **Strings are strongly-typed `Str`**: Use `print_str(msg)` to print strings and `print(n)` to print integers.
 4. **Always use exact L++ types**: `Int`, `Float`, `Str`, `Bool`, `Char`, `Void`, `List[T]`, `Map[K, V]`, `Set[T]`, `Deque[T]`, `(T1, T2)` (up to 16 elements), `Ptr[T]`, `RawPtr`.
 5. **No raw memory pointers or manual freeing needed in safe code**: L++ lowers `Frame` POD values onto the stack, omits destructors on POD `Owned` values, and manages heap cycles with ARC and runtime trial-deletion cycle collection across Cranelift and LLVM native paths. Use explicit `unsafe` blocks only for kernel/MMIO/`Ptr[T]` code.
-6. **For desktop GUIs**: Use the built-in `webview_*` API to deliver in-process native windowing with zero runtime dependencies.
