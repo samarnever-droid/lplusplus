@@ -228,6 +228,30 @@ def run_selftest() -> Int:
         print_str("FAIL: LLVM IR compound type split")
         return 1
 
+    # A loop-carried swap must read the old x before either phi overwrites it.
+    mut edge_map := map_new()
+    map_put(edge_map, "1:1", 0)
+    moves := [["x = y", "y = x", "z = z"]]
+    mut copies := list_new()
+    ll_emit_edge_phis(1, 1, edge_map, moves, "", copies)
+    if str_join(copies, "") != "_phi1_1 := x\nx = y\ny = _phi1_1\n":
+        print_str("FAIL: LLVM parallel phi copies")
+        return 1
+
+    # A conditional latch must fall through to its return only on exit.
+    mut succ := [[1], [1, 2], list_new()]
+    mut preds := [list_new(), [0, 1], [1]]
+    dom := ll_compute_idom(3, preds, succ, 0)
+    flow := LLFlow([["x = 1\n"], ["y = x + 1\n"], ["return y\n"]], ["", "y < 4", ""], list_new(), succ, edge_map, moves, list_new(), list_new(), 16)
+    mut lines := list_new()
+    if !ll_plan_regions(flow, preds, dom) || !ll_region(flow, 0, 3, -1, -1, false, "", lines):
+        print_str("FAIL: LLVM loop layout")
+        return 1
+    loop_text := str_join(lines, "")
+    if !str_contains(loop_text, "while true:\n    y = x + 1\n    if y < 4:\n") || !str_ends_with(loop_text, "        continue\n    break\nreturn y\n"):
+        print_str("FAIL: LLVM loop edges")
+        return 1
+
     print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Streaming LLVM-IR-to-L++ + Freestanding + L1 Bloom Safety)")
     return 0
 
