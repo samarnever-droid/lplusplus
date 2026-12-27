@@ -1,42 +1,60 @@
-//! Hash map runtime — a Rust re-implementation of `runtime/lpp_map.c` with an
-//! identical ABI.
+//! Hash map runtime — a high-performance Rust implementation of the L++ map
+//! ABI using a split 1-byte control-tag array + compact 16-byte `(key, val)`
+//! slot array.
 //!
-//! Open-addressing, linear-probing hash map supporting `Int` and `Str` keys and
-//! `Int`/`Float`/ARC-object values. The map object itself is ARC-allocated (so
-//! it participates in the same ownership discipline as lists and strings) and
-//! carries a destructor that frees the entry table and releases any managed
-//! values. Behaviour — hash functions, load factor, growth policy, tombstone
-//! reuse, probe order — mirrors the C reference byte for byte so programs
-//! observe the same iteration/þlookup semantics.
-//!
-//! Key encoding: an `Int` key is stored directly; a `Str` key stores the raw
-//! pointer (`i64`) to the NUL-terminated payload and is compared with `strcmp`.
-//! The `is_str_key` flag distinguishes the two so an integer key and a string
-//! key that happen to share a bit pattern never collide.
+//! Layout benefits:
+//! - Control tags (`1 B/slot`) stay L1/L2 cache-resident during linear probing,
+//!   carrying a 6-bit hash fingerprint (`h2`) plus the `is_str_key` bit so 63/64
+//!   probe mismatches skip touching the 16-byte `(key, val)` slot completely.
+//! - Only the compact `ctrl` byte array is zero-allocated (`calloc(cap, 1)`);
+//!   the 16-byte `slots` array uses `malloc` and avoids 24x memory zeroing on
+//!   growth.
+//! - Dedicated integer-key fast paths avoid string-key branches and use a
+//!   1-cycle Fibonacci hash mix.
 
-use libc::{c_char, c_void, calloc, free, memcpy, strcmp, strlen};
+use libc::{c_char, c_void, calloc, free, malloc, memcpy, memset, strcmp, strlen};
 
 use crate::arc::{lpp_arc_alloc, lpp_arc_alloc_with_destructor, lpp_arc_release, lpp_arc_retain};
 use crate::list::{lpp_list_new, lpp_list_new_arc, lpp_list_push, lpp_list_push_arc};
 use crate::panic::runtime_panic;
 
-const OCCUPIED_EMPTY: i32 = 0;
-const OCCUPIED_LIVE: i32 = 1;
-const OCCUPIED_TOMB: i32 = 2;
+const CTRL_EMPTY: u8 = 0x00;
+const CTRL_TOMB: u8 = 0x01;
+const CTRL_LIVE_BIT: u8 = 0x80;
+const CTRL_STR_BIT: u8 = 0x40;
+const CTRL_H2_MASK: u8 = 0x3F;
+
+#[inline(always)]
+fn ctrl_is_live(c: u8) -> bool {
+    (c & CTRL_LIVE_BIT) != 0
+}
+
+#[inline(always)]
+fn ctrl_is_str(c: u8) -> bool {
+    (c & CTRL_STR_BIT) != 0
+}
+
+#[inline(always)]
+fn ctrl_tag_int(hash: u64) -> u8 {
+    CTRL_LIVE_BIT | (((hash >> 58) as u8) & CTRL_H2_MASK)
+}
+
+#[inline(always)]
+fn ctrl_tag_str(hash: u64) -> u8 {
+    CTRL_LIVE_BIT | CTRL_STR_BIT | (((hash >> 58) as u8) & CTRL_H2_MASK)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct LppMapEntry {
+struct LppMapSlot {
     key: i64,
     val: i64,
-    is_str_key: i32,
-    /// 0 = empty, 1 = occupied, 2 = deleted (tombstone).
-    occupied: i32,
 }
 
 #[repr(C)]
 struct LppMap {
-    entries: *mut LppMapEntry,
+    ctrl: *mut u8,
+    slots: *mut LppMapSlot,
     cap: i64,
     len: i64,
     /// Number of non-empty slots (live + tombstone) so load factor checks stay O(1).
@@ -46,6 +64,7 @@ struct LppMap {
     arc_values: i32,
 }
 
+#[inline(always)]
 fn hash_str(s: *const c_char) -> u64 {
     if s.is_null() {
         return 0;
@@ -62,57 +81,56 @@ fn hash_str(s: *const c_char) -> u64 {
     hash
 }
 
+#[inline(always)]
 fn hash_int(key: i64) -> u64 {
-    let mut k = key as u64;
-    k = (!k).wrapping_add(k << 21);
-    k ^= k >> 24;
-    k = k.wrapping_add(k << 3).wrapping_add(k << 8);
-    k ^= k >> 14;
-    k = k.wrapping_add(k << 2).wrapping_add(k << 4);
-    k ^= k >> 28;
-    k = k.wrapping_add(k << 31);
-    k
+    let h = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 32)
 }
 
-unsafe fn entry_at(m: &LppMap, idx: i64) -> *mut LppMapEntry {
-    unsafe { m.entries.add(idx as usize) }
+unsafe fn alloc_table(cap: i64) -> (*mut u8, *mut LppMapSlot) {
+    let n = cap.max(0) as libc::size_t;
+    let ctrl = unsafe { calloc(n, 1) }.cast::<u8>();
+    if ctrl.is_null() {
+        runtime_panic("out of memory while allocating map ctrl table");
+    }
+    let slots = unsafe { malloc(n * std::mem::size_of::<LppMapSlot>()) }.cast::<LppMapSlot>();
+    if slots.is_null() {
+        unsafe { free(ctrl.cast::<c_void>()) };
+        runtime_panic("out of memory while allocating map slots");
+    }
+    (ctrl, slots)
 }
 
-/// ARC destructor for a map payload: release managed values, then free the
-/// entry table.
+/// ARC destructor for a map payload: release managed values, then free tables.
 unsafe extern "C" fn map_destroy(payload: *mut c_void) {
     if payload.is_null() {
         return;
     }
     let m = unsafe { &mut *(payload as *mut LppMap) };
-    if !m.entries.is_null() {
-        for i in 0..m.cap {
-            let e = unsafe { &*entry_at(m, i) };
-            if e.occupied == OCCUPIED_LIVE {
-                if e.is_str_key != 0 {
-                    unsafe { lpp_arc_release(e.key as *mut c_void) };
+    if !m.ctrl.is_null() && !m.slots.is_null() {
+        let cap = m.cap as usize;
+        for i in 0..cap {
+            let c = unsafe { *m.ctrl.add(i) };
+            if ctrl_is_live(c) {
+                let s = unsafe { &*m.slots.add(i) };
+                if ctrl_is_str(c) {
+                    unsafe { lpp_arc_release(s.key as *mut c_void) };
                 }
                 if m.arc_values != 0 {
-                    unsafe { lpp_arc_release(e.val as *mut c_void) };
+                    unsafe { lpp_arc_release(s.val as *mut c_void) };
                 }
             }
         }
-        unsafe { free(m.entries.cast::<c_void>()) };
+        unsafe {
+            free(m.ctrl.cast::<c_void>());
+            free(m.slots.cast::<c_void>());
+        }
     }
-    m.entries = std::ptr::null_mut();
+    m.ctrl = std::ptr::null_mut();
+    m.slots = std::ptr::null_mut();
     m.cap = 0;
     m.len = 0;
     m.used_slots = 0;
-}
-
-unsafe fn alloc_entries(cap: i64) -> *mut LppMapEntry {
-    let ptr = unsafe {
-        calloc(
-            cap.max(0) as libc::size_t,
-            std::mem::size_of::<LppMapEntry>() as libc::size_t,
-        )
-    };
-    ptr.cast::<LppMapEntry>()
 }
 
 unsafe fn new_with_mode(arc_values: i32) -> *mut c_void {
@@ -127,10 +145,9 @@ unsafe fn new_with_mode(arc_values: i32) -> *mut c_void {
     m.len = 0;
     m.used_slots = 0;
     m.arc_values = arc_values;
-    m.entries = unsafe { alloc_entries(m.cap) };
-    if m.entries.is_null() {
-        runtime_panic("out of memory while allocating map");
-    }
+    let (ctrl, slots) = unsafe { alloc_table(m.cap) };
+    m.ctrl = ctrl;
+    m.slots = slots;
     payload
 }
 
@@ -154,52 +171,50 @@ pub unsafe extern "C" fn lpp_map_new_arc() -> *mut c_void {
     unsafe { new_with_mode(1) }
 }
 
+#[cold]
+#[inline(never)]
 unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
-    let old_cap = m.cap;
-    let old_entries = m.entries;
+    let old_cap = m.cap as usize;
+    let old_ctrl = m.ctrl;
+    let old_slots = m.slots;
 
+    let (new_ctrl, new_slots) = unsafe { alloc_table(new_cap) };
     m.cap = new_cap;
-    m.entries = unsafe { alloc_entries(m.cap) };
-    if m.entries.is_null() {
-        runtime_panic("out of memory while rehashing map");
-    }
+    m.ctrl = new_ctrl;
+    m.slots = new_slots;
     m.len = 0;
     m.used_slots = 0;
 
-    let mask = m.cap - 1;
+    let mask = (new_cap - 1) as usize;
     for i in 0..old_cap {
-        let src = unsafe { &*old_entries.add(i as usize) };
-        if src.occupied == OCCUPIED_LIVE {
-            let key = src.key;
-            let val = src.val;
-            let is_str = src.is_str_key;
-            let h = if is_str != 0 {
-                hash_str(key as *const c_char)
+        let c = unsafe { *old_ctrl.add(i) };
+        if ctrl_is_live(c) {
+            let src = unsafe { *old_slots.add(i) };
+            let h = if ctrl_is_str(c) {
+                hash_str(src.key as *const c_char)
             } else {
-                hash_int(key)
+                hash_int(src.key)
             };
-            let mut idx = (h as i64) & mask;
-            while unsafe { &*entry_at(m, idx) }.occupied == OCCUPIED_LIVE {
+            let mut idx = (h as usize) & mask;
+            while unsafe { *new_ctrl.add(idx) } != CTRL_EMPTY {
                 idx = (idx + 1) & mask;
             }
-            let dst = unsafe { &mut *entry_at(m, idx) };
-            dst.key = key;
-            dst.val = val;
-            dst.is_str_key = is_str;
-            dst.occupied = OCCUPIED_LIVE;
+            unsafe {
+                *new_ctrl.add(idx) = c;
+                *new_slots.add(idx) = src;
+            }
             m.len += 1;
             m.used_slots += 1;
         }
     }
-    unsafe { free(old_entries.cast::<c_void>()) };
+    unsafe {
+        free(old_ctrl.cast::<c_void>());
+        free(old_slots.cast::<c_void>());
+    }
 }
 
-unsafe fn put_internal(m: *mut LppMap, key: i64, val: i64, is_str: i32) {
-    if m.is_null() {
-        return;
-    }
-    let m = unsafe { &mut *m };
-
+#[inline(always)]
+unsafe fn maybe_rehash(m: &mut LppMap) {
     if m.used_slots * 10 >= m.cap * 7 {
         let new_cap = if m.len * 100 < m.cap * 35 {
             m.cap
@@ -209,74 +224,67 @@ unsafe fn put_internal(m: *mut LppMap, key: i64, val: i64, is_str: i32) {
         let new_cap = if new_cap < 16 { 16 } else { new_cap };
         unsafe { rehash(m, new_cap) };
     }
-
-    let mask = m.cap - 1;
-    let h = if is_str != 0 {
-        hash_str(key as *const c_char)
-    } else {
-        hash_int(key)
-    };
-    let mut idx = (h as i64) & mask;
-    let mut first_tombstone: i64 = -1;
-
-    loop {
-        let e = unsafe { &mut *entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
-        }
-        if e.occupied == OCCUPIED_LIVE && e.is_str_key == is_str {
-            let matched = if is_str != 0 {
-                unsafe { strcmp(e.key as *const c_char, key as *const c_char) == 0 }
-            } else {
-                e.key == key
-            };
-            if matched {
-                if m.arc_values != 0 {
-                    unsafe {
-                        lpp_arc_retain(val as *mut c_void);
-                        lpp_arc_release(e.val as *mut c_void);
-                    }
-                }
-                e.val = val;
-                return;
-            }
-        }
-        if e.occupied == OCCUPIED_TOMB && first_tombstone == -1 {
-            first_tombstone = idx;
-        }
-        idx = (idx + 1) & mask;
-    }
-
-    let reused_tombstone = first_tombstone != -1;
-    if reused_tombstone {
-        idx = first_tombstone;
-    }
-
-    if is_str != 0 {
-        unsafe { lpp_arc_retain(key as *mut c_void) };
-    }
-    if m.arc_values != 0 {
-        unsafe { lpp_arc_retain(val as *mut c_void) };
-    }
-    let e = unsafe { &mut *entry_at(m, idx) };
-    e.key = key;
-    e.val = val;
-    e.is_str_key = is_str;
-    e.occupied = OCCUPIED_LIVE;
-    m.len += 1;
-    if !reused_tombstone {
-        m.used_slots += 1;
-    }
 }
 
 /// `map_put(m, int_key, int_val)`.
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map, key, or value pointer must be a valid L++ runtime object matching the map's key/value kind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_put(map: *mut c_void, key: i64, val: i64) {
-    unsafe { put_internal(map as *mut LppMap, key, val, 0) };
+    if map.is_null() {
+        return;
+    }
+    let m = unsafe { &mut *(map as *mut LppMap) };
+    unsafe { maybe_rehash(m) };
+
+    let mask = (m.cap - 1) as usize;
+    let h = hash_int(key);
+    let tag = ctrl_tag_int(h);
+    let mut idx = (h as usize) & mask;
+    let mut first_tomb: usize = usize::MAX;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
+
+    loop {
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            break;
+        }
+        if c == tag {
+            let s = unsafe { &mut *slots.add(idx) };
+            if s.key == key {
+                if m.arc_values != 0 {
+                    unsafe {
+                        lpp_arc_retain(val as *mut c_void);
+                        lpp_arc_release(s.val as *mut c_void);
+                    }
+                }
+                s.val = val;
+                return;
+            }
+        } else if c == CTRL_TOMB && first_tomb == usize::MAX {
+            first_tomb = idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    let reused = first_tomb != usize::MAX;
+    if reused {
+        idx = first_tomb;
+    }
+    if m.arc_values != 0 {
+        unsafe { lpp_arc_retain(val as *mut c_void) };
+    }
+    unsafe {
+        *ctrl.add(idx) = tag;
+        *slots.add(idx) = LppMapSlot { key, val };
+    }
+    m.len += 1;
+    if !reused {
+        m.used_slots += 1;
+    }
 }
 
 /// `map_put(m, str_key, int_val)`.
@@ -286,11 +294,71 @@ pub unsafe extern "C" fn lpp_map_put(map: *mut c_void, key: i64, val: i64) {
 /// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_put_str(map: *mut c_void, key: *const c_char, val: i64) {
-    unsafe { put_internal(map as *mut LppMap, key as i64, val, 1) };
+    if map.is_null() {
+        return;
+    }
+    let m = unsafe { &mut *(map as *mut LppMap) };
+    unsafe { maybe_rehash(m) };
+
+    let mask = (m.cap - 1) as usize;
+    let h = hash_str(key);
+    let tag = ctrl_tag_str(h);
+    let mut idx = (h as usize) & mask;
+    let mut first_tomb: usize = usize::MAX;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
+
+    loop {
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            break;
+        }
+        if c == tag {
+            let s = unsafe { &mut *slots.add(idx) };
+            if unsafe { strcmp(s.key as *const c_char, key) == 0 } {
+                if m.arc_values != 0 {
+                    unsafe {
+                        lpp_arc_retain(val as *mut c_void);
+                        lpp_arc_release(s.val as *mut c_void);
+                    }
+                }
+                s.val = val;
+                return;
+            }
+        } else if c == CTRL_TOMB && first_tomb == usize::MAX {
+            first_tomb = idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    let reused = first_tomb != usize::MAX;
+    if reused {
+        idx = first_tomb;
+    }
+    unsafe { lpp_arc_retain(key as *mut c_void) };
+    if m.arc_values != 0 {
+        unsafe { lpp_arc_retain(val as *mut c_void) };
+    }
+    unsafe {
+        *ctrl.add(idx) = tag;
+        *slots.add(idx) = LppMapSlot {
+            key: key as i64,
+            val,
+        };
+    }
+    m.len += 1;
+    if !reused {
+        m.used_slots += 1;
+    }
 }
 
-/// Shared lookup body for integer keys. Returns the stored value or `0`.
-unsafe fn get_int(map: *mut c_void, key: i64) -> i64 {
+/// `map_get(m, int_key)` → value or `0`.
+///
+/// # Safety
+///
+/// Any non-null map pointer must be a valid L++ runtime map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpp_map_get(map: *mut c_void, key: i64) -> i64 {
     if map.is_null() {
         return 0;
     }
@@ -298,26 +366,38 @@ unsafe fn get_int(map: *mut c_void, key: i64) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mask = m.cap - 1;
-    let mut idx = (hash_int(key) as i64) & mask;
+    let mask = (m.cap - 1) as usize;
+    let h = hash_int(key);
+    let tag = ctrl_tag_int(h);
+    let mut idx = (h as usize) & mask;
     let start = idx;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
     loop {
-        let e = unsafe { &*entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            return 0;
         }
-        if e.occupied == OCCUPIED_LIVE && e.is_str_key == 0 && e.key == key {
-            return e.val;
+        if c == tag {
+            let s = unsafe { &*slots.add(idx) };
+            if s.key == key {
+                return s.val;
+            }
         }
         idx = (idx + 1) & mask;
         if idx == start {
-            break;
+            return 0;
         }
     }
-    0
 }
 
-unsafe fn get_str(map: *mut c_void, key: *const c_char) -> i64 {
+/// `map_get(m, str_key)` → value or `0`.
+///
+/// # Safety
+///
+/// Any non-null map or key pointer must be a valid L++ runtime object (or NUL-terminated C string).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lpp_map_get_str(map: *mut c_void, key: *const c_char) -> i64 {
     if map.is_null() || key.is_null() {
         return 0;
     }
@@ -325,53 +405,36 @@ unsafe fn get_str(map: *mut c_void, key: *const c_char) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mask = m.cap - 1;
-    let mut idx = (hash_str(key) as i64) & mask;
+    let mask = (m.cap - 1) as usize;
+    let h = hash_str(key);
+    let tag = ctrl_tag_str(h);
+    let mut idx = (h as usize) & mask;
     let start = idx;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
     loop {
-        let e = unsafe { &*entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            return 0;
         }
-        if e.occupied == OCCUPIED_LIVE
-            && e.is_str_key == 1
-            && unsafe { strcmp(e.key as *const c_char, key) == 0 }
-        {
-            return e.val;
+        if c == tag {
+            let s = unsafe { &*slots.add(idx) };
+            if unsafe { strcmp(s.key as *const c_char, key) == 0 } {
+                return s.val;
+            }
         }
         idx = (idx + 1) & mask;
         if idx == start {
-            break;
+            return 0;
         }
     }
-    0
-}
-
-/// `map_get(m, int_key)` → value or `0`.
-///
-/// # Safety
-///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lpp_map_get(map: *mut c_void, key: i64) -> i64 {
-    unsafe { get_int(map, key) }
-}
-
-/// `map_get(m, str_key)` → value or `0`.
-///
-/// # Safety
-///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lpp_map_get_str(map: *mut c_void, key: *const c_char) -> i64 {
-    unsafe { get_str(map, key) }
 }
 
 /// `map_has(m, int_key)` → `1`/`0`.
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_has(map: *mut c_void, key: i64) -> i64 {
     if map.is_null() {
@@ -381,30 +444,33 @@ pub unsafe extern "C" fn lpp_map_has(map: *mut c_void, key: i64) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mask = m.cap - 1;
-    let mut idx = (hash_int(key) as i64) & mask;
+    let mask = (m.cap - 1) as usize;
+    let h = hash_int(key);
+    let tag = ctrl_tag_int(h);
+    let mut idx = (h as usize) & mask;
     let start = idx;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
     loop {
-        let e = unsafe { &*entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            return 0;
         }
-        if e.occupied == OCCUPIED_LIVE && e.is_str_key == 0 && e.key == key {
+        if c == tag && unsafe { (*slots.add(idx)).key == key } {
             return 1;
         }
         idx = (idx + 1) & mask;
         if idx == start {
-            break;
+            return 0;
         }
     }
-    0
 }
 
 /// `map_has(m, str_key)` → `1`/`0`.
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map or key pointer must be a valid L++ runtime object (or NUL-terminated C string).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_has_str(map: *mut c_void, key: *const c_char) -> i64 {
     if map.is_null() || key.is_null() {
@@ -414,33 +480,33 @@ pub unsafe extern "C" fn lpp_map_has_str(map: *mut c_void, key: *const c_char) -
     if m.len == 0 {
         return 0;
     }
-    let mask = m.cap - 1;
-    let mut idx = (hash_str(key) as i64) & mask;
+    let mask = (m.cap - 1) as usize;
+    let h = hash_str(key);
+    let tag = ctrl_tag_str(h);
+    let mut idx = (h as usize) & mask;
     let start = idx;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
     loop {
-        let e = unsafe { &*entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            return 0;
         }
-        if e.occupied == OCCUPIED_LIVE
-            && e.is_str_key == 1
-            && unsafe { strcmp(e.key as *const c_char, key) == 0 }
-        {
+        if c == tag && unsafe { strcmp((*slots.add(idx)).key as *const c_char, key) == 0 } {
             return 1;
         }
         idx = (idx + 1) & mask;
         if idx == start {
-            break;
+            return 0;
         }
     }
-    0
 }
 
 /// `map_len(m)`.
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_len(map: *mut c_void) -> i64 {
     if map.is_null() {
@@ -453,7 +519,7 @@ pub unsafe extern "C" fn lpp_map_len(map: *mut c_void) -> i64 {
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
     if map.is_null() {
@@ -463,25 +529,32 @@ pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
     if m.len == 0 {
         return;
     }
-    let mask = m.cap - 1;
-    let mut idx = (hash_int(key) as i64) & mask;
+    let mask = (m.cap - 1) as usize;
+    let h = hash_int(key);
+    let tag = ctrl_tag_int(h);
+    let mut idx = (h as usize) & mask;
     let start = idx;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
     loop {
-        let e = unsafe { &mut *entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
-        }
-        if e.occupied == OCCUPIED_LIVE && e.is_str_key == 0 && e.key == key {
-            if m.arc_values != 0 {
-                unsafe { lpp_arc_release(e.val as *mut c_void) };
-            }
-            e.occupied = OCCUPIED_TOMB;
-            m.len -= 1;
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
             return;
+        }
+        if c == tag {
+            let s = unsafe { &*slots.add(idx) };
+            if s.key == key {
+                if m.arc_values != 0 {
+                    unsafe { lpp_arc_release(s.val as *mut c_void) };
+                }
+                unsafe { *ctrl.add(idx) = CTRL_TOMB };
+                m.len -= 1;
+                return;
+            }
         }
         idx = (idx + 1) & mask;
         if idx == start {
-            break;
+            return;
         }
     }
 }
@@ -490,7 +563,7 @@ pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map or key pointer must be a valid L++ runtime object (or NUL-terminated C string).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_remove_str(map: *mut c_void, key: *const c_char) {
     if map.is_null() || key.is_null() {
@@ -500,29 +573,33 @@ pub unsafe extern "C" fn lpp_map_remove_str(map: *mut c_void, key: *const c_char
     if m.len == 0 {
         return;
     }
-    let mask = m.cap - 1;
-    let mut idx = (hash_str(key) as i64) & mask;
+    let mask = (m.cap - 1) as usize;
+    let h = hash_str(key);
+    let tag = ctrl_tag_str(h);
+    let mut idx = (h as usize) & mask;
     let start = idx;
+    let ctrl = m.ctrl;
+    let slots = m.slots;
     loop {
-        let e = unsafe { &mut *entry_at(m, idx) };
-        if e.occupied == OCCUPIED_EMPTY {
-            break;
-        }
-        if e.occupied == OCCUPIED_LIVE
-            && e.is_str_key == 1
-            && unsafe { strcmp(e.key as *const c_char, key) == 0 }
-        {
-            unsafe { lpp_arc_release(e.key as *mut c_void) };
-            if m.arc_values != 0 {
-                unsafe { lpp_arc_release(e.val as *mut c_void) };
-            }
-            e.occupied = OCCUPIED_TOMB;
-            m.len -= 1;
+        let c = unsafe { *ctrl.add(idx) };
+        if c == CTRL_EMPTY {
             return;
+        }
+        if c == tag {
+            let s = unsafe { &*slots.add(idx) };
+            if unsafe { strcmp(s.key as *const c_char, key) == 0 } {
+                unsafe { lpp_arc_release(s.key as *mut c_void) };
+                if m.arc_values != 0 {
+                    unsafe { lpp_arc_release(s.val as *mut c_void) };
+                }
+                unsafe { *ctrl.add(idx) = CTRL_TOMB };
+                m.len -= 1;
+                return;
+            }
         }
         idx = (idx + 1) & mask;
         if idx == start {
-            break;
+            return;
         }
     }
 }
@@ -531,7 +608,7 @@ pub unsafe extern "C" fn lpp_map_remove_str(map: *mut c_void, key: *const c_char
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_put_float(map: *mut c_void, key: i64, val: f64) {
     unsafe { lpp_map_put(map, key, val.to_bits() as i64) };
@@ -541,7 +618,7 @@ pub unsafe extern "C" fn lpp_map_put_float(map: *mut c_void, key: i64, val: f64)
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_get_float(map: *mut c_void, key: i64) -> f64 {
     f64::from_bits(unsafe { lpp_map_get(map, key) } as u64)
@@ -551,7 +628,7 @@ pub unsafe extern "C" fn lpp_map_get_float(map: *mut c_void, key: i64) -> f64 {
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map or key pointer must be a valid L++ runtime object (or NUL-terminated C string).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_put_str_float(map: *mut c_void, key: *const c_char, val: f64) {
     unsafe { lpp_map_put_str(map, key, val.to_bits() as i64) };
@@ -561,7 +638,7 @@ pub unsafe extern "C" fn lpp_map_put_str_float(map: *mut c_void, key: *const c_c
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map or key pointer must be a valid L++ runtime object (or NUL-terminated C string).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_get_str_float(map: *mut c_void, key: *const c_char) -> f64 {
     f64::from_bits(unsafe { lpp_map_get_str(map, key) } as u64)
@@ -572,7 +649,7 @@ pub unsafe extern "C" fn lpp_map_get_str_float(map: *mut c_void, key: *const c_c
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_keys(map: *mut c_void) -> *mut c_void {
     if map.is_null() {
@@ -582,10 +659,11 @@ pub unsafe extern "C" fn lpp_map_keys(map: *mut c_void) -> *mut c_void {
     if m.len == 0 {
         return unsafe { lpp_list_new() };
     }
+    let cap = m.cap as usize;
     let mut has_str_key = false;
-    for i in 0..m.cap {
-        let e = unsafe { &*entry_at(m, i) };
-        if e.occupied == OCCUPIED_LIVE && e.is_str_key != 0 {
+    for i in 0..cap {
+        let c = unsafe { *m.ctrl.add(i) };
+        if ctrl_is_live(c) && ctrl_is_str(c) {
             has_str_key = true;
             break;
         }
@@ -595,25 +673,26 @@ pub unsafe extern "C" fn lpp_map_keys(map: *mut c_void) -> *mut c_void {
     } else {
         unsafe { lpp_list_new() }
     };
-    for i in 0..m.cap {
-        let e = unsafe { &*entry_at(m, i) };
-        if e.occupied != OCCUPIED_LIVE {
+    for i in 0..cap {
+        let c = unsafe { *m.ctrl.add(i) };
+        if !ctrl_is_live(c) {
             continue;
         }
-        if e.is_str_key != 0 {
-            let s = e.key as *const c_char;
-            let len = if s.is_null() {
+        let s = unsafe { &*m.slots.add(i) };
+        if ctrl_is_str(c) {
+            let cs = s.key as *const c_char;
+            let len = if cs.is_null() {
                 0
             } else {
-                unsafe { strlen(s) as i64 }
+                unsafe { strlen(cs) as i64 }
             };
             let copy = unsafe { lpp_arc_alloc(len + 1) } as *mut c_char;
             if !copy.is_null() {
-                if !s.is_null() && len > 0 {
+                if !cs.is_null() && len > 0 {
                     unsafe {
                         memcpy(
                             copy.cast::<c_void>(),
-                            s.cast::<c_void>(),
+                            cs.cast::<c_void>(),
                             len as libc::size_t,
                         );
                     }
@@ -622,7 +701,7 @@ pub unsafe extern "C" fn lpp_map_keys(map: *mut c_void) -> *mut c_void {
             }
             unsafe { crate::list::push_owned(lst, copy.cast::<c_void>()) };
         } else {
-            unsafe { lpp_list_push(lst, e.key) };
+            unsafe { lpp_list_push(lst, s.key) };
         }
     }
     lst
@@ -632,7 +711,7 @@ pub unsafe extern "C" fn lpp_map_keys(map: *mut c_void) -> *mut c_void {
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_values(map: *mut c_void) -> *mut c_void {
     if map.is_null() {
@@ -647,52 +726,50 @@ pub unsafe extern "C" fn lpp_map_values(map: *mut c_void) -> *mut c_void {
     } else {
         unsafe { lpp_list_new() }
     };
-    for i in 0..m.cap {
-        let e = unsafe { &*entry_at(m, i) };
-        if e.occupied != OCCUPIED_LIVE {
+    let cap = m.cap as usize;
+    for i in 0..cap {
+        let c = unsafe { *m.ctrl.add(i) };
+        if !ctrl_is_live(c) {
             continue;
         }
+        let s = unsafe { &*m.slots.add(i) };
         if m.arc_values != 0 {
-            unsafe { lpp_list_push_arc(lst, e.val as *mut c_void) };
+            unsafe { lpp_list_push_arc(lst, s.val as *mut c_void) };
         } else {
-            unsafe { lpp_list_push(lst, e.val) };
+            unsafe { lpp_list_push(lst, s.val) };
         }
     }
     lst
 }
 
-/// `map_clear(m)` — release managed values and zero the table.
+/// `map_clear(m)` — release managed values and reset the control table.
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_clear(map: *mut c_void) {
     if map.is_null() {
         return;
     }
     let m = unsafe { &mut *(map as *mut LppMap) };
-    if m.entries.is_null() {
+    if m.ctrl.is_null() || m.slots.is_null() {
         return;
     }
-    if m.arc_values != 0 {
-        for i in 0..m.cap {
-            let e = unsafe { &*entry_at(m, i) };
-            if e.occupied == OCCUPIED_LIVE {
-                unsafe { lpp_arc_release(e.val as *mut c_void) };
+    let cap = m.cap as usize;
+    for i in 0..cap {
+        let c = unsafe { *m.ctrl.add(i) };
+        if ctrl_is_live(c) {
+            let s = unsafe { &*m.slots.add(i) };
+            if ctrl_is_str(c) {
+                unsafe { lpp_arc_release(s.key as *mut c_void) };
+            }
+            if m.arc_values != 0 {
+                unsafe { lpp_arc_release(s.val as *mut c_void) };
             }
         }
     }
-    for i in 0..m.cap {
-        let e = unsafe { &mut *entry_at(m, i) };
-        if e.occupied == OCCUPIED_LIVE && e.is_str_key != 0 {
-            unsafe { lpp_arc_release(e.key as *mut c_void) };
-        }
-        e.key = 0;
-        e.val = 0;
-        e.is_str_key = 0;
-        e.occupied = OCCUPIED_EMPTY;
-    }
+    unsafe { memset(m.ctrl.cast::<c_void>(), 0, cap) };
     m.len = 0;
     m.used_slots = 0;
 }
@@ -701,7 +778,7 @@ pub unsafe extern "C" fn lpp_map_clear(map: *mut c_void) {
 ///
 /// # Safety
 ///
-/// Any non-null map, key, or value pointer must be a valid L++ runtime object (or NUL-terminated C string where applicable) matching the map's key/value kind.
+/// Any non-null map pointer must be a valid L++ runtime map.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_map_capacity(map: *mut c_void) -> i64 {
     if map.is_null() {

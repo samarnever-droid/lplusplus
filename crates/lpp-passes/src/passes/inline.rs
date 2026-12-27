@@ -18,8 +18,10 @@ use lpp_types::{PrimitiveType, TypeId, TypeInterner, TypeKind};
 
 use crate::{MirPass, PassContext, PassFailure};
 
-const MAX_INLINE_BLOCKS: usize = 8;
-const MAX_INLINE_INSTRUCTIONS: usize = 32;
+const MAX_INLINE_BLOCKS: usize = 24;
+const MAX_INLINE_INSTRUCTIONS: usize = 96;
+const MAX_EXPLICIT_INLINE_BLOCKS: usize = 48;
+const MAX_EXPLICIT_INLINE_INSTRUCTIONS: usize = 192;
 const MAX_CALLER_BLOCKS: usize = 256;
 
 const IN_PLACE_PRESERVED: &[MirInvariant] = &[
@@ -38,18 +40,31 @@ const IN_PLACE_PRESERVED: &[MirInvariant] = &[
 #[derive(Debug, Clone, Default)]
 pub struct InlinePass {
     hot_callees: Option<BTreeSet<MirFunctionId>>,
+    explicit_only: bool,
 }
 
 impl InlinePass {
     #[must_use]
     pub fn whole_program() -> Self {
-        Self { hot_callees: None }
+        Self {
+            hot_callees: None,
+            explicit_only: false,
+        }
+    }
+
+    #[must_use]
+    pub fn explicit_inline_only() -> Self {
+        Self {
+            hot_callees: None,
+            explicit_only: true,
+        }
     }
 
     #[must_use]
     pub fn profile_guided(hot_callees: BTreeSet<MirFunctionId>) -> Self {
         Self {
             hot_callees: Some(hot_callees),
+            explicit_only: false,
         }
     }
 }
@@ -124,10 +139,11 @@ impl MirPass for InlinePass {
                     };
 
                     if caller_id == callee_id
-                        || self
-                            .hot_callees
-                            .as_ref()
-                            .is_some_and(|hot| !hot.contains(&callee_id))
+                        || (self.explicit_only && !program.function_attrs(callee_id).is_inline)
+                        || self.hot_callees.as_ref().is_some_and(|hot| {
+                            !hot.contains(&callee_id)
+                                && !program.function_attrs(callee_id).is_inline
+                        })
                     {
                         continue;
                     }
@@ -377,7 +393,17 @@ fn is_eligible_callee(
     }
 
     let blocks = program.function_blocks(callee);
-    if blocks.is_empty() || blocks.len() > MAX_INLINE_BLOCKS {
+    let max_blocks = if attrs.is_inline {
+        MAX_EXPLICIT_INLINE_BLOCKS
+    } else {
+        MAX_INLINE_BLOCKS
+    };
+    let max_insts = if attrs.is_inline {
+        MAX_EXPLICIT_INLINE_INSTRUCTIONS
+    } else {
+        MAX_INLINE_INSTRUCTIONS
+    };
+    if blocks.is_empty() || blocks.len() > max_blocks {
         return false;
     }
 
@@ -390,7 +416,7 @@ fn is_eligible_callee(
         };
         let insts = program.block_instructions(block);
         inst_count += insts.len();
-        if inst_count > MAX_INLINE_INSTRUCTIONS {
+        if inst_count > max_insts {
             return false;
         }
         for &inst_id in insts {

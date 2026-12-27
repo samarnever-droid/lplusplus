@@ -64,10 +64,12 @@ pub fn run_optimization_with_profile(
 ) -> Result<PassManagerOutcome, PassManagerError> {
     let inline = if enable_lto {
         Some(InlinePass::whole_program())
-    } else if hot_callees.is_empty() {
-        None
-    } else {
+    } else if !hot_callees.is_empty() {
         Some(InlinePass::profile_guided(hot_callees))
+    } else if level != OptimizationLevel::O0 {
+        Some(InlinePass::explicit_inline_only())
+    } else {
+        None
     };
     run_optimization_internal(program, types, level, inline)
 }
