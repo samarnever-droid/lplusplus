@@ -244,8 +244,11 @@ impl<'m> Lowering<'m> {
             if self.stack_locals.contains_key(&(inst.mir_id, local)) {
                 continue;
             }
-            if is_managed(inst.types, descriptor.ty) {
-                let variable = *inst.local_vars.get(&local).expect("local variable");
+            // Lowering allocates slots only for parameters and locals mentioned
+            // in reachable instructions. Eliminated definitions own nothing.
+            if is_managed(inst.types, descriptor.ty)
+                && let Some(&variable) = inst.local_vars.get(&local)
+            {
                 let value = builder.use_var(variable);
                 self.arc_release(builder, value);
             }

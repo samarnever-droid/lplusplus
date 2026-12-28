@@ -94,6 +94,7 @@ impl MirPass for InlinePass {
                 program.function_blocks(caller).iter().copied().collect()
             };
 
+            let mut inlined_closure = false;
             let mut safety_iters = 0usize;
             while let Some(block_id) = worklist.pop_front() {
                 safety_iters += 1;
@@ -159,6 +160,7 @@ impl MirPass for InlinePass {
                         continue;
                     }
 
+                    inlined_closure |= matches!(callee, Operand::Copy(_));
                     if let Some(next_block) = inline_call_site(
                         program,
                         caller_id,
@@ -186,9 +188,91 @@ impl MirPass for InlinePass {
                 }
                 let _ = mutated_block;
             }
+            if inlined_closure {
+                remove_unused_closures(program, context.types, caller_id).map_err(|_| {
+                    PassFailure {
+                        message: "MIR storage exhausted removing unused closures",
+                    }
+                })?;
+            }
         }
         Ok(())
     }
+}
+
+// After devirtualization the capsule and copies of it can have no remaining
+// consumer. Follow only single-definition aliases. A return, argument, capture,
+// store, or any other real use keeps the entire chain feeding it alive.
+fn remove_unused_closures(
+    program: &mut MirProgram,
+    types: &TypeInterner,
+    caller: MirFunctionId,
+) -> Result<(), lpp_mir::StorageExhausted> {
+    let facts = analyze_function_locals(program, caller);
+    if facts.make_closure.is_empty() {
+        return Ok(());
+    }
+    let mut dead = BTreeSet::new();
+    for &local in facts.make_closure.keys().chain(facts.copy_alias.keys()) {
+        if !matches!(
+            types.kind(program.local(local).unwrap().ty),
+            TypeKind::Function { .. }
+        ) {
+            continue;
+        }
+        if let Some((id, captures)) = resolve_unique_closure(&facts, local)
+            && program
+                .function(id)
+                .is_some_and(|f| f.kind == MirFunctionKind::Closure)
+            && captures.iter().all(|op| match op {
+                Operand::Copy(src) => is_scalar(types, program.local(*src).unwrap().ty),
+                Operand::Constant(c) => is_scalar_constant(*c),
+                Operand::Function(_) => false,
+            })
+        {
+            dead.insert(local);
+        }
+    }
+    let blocks = program
+        .function_blocks(program.function(caller).unwrap())
+        .to_vec();
+    let mut used = Vec::new();
+    for &block in &blocks {
+        let block = program.block(block).unwrap();
+        for &id in program.block_instructions(block) {
+            let kind = program.instruction(id).unwrap().kind;
+            if matches!(kind, InstructionKind::Assign { target, .. } if dead.contains(&target)) {
+                continue;
+            }
+            used.extend(lpp_mir::instruction_operands(program, kind));
+        }
+        used.extend(lpp_mir::terminator_operands(block.terminator));
+    }
+    while let Some(op) = used.pop() {
+        if let Operand::Copy(local) = op
+            && dead.remove(&local)
+            && let Some(&src) = facts.copy_alias.get(&local)
+        {
+            used.push(Operand::Copy(src));
+        }
+    }
+    if !dead.is_empty() {
+        for block in blocks {
+            let ids = program.block_instructions(program.block(block).unwrap());
+            let kept: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    !matches!(program.instruction(id).unwrap().kind,
+                    InstructionKind::Assign {target, ..} if dead.contains(&target))
+                })
+                .collect();
+            if kept.len() != ids.len() {
+                program.set_block_instructions(block, &kept)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct FunctionLocalFacts {

@@ -12,7 +12,7 @@ use crate::{
 mod definite;
 mod types;
 
-pub use definite::DefiniteInitializationLimits;
+pub use definite::{DefiniteInitializationLimits, instruction_operands, terminator_operands};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MirInvariant {

@@ -33,6 +33,6 @@ pub use snapshot::mir_snapshot;
 pub use storage::{ListRange, StorageExhausted};
 pub use verify::{
     CORE_MIR_INVARIANTS, DefiniteInitializationLimits, DefiniteInitializationResource, MirEntity,
-    MirInvariant, MirVerificationError, MirVerificationErrorKind, verify_mir,
-    verify_mir_with_limits,
+    MirInvariant, MirVerificationError, MirVerificationErrorKind, instruction_operands,
+    terminator_operands, verify_mir, verify_mir_with_limits,
 };

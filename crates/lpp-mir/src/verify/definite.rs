@@ -268,7 +268,8 @@ fn report_uninitialized_reads(
     }
 }
 
-fn instruction_operands(program: &MirProgram, instruction: InstructionKind) -> Vec<Operand> {
+/// All reads in a verified MIR instruction, including place roots and indices.
+pub fn instruction_operands(program: &MirProgram, instruction: InstructionKind) -> Vec<Operand> {
     match instruction {
         InstructionKind::Assign { value, .. } => rvalue_operands(program, value),
         InstructionKind::Store { place, value } => {
@@ -332,7 +333,8 @@ fn place_operands(program: &MirProgram, place: MirPlaceId) -> Vec<Operand> {
     operands
 }
 
-fn terminator_operands(terminator: Terminator) -> Vec<Operand> {
+/// Operands read by a block terminator.
+pub fn terminator_operands(terminator: Terminator) -> Vec<Operand> {
     match terminator {
         Terminator::Branch { condition, .. } => vec![condition],
         Terminator::SwitchEnum { subject, .. } => vec![subject],

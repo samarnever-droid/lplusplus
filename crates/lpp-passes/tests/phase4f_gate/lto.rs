@@ -148,3 +148,37 @@ def main() -> Int:
     let after = run_legacy(&optimized, &types, entry);
     assert_eq!(after.value, before.value);
 }
+
+#[test]
+fn inlined_closure_allocation_requires_a_remaining_use() {
+    for (tail, expected) in [
+        ("return y", 42),
+        ("fs := [f]\n    g := fs[0]\n    return g(y)", 44),
+    ] {
+        let source = format!(
+            "def main() -> Int:\n    offset := 2\n    f := fn(x: Int) -> Int: x + offset\n    y := f(40)\n    {tail}\n"
+        );
+        let (mut program, types) = executable(&source);
+        let entry = entry_function(&program);
+        run_optimization_with_lto(&mut program, &types, OptimizationLevel::O3, true).unwrap();
+        assert!(verify_mir(&program, &types).is_empty());
+        let allocated = program
+            .function_blocks(program.function(entry).unwrap())
+            .iter()
+            .flat_map(|&block| program.block_instructions(program.block(block).unwrap()))
+            .any(|&id| {
+                matches!(
+                    program.instruction(id).unwrap().kind,
+                    InstructionKind::Assign {
+                        value: Rvalue::MakeClosure { .. },
+                        ..
+                    }
+                )
+            });
+        assert_eq!(allocated, expected == 44);
+        assert_eq!(
+            run_legacy(&program, &types, entry).value,
+            ExecutionValue::Int(expected)
+        );
+    }
+}
