@@ -468,6 +468,7 @@ unsafe fn collect_round() -> usize {
         let (destructor, base) = unsafe { destructor_and_allocation_base(ptr) };
         let base = base as usize;
         deregister(ptr);
+        crate::arc::revoke_weak(ptr);
         unsafe {
             // Exclusive trial deletion is the only writer of this generation.
             let generation = (*generation_cell(ptr)).load(Ordering::Relaxed);

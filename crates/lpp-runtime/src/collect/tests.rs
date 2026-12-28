@@ -214,8 +214,11 @@ fn mark_and_collect_tolerate_null_and_foreign_pointers() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         lpp_arc_mark_collectible(std::ptr::null_mut(), Some(test_trace));
-        let mut buf = [0u8; 64];
-        lpp_arc_mark_collectible(buf.as_mut_ptr().cast::<c_void>(), Some(test_trace));
+        // Keep the invalid magic probe within the aligned foreign allocation.
+        let mut buf = [0u64; 10];
+        let p = buf.as_mut_ptr().byte_add(crate::layout::ARC_HEADER_SIZE);
+        lpp_arc_mark_collectible(p.cast(), Some(test_trace));
+        assert_eq!(buf, [0; 10]);
         lpp_arc_collect_cycles();
         lpp_trace_visit(std::ptr::null_mut(), std::ptr::null_mut());
     }

@@ -391,6 +391,7 @@ unsafe fn drop_arc(ptr: *mut c_void) {
     if flags & ARC_FLAG_COLLECTIBLE != 0 {
         crate::collect::deregister(ptr);
     }
+    revoke_weak(ptr);
     let (destructor, base) = unsafe { destructor_and_allocation_base(ptr) };
     unsafe {
         // Only the final owner can invalidate the generation. Weak readers
@@ -446,6 +447,74 @@ pub unsafe extern "C" fn lpp_arc_release_local(ptr: *mut c_void) {
     unsafe { release_arc(ptr, Ordering::Relaxed) };
 }
 
+mod weak {
+    use libc::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    // Lookup must never probe a freed header. Only addresses handed out by
+    // lpp_weak_generation are registered. Serialization is per shard, and
+    // the lock is never held across a callback or a destructor.
+    struct Shard {
+        active: AtomicBool,
+        addresses: Mutex<Vec<usize>>,
+    }
+
+    static IN_USE: AtomicBool = AtomicBool::new(false);
+
+    fn shard(ptr: *const c_void) -> &'static Shard {
+        static SHARDS: [Shard; 1024] = [const {
+            Shard {
+                active: AtomicBool::new(false),
+                addresses: Mutex::new(Vec::new()),
+            }
+        }; 1024];
+        &SHARDS[((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize]
+    }
+
+    pub(super) fn register(ptr: *mut c_void) {
+        if !IN_USE.load(Ordering::Acquire) {
+            IN_USE.store(true, Ordering::Release);
+        }
+        let shard = shard(ptr);
+        let mut addresses = shard.addresses.lock().unwrap_or_else(|e| e.into_inner());
+        if !addresses.contains(&(ptr as usize)) {
+            addresses.push(ptr as usize);
+            shard.active.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn guard(ptr: *mut c_void) -> Option<MutexGuard<'static, Vec<usize>>> {
+        let addresses = shard(ptr)
+            .addresses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        addresses.contains(&(ptr as usize)).then_some(addresses)
+    }
+
+    // Registration requires an owner, so publication precedes the final
+    // release. Avoid the lock when no handle could refer to this object.
+    #[inline(always)]
+    pub(crate) fn revoke(ptr: *mut c_void) {
+        if IN_USE.load(Ordering::Acquire) {
+            remove(ptr);
+        }
+    }
+
+    #[inline(never)]
+    fn remove(ptr: *mut c_void) {
+        let shard = shard(ptr);
+        if shard.active.load(Ordering::Acquire) {
+            let mut addresses = shard.addresses.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = addresses.iter().position(|&addr| addr == ptr as usize) {
+                addresses.swap_remove(index);
+                shard.active.store(!addresses.is_empty(), Ordering::Release);
+            }
+        }
+    }
+}
+pub(crate) use weak::revoke as revoke_weak;
+
 /// The current generation of a live object (for weak handles). Immortal
 /// objects report the sentinel itself; invalid pointers report 0.
 ///
@@ -457,24 +526,29 @@ pub unsafe extern "C" fn lpp_weak_generation(ptr: *mut c_void) -> i64 {
     if !is_valid_arc_ptr(ptr) {
         return 0;
     }
+    weak::register(ptr);
     if is_immortal(ptr) {
         return ARC_IMMORTAL as i64;
     }
     i64::from(unsafe { (*generation_cell(ptr)).load(Ordering::Acquire) })
 }
 
-/// Dereference a weak handle: the pointer if the target is still the same
-/// live object, else 0.
+/// Resolve a handle issued by `lpp_weak_generation`, or return zero for
+/// an expired, invalid or unset handle.
 ///
 /// # Safety
 ///
-/// Caller must uphold the L++ ARC ABI; any non-null pointer must refer to a live ARC payload allocated by this runtime (or an immortal sentinel) and any destructor callback must be valid for the payload.
+/// A successful lookup is a borrow. The caller must keep the source
+/// alive while using the result, as required by the L++ slice ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_weak_get(raw: i64, expected_generation: i64) -> i64 {
     let ptr = raw as *mut c_void;
     if raw == 0 || expected_generation == 0 {
         return 0;
     }
+    let Some(_guard) = weak::guard(ptr) else {
+        return 0;
+    };
     if !is_valid_arc_ptr(ptr) {
         return 0;
     }
@@ -759,13 +833,15 @@ mod tests {
             assert_eq!(lpp_weak_get(0, 1), 0);
             assert_eq!(lpp_weak_get(1, 0), 0);
 
-            // A stack buffer is 8-aligned but has no header: must be rejected.
-            let mut buf = [0u8; 64];
-            let p = buf.as_mut_ptr().cast::<c_void>();
+            // Supply an aligned foreign payload with readable prefix bytes,
+            // but no ARC magic. The header probe must stay inside the buffer.
+            let mut buf = [0u64; 10];
+            let p = buf.as_mut_ptr().byte_add(ARC_HEADER_SIZE).cast::<c_void>();
             lpp_arc_retain(p);
             lpp_arc_release(p);
             assert_eq!(DTOR_COUNT.load(Ordering::Relaxed), 0);
             assert_eq!(lpp_weak_generation(p), 0);
+            assert_eq!(buf, [0; 10]);
         }
     }
 
