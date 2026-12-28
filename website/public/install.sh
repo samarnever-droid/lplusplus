@@ -40,6 +40,16 @@ printf '%s\n' "========================================================"
 
 mkdir -p "$BIN_DIR" "$LIB_DIR"
 
+install_binary() {
+    src="$1"
+    dst="$2"
+    tmp="${dst}.tmp.$$"
+    rm -f "$tmp"
+    cp "$src" "$tmp"
+    chmod +x "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -118,11 +128,13 @@ install_release() {
     [ -d "$root/lib" ] && [ ! -L "$root/lib" ] || return 1
     [ -f "$root/bin/lpp" ] && [ ! -L "$root/bin/lpp" ] && [ -x "$root/bin/lpp" ] || return 1
     [ -f "$root/bin/lpp-link" ] && [ ! -L "$root/bin/lpp-link" ] && [ -x "$root/bin/lpp-link" ] || return 1
-    printf '%s\n' "[2/3] Installing verified compiler, linker, package manager, and packaged runtimes..."
-    cp "$root/bin/lpp" "$BIN_DIR/lpp"
-    cp "$root/bin/lpp-link" "$BIN_DIR/lpp-link"
+    printf '%s\n' "[2/3] Installing verified compiler, linker, Keel package manager, and packaged runtimes..."
+    install_binary "$root/bin/lpp" "$BIN_DIR/lpp"
+    install_binary "$root/bin/lpp-link" "$BIN_DIR/lpp-link"
     if [ -f "$root/bin/keel" ] && [ ! -L "$root/bin/keel" ] && [ -x "$root/bin/keel" ]; then
-        cp "$root/bin/keel" "$BIN_DIR/keel"
+        install_binary "$root/bin/keel" "$BIN_DIR/keel"
+    else
+        printf '%s\n' "WARNING: release archive does not contain keel binary." >&2
     fi
     cp -r "$root/lib/"* "$LIB_DIR/"
     if [ -d "$root/pm" ]; then rm -rf "$INSTALL_DIR/pm"; cp -r "$root/pm" "$INSTALL_DIR/pm"; fi
@@ -137,17 +149,38 @@ install_source() {
         printf '%s\n' "Rust/Cargo is required for source installation. Use the release installer path or install Rust." >&2
         exit 1
     }
-    printf '%s\n' "[1/3] Building L++ compiler, linker, and Keel package manager from source..."
-    (cd "$PROJECT_DIR" && cargo build --release --locked --features all-arch --bin lpp --bin lpp-link && cargo build --release --locked -p keel --bin keel)
-    printf '%s\n' "[2/3] Packaging local compiler, Keel, and runtime objects..."
-    cp "$PROJECT_DIR/target/release/lpp" "$BIN_DIR/lpp"
-    cp "$PROJECT_DIR/target/release/lpp-link" "$BIN_DIR/lpp-link"
-    cp "$PROJECT_DIR/target/release/keel" "$BIN_DIR/keel"
+    printf '%s\n' "[1/3] Building L++ compiler, linker, Keel, and Rust runtime from source..."
+    (cd "$PROJECT_DIR" && cargo build --release --locked --features all-arch -p lpp -p keel -p lpp-runtime)
+
+    build_dir=${CARGO_TARGET_DIR:-target}
+    case "$build_dir" in
+        /*) ;;
+        *) build_dir="$PROJECT_DIR/$build_dir" ;;
+    esac
+    case "$(uname -s)" in
+        Linux) runtime=liblpp_runtime.so ;;
+        Darwin) runtime=liblpp_runtime.dylib ;;
+        *) printf '%s\n' "ERROR: no packaged Rust runtime for this host." >&2; exit 1 ;;
+    esac
+    printf '%s\n' "[2/3] Packaging local compiler, Keel, and runtimes..."
+    install_binary "$build_dir/release/lpp" "$BIN_DIR/lpp"
+    install_binary "$build_dir/release/lpp-link" "$BIN_DIR/lpp-link"
+    install_binary "$build_dir/release/keel" "$BIN_DIR/keel"
+    cp "$build_dir/release/$runtime" "$LIB_DIR/$runtime"
+    if [ "$runtime" = liblpp_runtime.dylib ]; then
+        install_name_tool -id "@rpath/$runtime" "$LIB_DIR/$runtime"
+        codesign --force --sign - "$LIB_DIR/$runtime"
+    fi
     cp "$PROJECT_DIR/lpp_runtime.c" "$LIB_DIR/lpp_runtime.c"
     if [ -d "$PROJECT_DIR/pm" ]; then rm -rf "$INSTALL_DIR/pm"; cp -r "$PROJECT_DIR/pm" "$INSTALL_DIR/pm"; fi
     if [ -d "$PROJECT_DIR/registry" ]; then rm -rf "$INSTALL_DIR/registry"; cp -r "$PROJECT_DIR/registry" "$INSTALL_DIR/registry"; fi
     if [ -d "$PROJECT_DIR/runtime" ]; then
-        cp -r "$PROJECT_DIR/runtime" "$LIB_DIR/runtime"
+        mkdir -p "$LIB_DIR/runtime"
+        cp -r "$PROJECT_DIR/runtime/." "$LIB_DIR/runtime/"
+    fi
+    if [ -d "$PROJECT_DIR/stdlib" ]; then
+        rm -rf "$LIB_DIR/stdlib"
+        cp -r "$PROJECT_DIR/stdlib" "$LIB_DIR/stdlib"
     fi
     if command -v cc >/dev/null 2>&1; then
         if ! cc -O2 -fPIC -c "$LIB_DIR/lpp_runtime.c" -o "$LIB_DIR/lpp_runtime.o"; then
@@ -181,7 +214,8 @@ else
     exit 1
 fi
 
-INSTALLED_VERSION="$($BIN_DIR/lpp -v 2>/dev/null || true)"
+INSTALLED_VERSION="$("$BIN_DIR/lpp" -v 2>/dev/null || true)"
+INSTALLED_KEEL_VERSION="$("$BIN_DIR/keel" --version 2>/dev/null || true)"
 
 printf '%s\n' ""
 if [ -x "$BIN_DIR/keel" ]; then
@@ -189,15 +223,22 @@ if [ -x "$BIN_DIR/keel" ]; then
 else
     printf '%s\n' "Installed commands: lpp, lpp-link"
 fi
-printf '%s\n' "Requested release: $VERSION"
-if [ -n "${RELEASE_TARGET:-}" ]; then
-    printf '%s\n' "Release asset: $RELEASE_TARGET"
-    printf '%s\n' "Download URL: $RELEASE_URL"
+if [ "${LPP_FROM_SOURCE:-0}" = "1" ]; then
+    printf '%s\n' "Install mode: source"
+else
+    printf '%s\n' "Requested release: $VERSION"
+    if [ -n "${RELEASE_TARGET:-}" ]; then
+        printf '%s\n' "Release asset: $RELEASE_TARGET"
+        printf '%s\n' "Download URL: $RELEASE_URL"
+    fi
 fi
 if [ -n "$INSTALLED_VERSION" ]; then
     printf '%s\n' "Installed version: $INSTALLED_VERSION"
 else
     printf '%s\n' "Installed version: unable to execute $BIN_DIR/lpp"
+fi
+if [ -n "$INSTALLED_KEEL_VERSION" ]; then
+    printf '%s\n' "Installed keel: $INSTALLED_KEEL_VERSION"
 fi
 printf '%s\n' "Install path: $INSTALL_DIR"
 printf '%s\n' "Add this to your shell profile if needed:"

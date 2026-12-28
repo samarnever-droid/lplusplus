@@ -288,6 +288,60 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
                                             du = map_get(drop_uses, vname)
                                         map_put(drop_uses, vname, du + 1)
                                         list_push(drop_queue, vname)
+            elif str_starts_with(tr, "%") && str_contains(tr, " = bitcast <") && str_contains(tr, " to i"):
+                eq := str_find(tr, " = bitcast <")
+                lhs := str_trim(str_substr(tr, 0, eq))
+                rest := str_trim(str_substr(tr, eq + 11, str_len(tr) - eq - 11))
+                to_p := str_find(rest, " to i")
+                if to_p > 0:
+                    src_part := str_trim(str_substr(rest, 0, to_p))
+                    dst_ty := str_trim(str_substr(rest, to_p + 4, str_len(rest) - to_p - 4))
+                    av := ll_split_type_and_val(src_part)
+                    vt := ll_parse_vec_ty(av[0])
+                    vname := av[1]
+                    if len(vt) == 2 && map_has(def_lanes, vname) && str_starts_with(dst_ty, "i"):
+                        cnt := str_to_int(vt[0])
+                        ety := vt[1]
+                        if map_get(def_n, vname) == cnt && ety_strs[map_get(def_ety, vname)] == ety && str_starts_with(ety, "i"):
+                            ew := str_to_int(str_substr(ety, 1, str_len(ety) - 1))
+                            dw := str_to_int(str_substr(dst_ty, 1, str_len(dst_ty) - 1))
+                            if ew > 0 && dw > 0 && dw <= 64 && cnt * ew == dw:
+                                vid := map_get(def_lanes, vname)
+                                lanes := vec_vals[vid]
+                                mut stmts := list_new()
+                                mut acc := ""
+                                mut k := 0
+                                while k < cnt:
+                                    mut lv := lanes[k]
+                                    if str_len(lv) == 0:
+                                        lv = "0"
+                                    mut zv := lv
+                                    if ew < dw:
+                                        zv = lhs + ".vbz" + int_to_str(k)
+                                        list_push(stmts, "  " + zv + " = zext " + ety + " " + lv + " to " + dst_ty)
+                                    mut sv := zv
+                                    if k > 0:
+                                        sv = lhs + ".vbs" + int_to_str(k)
+                                        list_push(stmts, "  " + sv + " = shl " + dst_ty + " " + zv + ", " + int_to_str(k * ew))
+                                    if k == 0:
+                                        if cnt == 1:
+                                            list_push(stmts, "  " + lhs + " = or " + dst_ty + " " + sv + ", 0")
+                                        acc = sv
+                                    else:
+                                        mut dst := lhs
+                                        if k < cnt - 1:
+                                            dst = lhs + ".vbo" + int_to_str(k)
+                                        list_push(stmts, "  " + dst + " = or " + dst_ty + " " + acc + ", " + sv)
+                                        acc = dst
+                                    k = k + 1
+                                rid := len(repl_lists)
+                                list_push(repl_lists, stmts)
+                                map_put(repl_map, int_to_str(li), rid)
+                                mut du := 0
+                                if map_has(drop_uses, vname):
+                                    du = map_get(drop_uses, vname)
+                                map_put(drop_uses, vname, du + 1)
+                                list_push(drop_queue, vname)
             li = li + 1
 
         # Propagate dead insertelement lines backwards only when total_uses == drop_uses
@@ -1004,7 +1058,7 @@ def ll_emit_global_init_val(m: LLModule, ty_in: Str, val_in: Str, off: Int, stmt
                 k = k + 1
             if word != (0 as U64):
                 w_i64 := word as Int
-                list_push(stmts, str_concat("    _st64(g + ", str_concat(int_to_str(off + i), str_concat(", ", str_concat(int_to_str(w_i64), ")")))))
+                list_push(stmts, str_concat("    _st64(g + ", str_concat(int_to_str(off + i), str_concat(", ", str_concat(ll_i64_str(w_i64), ")")))))
             i = i + 8
         while i < nb:
             b := bytes[i]
@@ -1312,8 +1366,15 @@ def ll_line_uses_global(m: LLModule, s: Str) -> Bool:
     while i < n:
         if ord(char_at(s, i)) == 64:
             mut j := i + 1
-            while j < n && ll_is_ident_ch(str_substr(s, j, 1)):
+            if j < n && ord(char_at(s, j)) == 34:
                 j = j + 1
+                while j < n && ord(char_at(s, j)) != 34:
+                    j = j + 1
+                if j < n:
+                    j = j + 1
+            else:
+                while j < n && ll_is_ident_ch(str_substr(s, j, 1)):
+                    j = j + 1
             if j > i + 1:
                 sym := str_substr(s, i, j - i)
                 if map_has(m.global_offsets, sym):
@@ -4038,6 +4099,22 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = bswap64_raw(", str_concat(arg_exprs[0], ")\n")))))
         return
+    if str_starts_with(callee, "@llvm.fshl.i8"):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ((((((", str_concat(arg_exprs[0], str_concat(") & 255) << 8) | ((", str_concat(arg_exprs[1], str_concat(") & 255)) << ((", str_concat(arg_exprs[2], ") & 7)) >> 8) & 255\n")))))))))
+        return
+    if str_starts_with(callee, "@llvm.fshr.i8"):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (((((", str_concat(arg_exprs[0], str_concat(") & 255) << 8) | ((", str_concat(arg_exprs[1], str_concat(") & 255)) >> ((", str_concat(arg_exprs[2], ") & 7)) & 255\n")))))))))
+        return
+    if str_starts_with(callee, "@llvm.fshl.i16"):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ((((((", str_concat(arg_exprs[0], str_concat(") & 65535) << 16) | ((", str_concat(arg_exprs[1], str_concat(") & 65535)) << ((", str_concat(arg_exprs[2], ") & 15)) >> 16) & 65535\n")))))))))
+        return
+    if str_starts_with(callee, "@llvm.fshr.i16"):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (((((", str_concat(arg_exprs[0], str_concat(") & 65535) << 16) | ((", str_concat(arg_exprs[1], str_concat(") & 65535)) >> ((", str_concat(arg_exprs[2], ") & 15)) & 65535\n")))))))))
+        return
     if str_starts_with(callee, "@llvm.fshl.i32"):
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fshl32_raw(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], str_concat(", ", str_concat(arg_exprs[2], ")\n")))))))))
@@ -4226,7 +4303,7 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = log10(", str_concat(arg_exprs[0], ")\n")))))
         return
-    if str_starts_with(callee, "@llvm.rint."):
+    if str_starts_with(callee, "@llvm.rint.") || str_starts_with(callee, "@llvm.nearbyint."):
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = rint(", str_concat(arg_exprs[0], ")\n")))))
         return
@@ -5359,6 +5436,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             xai = xai + 1
         fputs("    return 0\n\n", fp)
 
+    mut shim_ind_pfx := "_call_ind_"
+    if str_len(unit_id) > 0:
+        shim_ind_pfx = str_concat("_call_ind_", str_concat(unit_id, "_"))
+
     if m.uses_pthreads:
         fputs("def _c2lpp_pthread_trampoline(wrap: Int) -> Int:\n", fp)
         fputs("    fn_fid := _ld64(wrap)\n", fp)
@@ -5366,7 +5447,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("    free(wrap)\n", fp)
         fputs("    stk := calloc(2097152, 1)\n", fp)
         fputs("    _sp_set(stk)\n", fp)
-        fputs("    res := _call_ind_i_i(fn_fid, arg)\n", fp)
+        fputs(str_concat("    res := ", str_concat(shim_ind_pfx, "i_i(fn_fid, arg)\n")), fp)
         fputs("    _sp_set(0)\n", fp)
         fputs("    free(stk)\n", fp)
         fputs("    return res\n\n", fp)
@@ -5391,7 +5472,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("        if st == 0:\n", fp)
         fputs("            _st32(once_ptr, 1)\n", fp)
         fputs("            _atomic_unlock()\n", fp)
-        fputs("            _call_ind_v_(fn_fid)\n", fp)
+        fputs(str_concat("            ", str_concat(shim_ind_pfx, "v_(fn_fid)\n")), fp)
         fputs("            _atomic_lock()\n", fp)
         fputs("            _st32(once_ptr, 2)\n", fp)
         fputs("            _atomic_unlock()\n", fp)
@@ -5408,7 +5489,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("        while ii <= hi:\n", fp)
         fputs("            memcpy(tmp, base + ii * sz, sz)\n", fp)
         fputs("            mut jj := ii - 1\n", fp)
-        fputs("            while jj >= lo && _call_ind_i_ii(cmp_fid, base + jj * sz, tmp) > 0:\n", fp)
+        fputs(str_concat("            while jj >= lo && ", str_concat(shim_ind_pfx, "i_ii(cmp_fid, base + jj * sz, tmp) > 0:\n")), fp)
         fputs("                memcpy(base + (jj + 1) * sz, base + jj * sz, sz)\n", fp)
         fputs("                jj = jj - 1\n", fp)
         fputs("            memcpy(base + (jj + 1) * sz, tmp, sz)\n", fp)
@@ -5419,9 +5500,9 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("    mut i := lo\n", fp)
         fputs("    mut j := hi\n", fp)
         fputs("    while i <= j:\n", fp)
-        fputs("        while _call_ind_i_ii(cmp_fid, base + i * sz, tmp) < 0:\n", fp)
+        fputs(str_concat("        while ", str_concat(shim_ind_pfx, "i_ii(cmp_fid, base + i * sz, tmp) < 0:\n")), fp)
         fputs("            i = i + 1\n", fp)
-        fputs("        while _call_ind_i_ii(cmp_fid, base + j * sz, tmp) > 0:\n", fp)
+        fputs(str_concat("        while ", str_concat(shim_ind_pfx, "i_ii(cmp_fid, base + j * sz, tmp) > 0:\n")), fp)
         fputs("            j = j - 1\n", fp)
         fputs("        if i <= j:\n", fp)
         fputs("            if i != j:\n", fp)

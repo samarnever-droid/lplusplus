@@ -696,11 +696,8 @@ fn strongly_connected_components<'a>(
 /// source local, and copies never mark their source through the
 /// destination.
 fn escaping_locals(program: &MirProgram, function_id: MirFunctionId) -> BTreeSet<MirLocalId> {
-    let function = program
-        .function(function_id)
-        .expect("validated MIR keeps functions resolvable");
     let mut escapes = BTreeSet::new();
-    for &block_id in program.function_blocks(function) {
+    for block_id in reachable_blocks(program, function_id) {
         let block = program
             .block(block_id)
             .expect("validated MIR keeps blocks resolvable");

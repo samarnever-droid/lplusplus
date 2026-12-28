@@ -142,9 +142,9 @@ function Install-Source {
     }
     $artifacts = Join-Path $targetDir 'release'
     Write-Host "[2/3] Packaging compiler, Keel, and runtimes..." -ForegroundColor Yellow
-    Copy-Item "$artifacts\lpp.exe" "$BinDir\lpp.exe" -Force -ErrorAction Stop
-    Copy-Item "$artifacts\lpp-link.exe" "$BinDir\lpp-link.exe" -Force -ErrorAction Stop
-    Copy-Item "$artifacts\keel.exe" "$BinDir\keel.exe" -Force -ErrorAction Stop
+    Install-Binary "$artifacts\lpp.exe" "$BinDir\lpp.exe"
+    Install-Binary "$artifacts\lpp-link.exe" "$BinDir\lpp-link.exe"
+    Install-Binary "$artifacts\keel.exe" "$BinDir\keel.exe"
     Copy-Item "$artifacts\lpp_runtime.dll" "$LibDir\lpp_runtime.dll" -Force -ErrorAction Stop
     Get-ChildItem "$artifacts\*lpp_runtime*.lib" | Copy-Item -Destination $LibDir -Force -ErrorAction Stop
     Copy-Item "$ProjectDir\lpp_runtime.c" "$LibDir\lpp_runtime.c" -Force
@@ -197,11 +197,21 @@ try {
     }
 } catch {}
 
+$InstalledKeelVersion = ""
+try {
+    if (Test-Path "$BinDir\keel.exe") {
+        $InstalledKeelVersion = (& "$BinDir\keel.exe" --version 2>$null) -join " "
+    }
+} catch {}
+
 $InstalledCommands = if (Test-Path "$BinDir\keel.exe") { "lpp, lpp-link, keel" } else { "lpp, lpp-link" }
 Write-Host "[3/3] Installed commands: $InstalledCommands" -ForegroundColor Green
 Write-Host "Requested release: $Version" -ForegroundColor Green
 Write-Host "Release asset: lpp-windows-x86_64.zip" -ForegroundColor Green
 Write-Host "Download URL: $ReleaseUrl" -ForegroundColor Green
 Write-Host "Installed version: $InstalledVersion" -ForegroundColor Green
+if ($InstalledKeelVersion) {
+    Write-Host "Installed keel: $InstalledKeelVersion" -ForegroundColor Green
+}
 Write-Host "Install path: $InstallDir" -ForegroundColor Green
 Write-Host "You can run now: lpp -v" -ForegroundColor Green
