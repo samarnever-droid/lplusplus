@@ -126,7 +126,8 @@ pub(crate) fn is_valid_arc_ptr(ptr: *const c_void) -> bool {
 // on this thread, and fall back to libc for misses (including remote drops).
 // Recent entries are non-owning addresses and are never dereferenced.
 const CACHE_CLASSES: usize = 8;
-const RECENT: usize = 8;
+const CACHE_DEPTH: usize = 8;
+const RECENT: usize = 2 * CACHE_DEPTH;
 #[derive(Clone, Copy)]
 struct Allocation {
     address: usize,
@@ -135,22 +136,46 @@ struct Allocation {
 }
 
 struct PlainBlocks {
-    free: [Cell<*mut c_void>; CACHE_CLASSES],
+    free: [[Cell<*mut c_void>; CACHE_DEPTH]; CACHE_CLASSES],
+    lengths: [Cell<usize>; CACHE_CLASSES],
     recent: [Cell<Option<Allocation>>; RECENT],
+}
+
+impl PlainBlocks {
+    fn pop(&self, index: usize) -> *mut c_void {
+        let len = &self.lengths[index];
+        let Some(top) = len.get().checked_sub(1) else {
+            return std::ptr::null_mut();
+        };
+        len.set(top);
+        self.free[index][top].take()
+    }
+
+    fn push(&self, index: usize, base: *mut c_void) -> bool {
+        let len = &self.lengths[index];
+        let top = len.get();
+        if top >= CACHE_DEPTH {
+            return false;
+        }
+        self.free[index][top].set(base);
+        len.set(top + 1);
+        true
+    }
 }
 
 impl Drop for PlainBlocks {
     fn drop(&mut self) {
-        for slot in &self.free {
+        for slot in self.free.iter().flatten() {
             unsafe { free(slot.get()) };
         }
     }
 }
 
 thread_local! {
-    // One block per size class, at most 416 bytes plus allocator overhead.
+    // Eight blocks per size class, at most 3328 bytes plus allocator overhead.
     static PLAIN_BLOCKS: PlainBlocks = const { PlainBlocks {
-        free: [const { Cell::new(std::ptr::null_mut()) }; CACHE_CLASSES],
+        free: [const { [const { Cell::new(std::ptr::null_mut()) }; CACHE_DEPTH] }; CACHE_CLASSES],
+        lengths: [const { Cell::new(0) }; CACHE_CLASSES],
         recent: [const { Cell::new(None) }; RECENT],
     }};
 }
@@ -184,46 +209,59 @@ pub unsafe extern "C" fn lpp_arc_alloc_with_destructor(
     else {
         return std::ptr::null_mut();
     };
-    let class =
-        if !has_destructor && payload_size <= CACHE_CLASSES * 8 && payload_size.is_multiple_of(8) {
-            payload_size / 8
-        } else {
-            0
-        };
-    let cached = if class != 0 {
-        PLAIN_BLOCKS
-            .try_with(|cache| cache.free[class - 1].take())
-            .unwrap_or_default()
+    let small = !has_destructor
+        && (1..=CACHE_CLASSES * 8).contains(&payload_size)
+        && payload_size.is_multiple_of(8);
+    // Pop and record under one TLS lookup. During TLS teardown use libc
+    // directly, just as for large or destructor-bearing allocations.
+    let cached = small.then(|| {
+        PLAIN_BLOCKS.try_with(|cache| {
+            let class = payload_size / 8 - 1;
+            let block = cache.pop(class);
+            let base = if block.is_null() {
+                unsafe { calloc(1, total_size) }
+            } else {
+                // The header stays invalid until the fresh generation is installed.
+                let payload = unsafe { block.cast::<u8>().add(ARC_HEADER_SIZE) };
+                unsafe {
+                    match payload_size {
+                        8 => payload.write_bytes(0, 8),
+                        16 => payload.write_bytes(0, 16),
+                        24 => payload.write_bytes(0, 24),
+                        32 => payload.write_bytes(0, 32),
+                        _ => payload.write_bytes(0, payload_size),
+                    }
+                }
+                block
+            };
+            if base.is_null() {
+                return (base, 0);
+            }
+            let generation = next_generation();
+            if generation < UNCACHED_EPOCH {
+                cache.recent[generation as usize % RECENT].set(Some(Allocation {
+                    address: base as usize,
+                    generation,
+                    class,
+                }));
+            }
+            (base, generation)
+        })
+    });
+    let (base, generation) = if let Some(Ok(pair)) = cached {
+        pair
     } else {
-        std::ptr::null_mut()
-    };
-    let base = if cached.is_null() {
-        unsafe { calloc(1, total_size as libc::size_t) }
-    } else {
-        // The header stays invalid until the fresh generation is installed.
-        unsafe {
-            cached
-                .cast::<u8>()
-                .add(ARC_HEADER_SIZE)
-                .write_bytes(0, payload_size)
-        };
-        cached
+        let base = unsafe { calloc(1, total_size) };
+        if base.is_null() {
+            return std::ptr::null_mut();
+        }
+        (base, next_generation())
     };
     if base.is_null() {
         return std::ptr::null_mut();
     }
     let header_base = unsafe { base.cast::<u8>().add(destructor_prefix) };
     let payload = unsafe { header_base.add(ARC_HEADER_SIZE) }.cast::<c_void>();
-    let generation = next_generation();
-    if class != 0 && generation < UNCACHED_EPOCH {
-        let _ = PLAIN_BLOCKS.try_with(|cache| {
-            cache.recent[generation as usize % RECENT].set(Some(Allocation {
-                address: base as usize,
-                generation,
-                class,
-            }));
-        });
-    }
     unsafe {
         (*refcount_cell(payload)).store(1, Ordering::Relaxed);
         (*generation_cell(payload)).store(generation as i32, Ordering::Relaxed);
@@ -278,13 +316,27 @@ pub unsafe extern "C" fn lpp_arc_release(ptr: *mut c_void) {
 
 /// Collectible releases keep the object (and any descendant releases from
 /// its destructor) inside the collector's mutator exclusion lock.
-#[inline]
+#[inline(always)]
 unsafe fn release_arc(ptr: *mut c_void, ordering: Ordering) {
-    if !is_valid_arc_ptr(ptr) || is_immortal(ptr) {
+    if !is_valid_arc_ptr(ptr) {
+        return;
+    }
+    let rc = unsafe { &*refcount_cell(ptr) };
+    let count = rc.load(Ordering::Acquire);
+    if count as u32 == ARC_IMMORTAL {
         return;
     }
     let is_collectible =
         unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) } & ARC_FLAG_COLLECTIBLE != 0;
+    // A retain requires an existing owner. Weak views only validate a
+    // borrow, never upgrade to an owner. With the sole reference and no
+    // collector there can be no competing writer. Acquire pairs with the
+    // last sibling's release before the destructor reads the payload.
+    if !is_collectible && count == 1 {
+        rc.store(0, Ordering::Release);
+        unsafe { drop_arc(ptr) };
+        return;
+    }
     let _collector_guard = is_collectible.then(crate::collect::enter_collectible_mutator);
     // Buffer while this caller still owns a strong reference. A sibling
     // thread releasing the last reference cannot free the header under us.
@@ -341,7 +393,10 @@ unsafe fn drop_arc(ptr: *mut c_void) {
     }
     let (destructor, base) = unsafe { destructor_and_allocation_base(ptr) };
     unsafe {
-        let generation = (*generation_cell(ptr)).fetch_add(1, Ordering::Release);
+        // Only the final owner can invalidate the generation. Weak readers
+        // still see an atomic release store, without a locked read-modify-write.
+        let generation = (*generation_cell(ptr)).load(Ordering::Relaxed);
+        (*generation_cell(ptr)).store(generation.wrapping_add(1), Ordering::Release);
         (*magic_cell(ptr)).store(0, Ordering::Release);
         if let Some(f) = destructor {
             f(ptr);
@@ -356,12 +411,7 @@ unsafe fn drop_arc(ptr: *mut c_void) {
                 {
                     return false;
                 }
-                let slot = &cache.free[entry.class - 1];
-                if !slot.get().is_null() {
-                    return false;
-                }
-                slot.set(base);
-                true
+                cache.push(entry.class, base)
             });
             if cached == Ok(true) {
                 return;
@@ -588,6 +638,24 @@ mod tests {
                 lpp_arc_release_local(next);
             }
         }
+    }
+
+    #[test]
+    fn plain_cache_reuses_a_burst_in_reverse_order() {
+        // Exercise the LIFO directly. Concurrent allocations can legitimately
+        // evict size records from the generation-indexed recent window.
+        PLAIN_BLOCKS.with(|cache| {
+            let blocks = [(); CACHE_DEPTH].map(|_| unsafe { calloc(1, ARC_HEADER_SIZE + 24) });
+            for p in blocks {
+                assert!(!p.is_null());
+                assert!(cache.push(2, p));
+            }
+            for p in blocks.into_iter().rev() {
+                assert_eq!(cache.pop(2), p);
+                unsafe { free(p) };
+            }
+            assert!(cache.pop(2).is_null());
+        });
     }
 
     #[test]
