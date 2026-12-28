@@ -8,9 +8,10 @@ use lpp_types::{PrimitiveType, TypeId, TypeKind};
 
 use super::function::FnCtx;
 use super::plan::Plan;
-use super::{IMP_LIST_GET, IMP_LIST_SET};
+use super::{IMP_LIST_GET, IMP_LIST_PUSH, IMP_LIST_SET};
 
 const GET: &str = "__lpp_checked_int_list_get";
+const PUSH: &str = "__lpp_checked_int_list_push";
 const SET: &str = "__lpp_checked_int_list_set";
 
 impl FnCtx<'_> {
@@ -24,6 +25,19 @@ impl FnCtx<'_> {
             GET
         } else {
             IMP_LIST_GET
+        }
+    }
+
+    pub(super) fn scalar_list_push(&self, element: TypeId) -> &'static str {
+        if self.plan.inline_int_lists
+            && matches!(
+                self.types.kind(element),
+                TypeKind::Primitive(PrimitiveType::Int)
+            )
+        {
+            PUSH
+        } else {
+            IMP_LIST_PUSH
         }
     }
 
@@ -42,7 +56,7 @@ impl FnCtx<'_> {
 }
 
 pub(super) fn names_available(plan: &Plan, program: &MirProgram) -> bool {
-    let reserved = |name: &str| matches!(name, GET | SET);
+    let reserved = |name: &str| matches!(name, GET | SET | PUSH);
     !plan.export_names.values().any(|name| reserved(name))
         && !plan.external_functions.iter().any(|&id| {
             program
@@ -62,10 +76,16 @@ pub(super) fn emit_helpers(out: &mut String, plan: &Plan) {
         hosted_list::FLAGS,
         hosted_list::COLLECTIBLE,
     );
-    for (name, fallback, store) in [(GET, IMP_LIST_GET, false), (SET, IMP_LIST_SET, true)] {
+    for (name, fallback, store) in [
+        (GET, IMP_LIST_GET, false),
+        (SET, IMP_LIST_SET, true),
+        (PUSH, IMP_LIST_PUSH, true),
+    ] {
         if !plan.imports.contains_key(fallback) {
             continue;
         }
+        let push = name == PUSH;
+        let index_arg = if push { "" } else { ", i64 %index" };
         let (result, arg, next) = if store {
             ("void", ", i64 %value", "ownership")
         } else {
@@ -75,16 +95,27 @@ pub(super) fn emit_helpers(out: &mut String, plan: &Plan) {
         // by the list ABI, so unsigned comparison also rejects negative indices.
         let _ = writeln!(
             out,
-            "define internal {result} @{name}(ptr %list, i64 %index{arg}) alwaysinline {{
+            "define internal {result} @{name}(ptr %list{index_arg}{arg}) alwaysinline {{
 entry:
   %is_null = icmp eq ptr %list, null
   br i1 %is_null, label %slow, label %bounds
 bounds:
   %len_addr = getelementptr i8, ptr %list, i64 {len}
-  %len = load i64, ptr %len_addr, align 8
-  %in_bounds = icmp ult i64 %index, %len
-  br i1 %in_bounds, label %{next}, label %slow"
+  %len = load i64, ptr %len_addr, align 8"
         );
+        if push {
+            let cap = hosted_list::CAP;
+            let _ = writeln!(
+                out,
+                "  %cap_addr = getelementptr i8, ptr %list, i64 {cap}
+  %cap = load i64, ptr %cap_addr, align 8
+  %in_bounds = icmp ult i64 %len, %cap"
+            );
+        } else {
+            let _ = writeln!(out, "  %in_bounds = icmp ult i64 %index, %len");
+        }
+        let index = if push { "%len" } else { "%index" };
+        let _ = writeln!(out, "  br i1 %in_bounds, label %{next}, label %slow");
         if store {
             // A list arriving through native interop can carry callbacks.
             // Route any such list, or a collectible list, through the setter.
@@ -114,15 +145,22 @@ bounds:
             "access:
   %data_addr = getelementptr i8, ptr %list, i64 {data}
   %data = load ptr, ptr %data_addr, align 8
-  %slot = getelementptr i64, ptr %data, i64 %index"
+  %slot = getelementptr i64, ptr %data, i64 {index}"
         );
         if store {
+            let _ = writeln!(out, "  store i64 %value, ptr %slot, align 8");
+            if push {
+                let _ = writeln!(
+                    out,
+                    "  %next_len = add i64 %len, 1
+  store i64 %next_len, ptr %len_addr, align 8"
+                );
+            }
             let _ = writeln!(
                 out,
-                "  store i64 %value, ptr %slot, align 8
-  ret void
+                "  ret void
 slow:
-  call void @{fallback}(ptr %list, i64 %index, i64 %value) cold
+  call void @{fallback}(ptr %list{index_arg}, i64 %value) cold
   ret void
 }}
 "

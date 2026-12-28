@@ -10,7 +10,7 @@
 //!   the 16-byte `slots` array uses `malloc` and avoids 24x memory zeroing on
 //!   growth.
 //! - Dedicated integer-key fast paths avoid string-key branches and use a
-//!   1-cycle Fibonacci hash mix.
+//!   grouped Fibonacci hash.
 
 use libc::{c_char, c_void, calloc, free, malloc, memcpy, memset, strcmp, strlen};
 
@@ -36,7 +36,7 @@ fn ctrl_is_str(c: u8) -> bool {
 
 #[inline(always)]
 fn ctrl_tag_int(hash: u64) -> u8 {
-    CTRL_LIVE_BIT | (((hash >> 58) as u8) & CTRL_H2_MASK)
+    CTRL_LIVE_BIT | (((hash >> 32) as u8) & CTRL_H2_MASK)
 }
 
 #[inline(always)]
@@ -62,6 +62,8 @@ struct LppMap {
     /// 1 = values are ARC-managed pointers; retain on insert, release on
     /// overwrite / remove / destroy.
     arc_values: i32,
+    // Conservative until clear. Fits the existing tail padding.
+    may_have_strings: bool,
 }
 
 #[inline(always)]
@@ -83,8 +85,17 @@ fn hash_str(s: *const c_char) -> u64 {
 
 #[inline(always)]
 fn hash_int(key: i64) -> u64 {
-    let h = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^ (h >> 32)
+    (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+// Fibonacci hashing uses the high log2(cap) product bits. Preserve locality
+// within four-slot (64 byte) groups by hashing the group number and mixing
+// it into the slot selector, so aligned keys still use every lane.
+#[inline(always)]
+fn int_index(key: i64, mask: usize) -> usize {
+    let group = hash_int(key >> 2);
+    let prefix = group >> (mask as u64).leading_zeros();
+    ((prefix as usize) & !3) | ((((group >> 32) as usize) ^ (key as usize)) & 3)
 }
 
 unsafe fn alloc_table(cap: i64) -> (*mut u8, *mut LppMapSlot) {
@@ -108,16 +119,18 @@ unsafe extern "C" fn map_destroy(payload: *mut c_void) {
     }
     let m = unsafe { &mut *(payload as *mut LppMap) };
     if !m.ctrl.is_null() && !m.slots.is_null() {
-        let cap = m.cap as usize;
-        for i in 0..cap {
-            let c = unsafe { *m.ctrl.add(i) };
-            if ctrl_is_live(c) {
-                let s = unsafe { &*m.slots.add(i) };
-                if ctrl_is_str(c) {
-                    unsafe { lpp_arc_release(s.key as *mut c_void) };
-                }
-                if m.arc_values != 0 {
-                    unsafe { lpp_arc_release(s.val as *mut c_void) };
+        if m.may_have_strings || m.arc_values != 0 {
+            let cap = m.cap as usize;
+            for i in 0..cap {
+                let c = unsafe { *m.ctrl.add(i) };
+                if ctrl_is_live(c) {
+                    let s = unsafe { &*m.slots.add(i) };
+                    if ctrl_is_str(c) {
+                        unsafe { lpp_arc_release(s.key as *mut c_void) };
+                    }
+                    if m.arc_values != 0 {
+                        unsafe { lpp_arc_release(s.val as *mut c_void) };
+                    }
                 }
             }
         }
@@ -145,6 +158,7 @@ unsafe fn new_with_mode(arc_values: i32) -> *mut c_void {
     m.len = 0;
     m.used_slots = 0;
     m.arc_values = arc_values;
+    m.may_have_strings = false;
     let (ctrl, slots) = unsafe { alloc_table(m.cap) };
     m.ctrl = ctrl;
     m.slots = slots;
@@ -182,20 +196,18 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
     m.cap = new_cap;
     m.ctrl = new_ctrl;
     m.slots = new_slots;
-    m.len = 0;
-    m.used_slots = 0;
+    m.used_slots = m.len;
 
     let mask = (new_cap - 1) as usize;
     for i in 0..old_cap {
         let c = unsafe { *old_ctrl.add(i) };
         if ctrl_is_live(c) {
             let src = unsafe { *old_slots.add(i) };
-            let h = if ctrl_is_str(c) {
-                hash_str(src.key as *const c_char)
+            let mut idx = if ctrl_is_str(c) {
+                hash_str(src.key as *const c_char) as usize & mask
             } else {
-                hash_int(src.key)
+                int_index(src.key, mask)
             };
-            let mut idx = (h as usize) & mask;
             while unsafe { *new_ctrl.add(idx) } != CTRL_EMPTY {
                 idx = (idx + 1) & mask;
             }
@@ -203,8 +215,6 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
                 *new_ctrl.add(idx) = c;
                 *new_slots.add(idx) = src;
             }
-            m.len += 1;
-            m.used_slots += 1;
         }
     }
     unsafe {
@@ -242,7 +252,7 @@ pub unsafe extern "C" fn lpp_map_put(map: *mut c_void, key: i64, val: i64) {
     let mask = (m.cap - 1) as usize;
     let h = hash_int(key);
     let tag = ctrl_tag_int(h);
-    let mut idx = (h as usize) & mask;
+    let mut idx = int_index(key, mask);
     let mut first_tomb: usize = usize::MAX;
     let ctrl = m.ctrl;
     let slots = m.slots;
@@ -335,6 +345,7 @@ pub unsafe extern "C" fn lpp_map_put_str(map: *mut c_void, key: *const c_char, v
     if reused {
         idx = first_tomb;
     }
+    m.may_have_strings = true;
     unsafe { lpp_arc_retain(key as *mut c_void) };
     if m.arc_values != 0 {
         unsafe { lpp_arc_retain(val as *mut c_void) };
@@ -369,7 +380,7 @@ pub unsafe extern "C" fn lpp_map_get(map: *mut c_void, key: i64) -> i64 {
     let mask = (m.cap - 1) as usize;
     let h = hash_int(key);
     let tag = ctrl_tag_int(h);
-    let mut idx = (h as usize) & mask;
+    let mut idx = int_index(key, mask);
     let start = idx;
     let ctrl = m.ctrl;
     let slots = m.slots;
@@ -447,7 +458,7 @@ pub unsafe extern "C" fn lpp_map_has(map: *mut c_void, key: i64) -> i64 {
     let mask = (m.cap - 1) as usize;
     let h = hash_int(key);
     let tag = ctrl_tag_int(h);
-    let mut idx = (h as usize) & mask;
+    let mut idx = int_index(key, mask);
     let start = idx;
     let ctrl = m.ctrl;
     let slots = m.slots;
@@ -532,7 +543,7 @@ pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
     let mask = (m.cap - 1) as usize;
     let h = hash_int(key);
     let tag = ctrl_tag_int(h);
-    let mut idx = (h as usize) & mask;
+    let mut idx = int_index(key, mask);
     let start = idx;
     let ctrl = m.ctrl;
     let slots = m.slots;
@@ -757,18 +768,21 @@ pub unsafe extern "C" fn lpp_map_clear(map: *mut c_void) {
         return;
     }
     let cap = m.cap as usize;
-    for i in 0..cap {
-        let c = unsafe { *m.ctrl.add(i) };
-        if ctrl_is_live(c) {
-            let s = unsafe { &*m.slots.add(i) };
-            if ctrl_is_str(c) {
-                unsafe { lpp_arc_release(s.key as *mut c_void) };
-            }
-            if m.arc_values != 0 {
-                unsafe { lpp_arc_release(s.val as *mut c_void) };
+    if m.may_have_strings || m.arc_values != 0 {
+        for i in 0..cap {
+            let c = unsafe { *m.ctrl.add(i) };
+            if ctrl_is_live(c) {
+                let s = unsafe { &*m.slots.add(i) };
+                if ctrl_is_str(c) {
+                    unsafe { lpp_arc_release(s.key as *mut c_void) };
+                }
+                if m.arc_values != 0 {
+                    unsafe { lpp_arc_release(s.val as *mut c_void) };
+                }
             }
         }
     }
+    m.may_have_strings = false;
     unsafe { memset(m.ctrl.cast::<c_void>(), 0, cap) };
     m.len = 0;
     m.used_slots = 0;
@@ -790,6 +804,29 @@ pub unsafe extern "C" fn lpp_map_capacity(map: *mut c_void) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_and_signed_keys_survive_growth_and_tombstones() {
+        unsafe {
+            let m = lpp_map_new();
+            for shift in [0, 12, 48] {
+                for i in -1024i64..1024 {
+                    lpp_map_put(m, i << shift, i);
+                }
+                for i in (-1024i64..1024).step_by(2) {
+                    lpp_map_remove(m, i << shift);
+                }
+                for i in -1024i64..1024 {
+                    assert_eq!(lpp_map_has(m, i << shift), i & 1);
+                    if i & 1 != 0 {
+                        assert_eq!(lpp_map_get(m, i << shift), i);
+                    }
+                }
+                lpp_map_clear(m);
+            }
+            lpp_arc_release(m);
+        }
+    }
 
     #[test]
     fn map_o1_put_get_remove_rehash_and_clear() {

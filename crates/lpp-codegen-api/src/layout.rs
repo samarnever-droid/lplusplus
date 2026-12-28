@@ -23,6 +23,7 @@ pub mod hosted_list {
 
     pub const DATA: i32 = 0;
     pub const LEN: i32 = 8;
+    pub const CAP: i32 = 16;
     pub const RETAIN: i32 = 24;
     pub const DROP: i32 = 32;
     /// The ARC flags word sits immediately before the list payload.

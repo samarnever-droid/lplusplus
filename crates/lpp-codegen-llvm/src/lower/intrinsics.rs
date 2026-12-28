@@ -8,10 +8,10 @@ use super::function::FnCtx;
 use super::plan::{builtin_descriptor_sig, intrinsic_arch_import, operand_kind};
 use super::{
     ElementClass, IMP_LIST_GET_ARC, IMP_LIST_GET_BOOL, IMP_LIST_GET_FLOAT, IMP_LIST_LEN,
-    IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH, IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL,
-    IMP_LIST_PUSH_FLOAT, IMP_LIST_SET_ARC, IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE,
-    IMP_PRINT_BOOL, IMP_PRINT_FLOAT, IMP_PRINT_INT, IMP_PRINT_STR, IMP_VEC_CHECKSUM, Val,
-    element_class, is_managed, is_signed_integer_kind, unsupported, val_of_type,
+    IMP_LIST_NEW, IMP_LIST_NEW_ARC, IMP_LIST_PUSH_ARC, IMP_LIST_PUSH_BOOL, IMP_LIST_PUSH_FLOAT,
+    IMP_LIST_SET_ARC, IMP_LIST_SET_BOOL, IMP_LIST_SET_FLOAT, IMP_LIST_TRACE, IMP_PRINT_BOOL,
+    IMP_PRINT_FLOAT, IMP_PRINT_INT, IMP_PRINT_STR, IMP_VEC_CHECKSUM, Val, element_class,
+    is_managed, is_signed_integer_kind, unsupported, val_of_type,
 };
 
 impl<'a> FnCtx<'a> {
@@ -945,7 +945,11 @@ impl<'a> FnCtx<'a> {
                 let signed = is_signed_integer_kind(Some(self.types.kind(elem)));
                 let vs = self.coerce(&v_name, v_ty, Val::I64, signed);
                 if is_push {
-                    self.emit_call_direct(IMP_LIST_PUSH, &[(Val::Ptr, list), (Val::I64, vs)], None);
+                    self.emit_call_direct(
+                        self.scalar_list_push(elem),
+                        &[(Val::Ptr, list), (Val::I64, vs)],
+                        None,
+                    );
                 } else {
                     let (it, iv) = self.operand_value(&args[1])?;
                     let idx = self.coerce(&iv, it, Val::I64, true);

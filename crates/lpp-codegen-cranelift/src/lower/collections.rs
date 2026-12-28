@@ -313,7 +313,23 @@ impl<'m> Lowering<'m> {
                 let stored = coerce_to(builder, value, cltypes::I64);
                 if name == "list_push" {
                     let push = self.import_ref(builder, IMP_LIST_PUSH);
-                    builder.ins().call(push, &[list, stored]);
+                    if self.inline_int_list(inst.types, element) {
+                        let slow = builder.create_block();
+                        let done = builder.create_block();
+                        let (address, len) = checked_int_list_slot(builder, list, None, slow, true);
+                        builder.ins().store(MemFlags::new(), stored, address, 0);
+                        let next = builder.ins().iadd_imm(len, 1);
+                        builder
+                            .ins()
+                            .store(MemFlags::new(), next, list, hosted_list::LEN);
+                        builder.ins().jump(done, &[]);
+                        builder.switch_to_block(slow);
+                        builder.ins().call(push, &[list, stored]);
+                        builder.ins().jump(done, &[]);
+                        builder.switch_to_block(done);
+                    } else {
+                        builder.ins().call(push, &[list, stored]);
+                    }
                 } else {
                     let index = self.operand_value(inst, builder, &args[1])?;
                     self.scalar_list_store(inst.types, element, builder, list, index, stored);
@@ -429,7 +445,7 @@ impl Lowering<'_> {
         let slow = builder.create_block();
         let done = builder.create_block();
         let result = builder.append_block_param(done, cltypes::I64);
-        let address = checked_int_list_slot(builder, list, index, slow, false);
+        let (address, _) = checked_int_list_slot(builder, list, Some(index), slow, false);
         let loaded = builder
             .ins()
             .load(cltypes::I64, MemFlags::new(), address, 0);
@@ -458,7 +474,7 @@ impl Lowering<'_> {
         }
         let slow = builder.create_block();
         let done = builder.create_block();
-        let address = checked_int_list_slot(builder, list, index, slow, true);
+        let (address, _) = checked_int_list_slot(builder, list, Some(index), slow, true);
         builder.ins().store(MemFlags::new(), value, address, 0);
         builder.ins().jump(done, &[]);
         builder.switch_to_block(slow);
@@ -473,10 +489,10 @@ impl Lowering<'_> {
 fn checked_int_list_slot(
     builder: &mut FunctionBuilder,
     list: Value,
-    index: Value,
+    index: Option<Value>,
     slow: Block,
     store: bool,
-) -> Value {
+) -> (Value, Value) {
     builder.set_cold_block(slow);
     let bounds = builder.create_block();
     let access = builder.create_block();
@@ -487,7 +503,17 @@ fn checked_int_list_slot(
         .ins()
         .load(cltypes::I64, MemFlags::new(), list, hosted_list::LEN);
     // Length is nonnegative, so unsigned comparison rejects negative indices.
-    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+    // Append uses the current length as its index and needs a spare slot.
+    let (index, limit) = match index {
+        Some(index) => (index, len),
+        None => (
+            len,
+            builder
+                .ins()
+                .load(cltypes::I64, MemFlags::new(), list, hosted_list::CAP),
+        ),
+    };
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, limit);
     if store {
         let ownership = builder.create_block();
         builder.ins().brif(in_bounds, ownership, &[], slow, &[]);
@@ -519,5 +545,5 @@ fn checked_int_list_slot(
         .ins()
         .load(cltypes::I64, MemFlags::new(), list, hosted_list::DATA);
     let offset = builder.ins().ishl_imm(index, 3);
-    builder.ins().iadd(data, offset)
+    (builder.ins().iadd(data, offset), index)
 }
