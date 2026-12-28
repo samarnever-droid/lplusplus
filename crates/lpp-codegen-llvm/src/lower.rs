@@ -259,6 +259,23 @@ pub fn emit_llvm_ir(
     Ok(emit_llvm_ir_with_options(program, types, &options)?.ir)
 }
 
+// Only annotate the bundled hosted implementation. In particular,
+// checked arithmetic may panic, ARC release may call arbitrary user
+// destructors, and string constructors can return the shared empty string.
+fn runtime_attributes(symbol: &str, result: Option<Val>) -> (&'static str, &'static str) {
+    match symbol {
+        IMP_ARC_ALLOC | "lpp_arc_alloc" if result == Some(Val::Ptr) => ("noalias ", " nounwind"),
+        IMP_STR_EQ | "lpp_str_len" | "lpp_str_cmp" => ("", " nounwind willreturn readonly"),
+        "lpp_abs" | "lpp_min" | "lpp_max" | "lpp_min_u" | "lpp_max_u" | "lpp_add_wrap"
+        | "lpp_sub_wrap" | "lpp_mul_wrap" | "lpp_add_overflows" | "lpp_mul_overflows"
+        | "lpp_clz64" | "lpp_ctz64" | "lpp_popcount64" | "lpp_bswap16" | "lpp_bswap32"
+        | "lpp_bswap64" | "lpp_rotl32" | "lpp_rotr32" | "lpp_rotl64" | "lpp_rotr64" => {
+            ("", " nounwind willreturn readnone")
+        }
+        _ => ("", ""),
+    }
+}
+
 /// Emit complete LLVM IR module text along with export/import censuses.
 pub(crate) fn emit_llvm_ir_with_options(
     program: &MirProgram,
@@ -285,12 +302,23 @@ pub(crate) fn emit_llvm_ir_with_options(
     let _ = writeln!(out);
 
     let mut imported_symbols = BTreeSet::new();
+    let hosted = options.hosted_runtime_abi && !options.target.is_freestanding();
+    let external_names: BTreeSet<_> = plan
+        .external_functions
+        .iter()
+        .filter_map(|&id| program.external_function(id).map(|ext| ext.name.as_str()))
+        .collect();
     for (sym, sig) in &plan.imports {
+        let (return_attrs, attrs) = if hosted && !external_names.contains(sym.as_str()) {
+            runtime_attributes(sym, sig.result)
+        } else {
+            ("", "")
+        };
         let params: Vec<&str> = sig.params.iter().map(|v| v.llvm()).collect();
         let ret = sig.result.map_or("void", |v| v.llvm());
         let _ = writeln!(
             out,
-            "declare {ret} @{}({})",
+            "declare {return_attrs}{ret} @{}({}){attrs}",
             llvm_sym(sym),
             params.join(", ")
         );
@@ -442,4 +470,37 @@ pub(crate) fn emit_llvm_ir_with_options(
         link_libraries,
         entry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributes_distinguish_fresh_pointers_readers_and_effectful_calls() {
+        assert_eq!(
+            runtime_attributes(IMP_ARC_ALLOC, Some(Val::Ptr)),
+            ("noalias ", " nounwind")
+        );
+        assert_eq!(runtime_attributes(IMP_ARC_ALLOC, Some(Val::I64)), ("", ""));
+        assert!(
+            runtime_attributes(IMP_STR_EQ, Some(Val::I64))
+                .1
+                .contains("readonly")
+        );
+        assert!(
+            runtime_attributes("lpp_popcount64", Some(Val::I64))
+                .1
+                .contains("readnone")
+        );
+        for name in [
+            IMP_ARC_RELEASE,
+            IMP_STR_CONCAT,
+            IMP_TASK_AWAIT,
+            "lpp_add_checked",
+            "lpp_div_u",
+        ] {
+            assert_eq!(runtime_attributes(name, None), ("", ""));
+        }
+    }
 }
