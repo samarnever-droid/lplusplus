@@ -10,6 +10,121 @@ pub(super) struct FunctionLowerSpec<'a> {
     pub(super) debug_info: bool,
 }
 
+/// Recognize a terminal self-call followed only by wrapping Int addition.
+/// The independent addend has already been evaluated. Reassociation is exact
+/// modulo 2^64, and the earlier calls keep their original evaluation order.
+fn additive_tail<'a>(
+    program: &'a MirProgram,
+    id: MirFunctionId,
+    block: &lpp_mir::BasicBlock,
+) -> Option<(Operand, &'a [Operand])> {
+    let Terminator::Return(Some(Operand::Copy(result))) = block.terminator else {
+        return None;
+    };
+    let [.., call, add] = program.block_instructions(block) else {
+        return None;
+    };
+    let InstructionKind::Assign {
+        target: sum,
+        value:
+            Rvalue::Binary {
+                operator: BinaryOperator::Add,
+                left,
+                right,
+            },
+    } = program.instruction(*add)?.kind
+    else {
+        return None;
+    };
+    let InstructionKind::Assign {
+        target,
+        value:
+            Rvalue::Call {
+                callee: Operand::Function(callee),
+                arguments,
+            },
+    } = program.instruction(*call)?.kind
+    else {
+        return None;
+    };
+    if sum != result || id != callee || left == right {
+        return None;
+    }
+    let addend = if left == Operand::Copy(target) {
+        right
+    } else if right == Operand::Copy(target) {
+        left
+    } else {
+        return None;
+    };
+    Some((addend, program.operands(arguments)))
+}
+
+// No address exposure, managed cleanup, suspension, or foreign calls can
+// cross the back edge. Restrict the recurrence to ordinary Int parameters.
+fn can_accumulate(
+    program: &MirProgram,
+    types: &TypeInterner,
+    id: MirFunctionId,
+    function: &MirFunction,
+) -> bool {
+    let int = TypeKind::Primitive(PrimitiveType::Int);
+    if function.kind != MirFunctionKind::Function
+        || types.kind(function.return_type) != int
+        || program.function_attrs(id) != Default::default()
+        || !program
+            .function_parameters(function)
+            .iter()
+            .all(|&p| types.kind(program.local(p).unwrap().ty) == int)
+    {
+        return false;
+    }
+    let is_int = |op: &Operand| match op {
+        Operand::Constant(Constant::Integer(_)) => true,
+        Operand::Copy(local) => types.kind(program.local(*local).unwrap().ty) == int,
+        _ => false,
+    };
+    let mut found = false;
+    for &bid in program.function_blocks(function) {
+        let block = program.block(bid).unwrap();
+        if let Terminator::Return(Some(value)) = block.terminator
+            && !is_int(&value)
+        {
+            return false;
+        }
+        if let Some((addend, args)) = additive_tail(program, id, block) {
+            if !is_int(&addend)
+                || !args.iter().all(is_int)
+                || args.len() != program.function_parameters(function).len()
+            {
+                return false;
+            }
+            found = true;
+        }
+        for &iid in program.block_instructions(block) {
+            let InstructionKind::Assign { value, .. } = program.instruction(iid).unwrap().kind
+            else {
+                return false;
+            };
+            match value {
+                Rvalue::Binary { .. } | Rvalue::Unary { .. } | Rvalue::Use(_) => {}
+                Rvalue::Call {
+                    callee: Operand::Function(target),
+                    ..
+                } if target == id => {}
+                _ => return false,
+            }
+        }
+    }
+    found
+        && program.function_locals(function).iter().all(|&local| {
+            matches!(
+                types.kind(program.local(local).unwrap().ty),
+                TypeKind::Primitive(PrimitiveType::Int | PrimitiveType::Bool)
+            )
+        })
+}
+
 impl<'m> Lowering<'m> {
     pub(super) fn lower_function(
         &mut self,
@@ -207,15 +322,39 @@ impl<'m> Lowering<'m> {
                 mir_id,
                 function,
             };
-            // The cursor is already at the entry block (it holds the
-            // parameter defs and zero inits), so its body lowers
-            // without switching; every other block switches first.
-            self.lower_block(&inst, &mut builder, &cl_blocks, function.entry, false)?;
+            // A separate loop header keeps ABI parameter binding and
+            // accumulator initialization outside the recursive back edge.
+            let accumulator = if !debug_info
+                && self.pgo_fingerprint.is_none()
+                && self.module.isa().flags().opt_level()
+                    == cranelift_codegen::settings::OptLevel::Speed
+                && can_accumulate(program, types, mir_id, function)
+            {
+                let var = Variable::new(next_var);
+                builder.declare_var(var, cltypes::I64);
+                let zero = builder.ins().iconst(cltypes::I64, 0);
+                builder.def_var(var, zero);
+                let header = builder.create_block();
+                builder.ins().jump(header, &[]);
+                builder.switch_to_block(header);
+                cl_blocks.insert(function.entry, header);
+                Some(var)
+            } else {
+                None
+            };
+            self.lower_block(
+                &inst,
+                &mut builder,
+                &cl_blocks,
+                function.entry,
+                false,
+                accumulator,
+            )?;
             for &block in blocks {
                 if block == function.entry || !reachable.contains(&block) {
                     continue;
                 }
-                self.lower_block(&inst, &mut builder, &cl_blocks, block, true)?;
+                self.lower_block(&inst, &mut builder, &cl_blocks, block, true, accumulator)?;
             }
 
             builder.seal_all_blocks();
@@ -253,6 +392,7 @@ impl<'m> Lowering<'m> {
         cl_blocks: &HashMap<BasicBlockId, Block>,
         block: BasicBlockId,
         switch: bool,
+        accumulator: Option<Variable>,
     ) -> Result<(), CodegenError> {
         let cl_block = *cl_blocks.get(&block).expect("block mapping");
         let basic = inst
@@ -262,7 +402,14 @@ impl<'m> Lowering<'m> {
         if switch {
             builder.switch_to_block(cl_block);
         }
-        for &instruction in inst.program.block_instructions(basic) {
+        let tail = accumulator.and_then(|_| additive_tail(inst.program, inst.mir_id, basic));
+        let instructions = inst.program.block_instructions(basic);
+        let count = if tail.is_some() {
+            instructions.len() - 2
+        } else {
+            instructions.len()
+        };
+        for &instruction in &instructions[..count] {
             let instr = inst
                 .program
                 .instruction(instruction)
@@ -271,6 +418,34 @@ impl<'m> Lowering<'m> {
             self.lower_instr(inst, builder, instr)?;
         }
         builder.set_srcloc(cranelift_codegen::ir::SourceLoc::new(basic.origin.raw()));
+        if let Some(acc) = accumulator
+            && let Terminator::Return(Some(result)) = basic.terminator
+        {
+            let partial = builder.use_var(acc);
+            let term = tail.map_or(result, |(addend, _)| addend);
+            let value = self.operand_value(inst, builder, &term)?;
+            let sum = builder.ins().iadd(partial, value);
+            if let Some((_, args)) = tail {
+                // Read all arguments before rebinding any parameter.
+                let values = args
+                    .iter()
+                    .map(|op| self.operand_value(inst, builder, op))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (param, value) in inst
+                    .program
+                    .function_parameters(inst.function)
+                    .iter()
+                    .zip(values)
+                {
+                    builder.def_var(inst.local_vars[param], value);
+                }
+                builder.def_var(acc, sum);
+                builder.ins().jump(cl_blocks[&inst.function.entry], &[]);
+            } else {
+                builder.ins().return_(&[sum]);
+            }
+            return Ok(());
+        }
         self.lower_terminator(inst, builder, &basic.terminator, cl_blocks)
     }
 

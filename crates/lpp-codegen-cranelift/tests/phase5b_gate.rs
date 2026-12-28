@@ -583,3 +583,33 @@ fn family_d_builtin_fails_with_e5003_at_the_exact_function() {
         kind => panic!("wrong kind {kind:?}"),
     }
 }
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn recursive_integer_addition_preserves_parallel_arguments_and_wraps() {
+    let source = r#"
+def sum(n: Int, a: Int, b: Int) -> Int:
+    if n < 1:
+        return a
+    return sum(n - 1, b, a) + b
+
+def tree(n: Int) -> Int:
+    if n < 2:
+        return n
+    return tree(n - 1) + tree(n - 2)
+
+def main():
+    print(sum(7, 9223372036854775807, 3))
+    print(tree(14))
+"#;
+    let (program, types, package) = pipeline(source);
+    let names = Names(&package.names.symbols);
+    let entry = main_function(&program, &package.names.symbols);
+    let expected = run_oracle(&program, &types, entry).output.concat();
+    let options =
+        CodegenOptions::new(Target::host(), &names).with_opt_level(lpp_codegen_api::OptLevel::O3);
+    let module = CraneliftBackend
+        .compile_module(&program, &types, &options)
+        .unwrap();
+    assert_eq!(link_and_run(&module.object, "recursive_sum"), (expected, 0));
+}
