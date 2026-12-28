@@ -608,7 +608,7 @@ fn check_binary(
         return invalid();
     }
     match left {
-        cltypes::F64 if arithmetic || comparison => Ok(()),
+        cltypes::F32 | cltypes::F64 if arithmetic || comparison => Ok(()),
         _ => invalid(),
     }
 }

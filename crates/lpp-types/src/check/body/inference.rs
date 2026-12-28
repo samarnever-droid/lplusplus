@@ -646,7 +646,7 @@ fn is_integer_cast_primitive(p: PrimitiveType) -> bool {
 }
 
 fn is_numeric_cast_primitive(p: PrimitiveType) -> bool {
-    is_integer_cast_primitive(p) || matches!(p, PrimitiveType::Float)
+    is_integer_cast_primitive(p) || matches!(p, PrimitiveType::Float | PrimitiveType::F32)
 }
 
 fn is_pointer_kind(interner: &crate::TypeInterner, ty: TypeId) -> bool {

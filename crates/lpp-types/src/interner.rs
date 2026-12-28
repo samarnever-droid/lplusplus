@@ -12,6 +12,7 @@ pub enum PrimitiveType {
     Bool,
     Int,
     Float,
+    F32,
     String,
     Char,
     U8,
@@ -77,6 +78,7 @@ struct PrimitiveIds {
     bool_: TypeId,
     int: TypeId,
     float: TypeId,
+    f32_: TypeId,
     string: TypeId,
     char_: TypeId,
     u8_: TypeId,
@@ -110,6 +112,7 @@ impl TypeInterner {
                 bool_: placeholder,
                 int: placeholder,
                 float: placeholder,
+                f32_: placeholder,
                 string: placeholder,
                 char_: placeholder,
                 u8_: placeholder,
@@ -148,6 +151,9 @@ impl TypeInterner {
                 .expect("primitive types fit the compact ID range"),
             float: interner
                 .intern(TypeKind::Primitive(PrimitiveType::Float))
+                .expect("primitive types fit the compact ID range"),
+            f32_: interner
+                .intern(TypeKind::Primitive(PrimitiveType::F32))
                 .expect("primitive types fit the compact ID range"),
             string: interner
                 .intern(TypeKind::Primitive(PrimitiveType::String))
@@ -276,6 +282,7 @@ impl TypeInterner {
             PrimitiveType::Bool => self.primitives.bool_,
             PrimitiveType::Int => self.primitives.int,
             PrimitiveType::Float => self.primitives.float,
+            PrimitiveType::F32 => self.primitives.f32_,
             PrimitiveType::String => self.primitives.string,
             PrimitiveType::Char => self.primitives.char_,
             PrimitiveType::U8 => self.primitives.u8_,
@@ -315,6 +322,7 @@ impl TypeInterner {
                 PrimitiveType::Bool => "Bool",
                 PrimitiveType::Int => "Int",
                 PrimitiveType::Float => "Float",
+                PrimitiveType::F32 => "F32",
                 PrimitiveType::String => "Str",
                 PrimitiveType::Char => "Char",
                 PrimitiveType::U8 => "U8",

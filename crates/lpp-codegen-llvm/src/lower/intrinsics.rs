@@ -32,16 +32,24 @@ impl<'a> FnCtx<'a> {
         }
 
         let res = match (src_val, dst_val) {
-            (Val::F64, t) if t.is_int() => {
+            (Val::F32 | Val::F64, t) if t.is_int() => {
                 let r = self.fresh();
                 let op = if dst_signed { "fptosi" } else { "fptoui" };
-                self.line(format!("{r} = {op} double {src_name} to {}", t.llvm()));
+                self.line(format!(
+                    "{r} = {op} {} {src_name} to {}",
+                    src_val.llvm(),
+                    t.llvm()
+                ));
                 r
             }
-            (s, Val::F64) if s.is_int() => {
+            (s, Val::F32 | Val::F64) if s.is_int() => {
                 let r = self.fresh();
                 let op = if src_signed { "sitofp" } else { "uitofp" };
-                self.line(format!("{r} = {op} {} {src_name} to double", s.llvm()));
+                self.line(format!(
+                    "{r} = {op} {} {src_name} to {}",
+                    s.llvm(),
+                    dst_val.llvm()
+                ));
                 r
             }
             _ if matches!(dst_kind, TypeKind::Primitive(PrimitiveType::Bool))

@@ -878,6 +878,7 @@ fn is_scalar(types: &TypeInterner, ty: TypeId) -> bool {
             PrimitiveType::Bool
                 | PrimitiveType::Int
                 | PrimitiveType::Float
+                | PrimitiveType::F32
                 | PrimitiveType::Char
                 | PrimitiveType::U8
                 | PrimitiveType::U16

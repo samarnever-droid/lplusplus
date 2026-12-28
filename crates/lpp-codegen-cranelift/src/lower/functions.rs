@@ -175,6 +175,7 @@ impl<'m> Lowering<'m> {
                             cltypes::I32 => builder.ins().iconst(cltypes::I32, 0),
                             cltypes::I64 => builder.ins().iconst(cltypes::I64, 0),
                             cltypes::F64 => builder.ins().f64const(0.0),
+                            cltypes::F32 => builder.ins().f32const(0.0),
                             cltypes::I64X2 => {
                                 let zero_lane = builder.ins().iconst(cltypes::I64, 0);
                                 builder.ins().splat(cltypes::I64X2, zero_lane)

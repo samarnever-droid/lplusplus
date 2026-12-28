@@ -99,7 +99,7 @@ pub(super) fn check_assign_shape(
             match (operator, ty) {
                 (UnaryOperator::Negate | UnaryOperator::Plus | UnaryOperator::BitNot, t)
                     if t.is_int() => {}
-                (UnaryOperator::Negate | UnaryOperator::Plus, cltypes::F64) => {}
+                (UnaryOperator::Negate | UnaryOperator::Plus, cltypes::F32 | cltypes::F64) => {}
                 (UnaryOperator::Not, cltypes::I8) => {}
                 _ => {
                     return Err(unsupported(mir_id, "invalid unary operands"));
@@ -142,11 +142,13 @@ pub(super) fn check_assign_shape(
                 let left_ty = check_operand(left)?;
                 let right_ty = check_operand(right)?;
                 check_binary(*operator, left_ty, right_ty, mir_id)?;
-                if *operator == BinaryOperator::Modulo && left_ty == cltypes::F64 {
+                if *operator == BinaryOperator::Modulo
+                    && (left_ty == cltypes::F64 || left_ty == cltypes::F32)
+                {
                     scan.imports.insert(IMP_FMOD);
                 }
                 if *operator == BinaryOperator::Power {
-                    if left_ty == cltypes::F64 {
+                    if left_ty == cltypes::F64 || left_ty == cltypes::F32 {
                         scan.imports.insert(IMP_POW);
                     } else {
                         scan.imports.insert(IMP_INT_POW);
@@ -156,6 +158,7 @@ pub(super) fn check_assign_shape(
                 // divisor with the defined panic import.
                 if matches!(*operator, BinaryOperator::Divide | BinaryOperator::Modulo)
                     && left_ty != cltypes::F64
+                    && left_ty != cltypes::F32
                 {
                     scan.imports.insert(IMP_PANIC_DIV_ZERO);
                 }
@@ -188,6 +191,7 @@ pub(super) fn check_assign_shape(
                         PrimitiveType::Bool
                             | PrimitiveType::Int
                             | PrimitiveType::Float
+                            | PrimitiveType::F32
                             | PrimitiveType::U8
                             | PrimitiveType::U16
                             | PrimitiveType::U32

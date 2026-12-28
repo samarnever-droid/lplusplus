@@ -133,18 +133,20 @@ impl<'m> Lowering<'m> {
         let src_signed = src_kind.is_some_and(is_signed_ty);
 
         let value = match (src_cl, dst_cl) {
-            (cltypes::F64, t) if t.is_int() => {
+            (cltypes::F32, cltypes::F64) => builder.ins().fpromote(cltypes::F64, src),
+            (cltypes::F64, cltypes::F32) => builder.ins().fdemote(cltypes::F32, src),
+            (cltypes::F32 | cltypes::F64, t) if t.is_int() => {
                 if is_signed_ty(dst_kind) {
                     builder.ins().fcvt_to_sint(t, src)
                 } else {
                     builder.ins().fcvt_to_uint(t, src)
                 }
             }
-            (s, cltypes::F64) if s.is_int() => {
+            (s, cltypes::F32 | cltypes::F64) if s.is_int() => {
                 if src_signed {
-                    builder.ins().fcvt_from_sint(cltypes::F64, src)
+                    builder.ins().fcvt_from_sint(dst_cl, src)
                 } else {
-                    builder.ins().fcvt_from_uint(cltypes::F64, src)
+                    builder.ins().fcvt_from_uint(dst_cl, src)
                 }
             }
             _ if matches!(dst_kind, TypeKind::Primitive(PrimitiveType::Bool))

@@ -89,7 +89,7 @@ impl<'m> Lowering<'m> {
         } = shape;
         let mut compare = |cc_int: IntCC, cc_float: FloatCC| -> Value {
             let bool_val = match ty {
-                cltypes::F64 => builder.ins().fcmp(cc_float, l, r),
+                cltypes::F32 | cltypes::F64 => builder.ins().fcmp(cc_float, l, r),
                 _ => builder.ins().icmp(cc_int, l, r),
             };
             let one = builder.ins().iconst(cltypes::I8, 1);
@@ -98,31 +98,57 @@ impl<'m> Lowering<'m> {
         };
         Ok(match operator {
             BinaryOperator::Add => match ty {
-                cltypes::F64 => builder.ins().fadd(l, r),
+                cltypes::F32 | cltypes::F64 => builder.ins().fadd(l, r),
                 _ => builder.ins().iadd(l, r),
             },
             BinaryOperator::Subtract => match ty {
-                cltypes::F64 => builder.ins().fsub(l, r),
+                cltypes::F32 | cltypes::F64 => builder.ins().fsub(l, r),
                 _ => builder.ins().isub(l, r),
             },
             BinaryOperator::Multiply => match ty {
-                cltypes::F64 => builder.ins().fmul(l, r),
+                cltypes::F32 | cltypes::F64 => builder.ins().fmul(l, r),
                 _ => builder.ins().imul(l, r),
             },
             BinaryOperator::Divide => match ty {
-                cltypes::F64 => builder.ins().fdiv(l, r),
+                cltypes::F32 | cltypes::F64 => builder.ins().fdiv(l, r),
                 _ => self.int_divmod(builder, ty, true, signed, l, r),
             },
-            BinaryOperator::Modulo if ty == cltypes::F64 => {
+            BinaryOperator::Modulo if ty == cltypes::F64 || ty == cltypes::F32 => {
+                let (la, ra) = if ty == cltypes::F32 {
+                    (
+                        builder.ins().fpromote(cltypes::F64, l),
+                        builder.ins().fpromote(cltypes::F64, r),
+                    )
+                } else {
+                    (l, r)
+                };
                 let func_ref = self.import_ref(builder, IMP_FMOD);
-                let call_inst = builder.ins().call(func_ref, &[l, r]);
-                builder.func.dfg.first_result(call_inst)
+                let call_inst = builder.ins().call(func_ref, &[la, ra]);
+                let res = builder.func.dfg.first_result(call_inst);
+                if ty == cltypes::F32 {
+                    builder.ins().fdemote(cltypes::F32, res)
+                } else {
+                    res
+                }
             }
             BinaryOperator::Modulo => self.int_divmod(builder, ty, false, signed, l, r),
-            BinaryOperator::Power if ty == cltypes::F64 => {
+            BinaryOperator::Power if ty == cltypes::F64 || ty == cltypes::F32 => {
+                let (la, ra) = if ty == cltypes::F32 {
+                    (
+                        builder.ins().fpromote(cltypes::F64, l),
+                        builder.ins().fpromote(cltypes::F64, r),
+                    )
+                } else {
+                    (l, r)
+                };
                 let func_ref = self.import_ref(builder, IMP_POW);
-                let call_inst = builder.ins().call(func_ref, &[l, r]);
-                builder.func.dfg.first_result(call_inst)
+                let call_inst = builder.ins().call(func_ref, &[la, ra]);
+                let res = builder.func.dfg.first_result(call_inst);
+                if ty == cltypes::F32 {
+                    builder.ins().fdemote(cltypes::F32, res)
+                } else {
+                    res
+                }
             }
             BinaryOperator::Power => {
                 let widen = |builder: &mut FunctionBuilder, v: Value| {

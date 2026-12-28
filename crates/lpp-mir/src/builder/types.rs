@@ -176,6 +176,7 @@ impl<'input> MirBuilder<'input> {
                         | PrimitiveType::Bool
                         | PrimitiveType::Int
                         | PrimitiveType::Float
+                        | PrimitiveType::F32
                         | PrimitiveType::String
                         | PrimitiveType::U8
                         | PrimitiveType::U16

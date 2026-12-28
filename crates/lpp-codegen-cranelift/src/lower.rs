@@ -237,6 +237,11 @@ fn box_result(
             let v = value.expect("float result");
             builder.ins().bitcast(cltypes::I64, MemFlags::new(), v)
         }
+        Some(cltypes::F32) => {
+            let v = value.expect("f32 result");
+            let bits = builder.ins().bitcast(cltypes::I32, MemFlags::new(), v);
+            builder.ins().uextend(cltypes::I64, bits)
+        }
         Some(_) => unreachable!("slice machine types"),
     }
 }
@@ -255,6 +260,10 @@ fn unbox_result(
         Some(cltypes::I64) => Some(boxed),
         Some(cltypes::I8) => Some(builder.ins().ireduce(cltypes::I8, boxed)),
         Some(cltypes::F64) => Some(builder.ins().bitcast(cltypes::F64, MemFlags::new(), boxed)),
+        Some(cltypes::F32) => {
+            let bits = builder.ins().ireduce(cltypes::I32, boxed);
+            Some(builder.ins().bitcast(cltypes::F32, MemFlags::new(), bits))
+        }
         Some(_) => unreachable!("slice machine types"),
     }
 }

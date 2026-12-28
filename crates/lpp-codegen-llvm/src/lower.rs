@@ -72,6 +72,7 @@ pub(crate) enum Val {
     I16,
     I32,
     I64,
+    F32,
     F64,
     Ptr,
     V2I64,
@@ -85,6 +86,7 @@ impl Val {
             Val::I16 => "i16",
             Val::I32 => "i32",
             Val::I64 => "i64",
+            Val::F32 => "float",
             Val::F64 => "double",
             Val::Ptr => "ptr",
             Val::V2I64 => "<2 x i64>",
@@ -96,7 +98,7 @@ impl Val {
         match self {
             Val::I8 | Val::Void => 1,
             Val::I16 => 2,
-            Val::I32 => 4,
+            Val::I32 | Val::F32 => 4,
             Val::I64 | Val::F64 | Val::Ptr => 8,
             Val::V2I64 => 16,
         }
@@ -110,7 +112,7 @@ impl Val {
         match self {
             Val::I8 => 8,
             Val::I16 => 16,
-            Val::I32 => 32,
+            Val::I32 | Val::F32 => 32,
             Val::I64 | Val::Ptr => 64,
             Val::F64 => 64,
             Val::V2I64 => 128,
@@ -121,7 +123,7 @@ impl Val {
     pub fn zero_const(self) -> &'static str {
         match self {
             Val::I8 | Val::I16 | Val::I32 | Val::I64 => "0",
-            Val::F64 => "0.0",
+            Val::F32 | Val::F64 => "0.0",
             Val::Ptr => "null",
             Val::V2I64 => "zeroinitializer",
             Val::Void => "",
@@ -194,6 +196,7 @@ pub(crate) fn val_of_type(
             PrimitiveType::Int | PrimitiveType::U64 | PrimitiveType::USize | PrimitiveType::ISize,
         ) => Val::I64,
         TypeKind::Primitive(PrimitiveType::Float) => Val::F64,
+        TypeKind::Primitive(PrimitiveType::F32) => Val::F32,
         TypeKind::Primitive(PrimitiveType::VectorI64x2) => Val::V2I64,
         TypeKind::Primitive(
             PrimitiveType::String | PrimitiveType::StrSlice | PrimitiveType::RawPtr,

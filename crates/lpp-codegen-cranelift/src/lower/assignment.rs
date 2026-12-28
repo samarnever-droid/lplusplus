@@ -41,8 +41,14 @@ impl<'m> Lowering<'m> {
                 let ty = builder.func.dfg.value_type(value);
                 let result = match (operator, ty) {
                     (UnaryOperator::Negate, t) if t.is_int() => builder.ins().ineg(value),
-                    (UnaryOperator::Negate, cltypes::F64) => builder.ins().fneg(value),
-                    (UnaryOperator::Plus, t) if t.is_int() || t == cltypes::F64 => value,
+                    (UnaryOperator::Negate, cltypes::F32 | cltypes::F64) => {
+                        builder.ins().fneg(value)
+                    }
+                    (UnaryOperator::Plus, t)
+                        if t.is_int() || t == cltypes::F32 || t == cltypes::F64 =>
+                    {
+                        value
+                    }
                     (UnaryOperator::BitNot, t) if t.is_int() => builder.ins().bnot(value),
                     (UnaryOperator::Not, cltypes::I8) => {
                         let one = builder.ins().iconst(cltypes::I8, 1);

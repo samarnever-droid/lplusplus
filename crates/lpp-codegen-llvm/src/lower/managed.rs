@@ -334,6 +334,13 @@ fn emit_box_to_i64(
             let _ = writeln!(out, "  {tmp} = bitcast double {val} to i64");
             tmp
         }
+        TypeKind::Primitive(PrimitiveType::F32) => {
+            let bits = format!("%{prefix}_f32bits");
+            let tmp = format!("%{prefix}_f32box");
+            let _ = writeln!(out, "  {bits} = bitcast float {val} to i32");
+            let _ = writeln!(out, "  {tmp} = zext i32 {bits} to i64");
+            tmp
+        }
         TypeKind::Primitive(PrimitiveType::Bool) => {
             let tmp = format!("%{prefix}_bbox");
             let _ = writeln!(out, "  {tmp} = zext i8 {val} to i64");
@@ -396,6 +403,13 @@ pub(crate) fn emit_unbox_from_i64(
             let _ = writeln!(out, "  {r} = bitcast i64 {boxed} to double");
             r
         }
+        Val::F32 => {
+            let bits = fresh();
+            let r = fresh();
+            let _ = writeln!(out, "  {bits} = trunc i64 {boxed} to i32");
+            let _ = writeln!(out, "  {r} = bitcast i32 {bits} to float");
+            r
+        }
         Val::Ptr => {
             let r = fresh();
             let _ = writeln!(out, "  {r} = inttoptr i64 {boxed} to ptr");
@@ -443,6 +457,13 @@ fn emit_task_thunk(
             Val::F64 => {
                 let c = format!("%arg{i}");
                 let _ = writeln!(out, "  {c} = bitcast i64 {raw} to double");
+                c
+            }
+            Val::F32 => {
+                let b = format!("%argb{i}");
+                let c = format!("%arg{i}");
+                let _ = writeln!(out, "  {b} = trunc i64 {raw} to i32");
+                let _ = writeln!(out, "  {c} = bitcast i32 {b} to float");
                 c
             }
             Val::Ptr => {

@@ -105,6 +105,10 @@ impl<'a> FnCtx<'a> {
             }
             (Val::I64, Val::F64) => self.line(format!("{r} = bitcast i64 {val} to double")),
             (Val::F64, Val::I64) => self.line(format!("{r} = bitcast double {val} to i64")),
+            (Val::I32, Val::F32) => self.line(format!("{r} = bitcast i32 {val} to float")),
+            (Val::F32, Val::I32) => self.line(format!("{r} = bitcast float {val} to i32")),
+            (Val::F32, Val::F64) => self.line(format!("{r} = fpext float {val} to double")),
+            (Val::F64, Val::F32) => self.line(format!("{r} = fptrunc double {val} to float")),
             _ => return val.to_string(),
         }
         r
@@ -874,12 +878,14 @@ impl<'a> FnCtx<'a> {
                         self.line(format!("{r} = sub {} 0, {val}", t.llvm()));
                         r
                     }
-                    (UnaryOperator::Negate, Val::F64) => {
+                    (UnaryOperator::Negate, Val::F32 | Val::F64) => {
                         let r = self.fresh();
-                        self.line(format!("{r} = fneg double {val}"));
+                        self.line(format!("{r} = fneg {} {val}", ty.llvm()));
                         r
                     }
-                    (UnaryOperator::Plus, t) if t.is_int() || t == Val::F64 => val,
+                    (UnaryOperator::Plus, t) if t.is_int() || matches!(t, Val::F32 | Val::F64) => {
+                        val
+                    }
                     (UnaryOperator::BitNot, t) if t.is_int() => {
                         let r = self.fresh();
                         self.line(format!("{r} = xor {} {val}, -1", t.llvm()));
@@ -1835,7 +1841,11 @@ impl<'a> FnCtx<'a> {
             let ri = self.coerce(&rn, rt, Val::I64, is_signed_integer_kind(right_kind));
             (Val::I64, li, ri, false)
         } else if lt == Val::F64 || rt == Val::F64 {
-            (Val::F64, ln, rn, false)
+            let l = self.coerce(&ln, lt, Val::F64, false);
+            let r = self.coerce(&rn, rt, Val::F64, false);
+            (Val::F64, l, r, false)
+        } else if lt == Val::F32 || rt == Val::F32 {
+            (Val::F32, ln, rn, false)
         } else {
             let target = if lt.bit_width() >= rt.bit_width() {
                 lt
@@ -1849,36 +1859,47 @@ impl<'a> FnCtx<'a> {
             (target, l, r, ls && rs)
         };
 
-        if ty == Val::F64 {
+        if matches!(ty, Val::F32 | Val::F64) {
+            let llty = ty.llvm();
             let out = match operator {
                 BinaryOperator::Add => {
                     let s = self.fresh();
-                    self.line(format!("{s} = fadd double {l}, {r}"));
-                    (Val::F64, s)
+                    self.line(format!("{s} = fadd {llty} {l}, {r}"));
+                    (ty, s)
                 }
                 BinaryOperator::Subtract => {
                     let s = self.fresh();
-                    self.line(format!("{s} = fsub double {l}, {r}"));
-                    (Val::F64, s)
+                    self.line(format!("{s} = fsub {llty} {l}, {r}"));
+                    (ty, s)
                 }
                 BinaryOperator::Multiply => {
                     let s = self.fresh();
-                    self.line(format!("{s} = fmul double {l}, {r}"));
-                    (Val::F64, s)
+                    self.line(format!("{s} = fmul {llty} {l}, {r}"));
+                    (ty, s)
                 }
                 BinaryOperator::Divide => {
                     let s = self.fresh();
-                    self.line(format!("{s} = fdiv double {l}, {r}"));
-                    (Val::F64, s)
+                    self.line(format!("{s} = fdiv {llty} {l}, {r}"));
+                    (ty, s)
                 }
                 BinaryOperator::Modulo => {
                     let s = self.fresh();
-                    self.line(format!("{s} = frem double {l}, {r}"));
-                    (Val::F64, s)
+                    self.line(format!("{s} = frem {llty} {l}, {r}"));
+                    (ty, s)
                 }
-                BinaryOperator::Power => self
-                    .emit_call_direct("lpp_pow", &[(Val::F64, l), (Val::F64, r)], Some(Val::F64))
-                    .unwrap(),
+                BinaryOperator::Power => {
+                    let ld = self.coerce(&l, ty, Val::F64, false);
+                    let rd = self.coerce(&r, ty, Val::F64, false);
+                    let (_, p) = self
+                        .emit_call_direct(
+                            "lpp_pow",
+                            &[(Val::F64, ld), (Val::F64, rd)],
+                            Some(Val::F64),
+                        )
+                        .unwrap();
+                    let res = self.coerce(&p, Val::F64, ty, false);
+                    (ty, res)
+                }
                 BinaryOperator::Equal
                 | BinaryOperator::NotEqual
                 | BinaryOperator::Less
@@ -1895,7 +1916,7 @@ impl<'a> FnCtx<'a> {
                     };
                     let cmp = self.fresh();
                     let b = self.fresh();
-                    self.line(format!("{cmp} = fcmp {cc} double {l}, {r}"));
+                    self.line(format!("{cmp} = fcmp {cc} {llty} {l}, {r}"));
                     self.line(format!("{b} = zext i1 {cmp} to i8"));
                     (Val::I8, b)
                 }

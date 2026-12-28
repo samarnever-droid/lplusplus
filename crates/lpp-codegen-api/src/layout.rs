@@ -93,7 +93,8 @@ pub fn type_size_align(types: &TypeInterner, ty: TypeId) -> (u32, u32) {
         | lpp_types::TypeKind::Primitive(lpp_types::PrimitiveType::I16) => (2, 2),
         lpp_types::TypeKind::Primitive(lpp_types::PrimitiveType::Char)
         | lpp_types::TypeKind::Primitive(lpp_types::PrimitiveType::U32)
-        | lpp_types::TypeKind::Primitive(lpp_types::PrimitiveType::I32) => (4, 4),
+        | lpp_types::TypeKind::Primitive(lpp_types::PrimitiveType::I32)
+        | lpp_types::TypeKind::Primitive(lpp_types::PrimitiveType::F32) => (4, 4),
         lpp_types::TypeKind::Tuple(elements) => {
             // A tuple is a flat record of its elements: each is aligned to its
             // own alignment and laid out in declaration order, and the whole is

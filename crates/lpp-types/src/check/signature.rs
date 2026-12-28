@@ -430,6 +430,7 @@ fn primitive_type(name: &str) -> Option<PrimitiveType> {
         "Bool" => PrimitiveType::Bool,
         "Int" => PrimitiveType::Int,
         "Float" => PrimitiveType::Float,
+        "F32" | "f32" | "Float32" => PrimitiveType::F32,
         "Str" | "String" => PrimitiveType::String,
         "Char" => PrimitiveType::Char,
         "U8" | "u8" => PrimitiveType::U8,

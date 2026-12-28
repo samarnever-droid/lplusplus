@@ -33,6 +33,7 @@ pub(super) fn machine_type(types: &TypeInterner, ty: TypeId) -> Option<CLType> {
         ) => cltypes::I64,
         TypeKind::Ptr(_) => cltypes::I64,
         TypeKind::Primitive(PrimitiveType::Float) => cltypes::F64,
+        TypeKind::Primitive(PrimitiveType::F32) => cltypes::F32,
         TypeKind::Primitive(PrimitiveType::Bool)
         | TypeKind::Primitive(PrimitiveType::U8)
         | TypeKind::Primitive(PrimitiveType::I8) => cltypes::I8,

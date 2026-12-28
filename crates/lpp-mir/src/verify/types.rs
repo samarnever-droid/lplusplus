@@ -168,7 +168,11 @@ impl Verifier<'_> {
     }
 
     fn is_numeric(&self, ty: TypeId) -> bool {
-        self.is_integral(ty) || self.types.kind(ty) == TypeKind::Primitive(PrimitiveType::Float)
+        self.is_integral(ty)
+            || matches!(
+                self.types.kind(ty),
+                TypeKind::Primitive(PrimitiveType::Float | PrimitiveType::F32)
+            )
     }
 
     pub(super) fn is_integral(&self, ty: TypeId) -> bool {
