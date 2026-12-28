@@ -64,6 +64,9 @@ struct LppMap {
     arc_values: i32,
     // Conservative until clear. Fits the existing tail padding.
     may_have_strings: bool,
+    // While every key fits in [0, cap), the key itself is the slot index.
+    // The first out-of-range or string insertion switches to hashing.
+    dense: bool,
 }
 
 #[inline(always)]
@@ -159,6 +162,7 @@ unsafe fn new_with_mode(arc_values: i32) -> *mut c_void {
     m.used_slots = 0;
     m.arc_values = arc_values;
     m.may_have_strings = false;
+    m.dense = true;
     let (ctrl, slots) = unsafe { alloc_table(m.cap) };
     m.ctrl = ctrl;
     m.slots = slots;
@@ -192,6 +196,27 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
     let old_ctrl = m.ctrl;
     let old_slots = m.slots;
 
+    if m.dense && m.used_slots == m.len && new_cap > m.cap {
+        // Direct indices survive growth. No tombstones need removing and
+        // the prefix, including any owned values, can stay in place.
+        let cap = new_cap as usize;
+        let bytes = cap
+            .checked_mul(std::mem::size_of::<LppMapSlot>())
+            .unwrap_or_else(|| runtime_panic("map capacity overflow"));
+        let ctrl = unsafe { libc::realloc(old_ctrl.cast(), cap) }.cast::<u8>();
+        if ctrl.is_null() {
+            runtime_panic("out of memory while growing map ctrl table");
+        }
+        m.ctrl = ctrl;
+        unsafe { ctrl.add(old_cap).write_bytes(CTRL_EMPTY, cap - old_cap) };
+        let slots = unsafe { libc::realloc(old_slots.cast(), bytes) }.cast::<LppMapSlot>();
+        if slots.is_null() {
+            runtime_panic("out of memory while growing map slots");
+        }
+        m.slots = slots;
+        m.cap = new_cap;
+        return;
+    }
     let (new_ctrl, new_slots) = unsafe { alloc_table(new_cap) };
     m.cap = new_cap;
     m.ctrl = new_ctrl;
@@ -203,7 +228,9 @@ unsafe fn rehash(m: &mut LppMap, new_cap: i64) {
         let c = unsafe { *old_ctrl.add(i) };
         if ctrl_is_live(c) {
             let src = unsafe { *old_slots.add(i) };
-            let mut idx = if ctrl_is_str(c) {
+            let mut idx = if m.dense {
+                src.key as usize
+            } else if ctrl_is_str(c) {
                 hash_str(src.key as *const c_char) as usize & mask
             } else {
                 int_index(src.key, mask)
@@ -236,6 +263,39 @@ unsafe fn maybe_rehash(m: &mut LppMap) {
     }
 }
 
+#[cold]
+unsafe fn switch_to_hashing(m: &mut LppMap) {
+    m.dense = false;
+    if m.used_slots != 0 {
+        unsafe { rehash(m, m.cap) };
+    }
+}
+
+#[inline(always)]
+unsafe fn find_int(m: &LppMap, key: i64) -> Option<usize> {
+    if m.dense {
+        return ((key as u64) < m.cap as u64 && ctrl_is_live(unsafe { *m.ctrl.add(key as usize) }))
+            .then_some(key as usize);
+    }
+    let mask = (m.cap - 1) as usize;
+    let tag = ctrl_tag_int(hash_int(key));
+    let start = int_index(key, mask);
+    let mut idx = start;
+    loop {
+        let c = unsafe { *m.ctrl.add(idx) };
+        if c == CTRL_EMPTY {
+            return None;
+        }
+        if c == tag && unsafe { (*m.slots.add(idx)).key == key } {
+            return Some(idx);
+        }
+        idx = (idx + 1) & mask;
+        if idx == start {
+            return None;
+        }
+    }
+}
+
 /// `map_put(m, int_key, int_val)`.
 ///
 /// # Safety
@@ -249,6 +309,25 @@ pub unsafe extern "C" fn lpp_map_put(map: *mut c_void, key: i64, val: i64) {
     let m = unsafe { &mut *(map as *mut LppMap) };
     unsafe { maybe_rehash(m) };
 
+    if m.dense {
+        if (key as u64) < m.cap as u64 {
+            let idx = key as usize;
+            let ctrl = unsafe { &mut *m.ctrl.add(idx) };
+            let slot = unsafe { m.slots.add(idx) };
+            if m.arc_values != 0 {
+                unsafe { lpp_arc_retain(val as *mut c_void) };
+                if ctrl_is_live(*ctrl) {
+                    unsafe { lpp_arc_release((*slot).val as *mut c_void) };
+                }
+            }
+            m.len += i64::from(!ctrl_is_live(*ctrl));
+            m.used_slots += i64::from(*ctrl == CTRL_EMPTY);
+            *ctrl = ctrl_tag_int(hash_int(key));
+            unsafe { slot.write(LppMapSlot { key, val }) };
+            return;
+        }
+        unsafe { switch_to_hashing(m) };
+    }
     let mask = (m.cap - 1) as usize;
     let h = hash_int(key);
     let tag = ctrl_tag_int(h);
@@ -310,6 +389,9 @@ pub unsafe extern "C" fn lpp_map_put_str(map: *mut c_void, key: *const c_char, v
     let m = unsafe { &mut *(map as *mut LppMap) };
     unsafe { maybe_rehash(m) };
 
+    if m.dense {
+        unsafe { switch_to_hashing(m) };
+    }
     let mask = (m.cap - 1) as usize;
     let h = hash_str(key);
     let tag = ctrl_tag_str(h);
@@ -377,29 +459,7 @@ pub unsafe extern "C" fn lpp_map_get(map: *mut c_void, key: i64) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mask = (m.cap - 1) as usize;
-    let h = hash_int(key);
-    let tag = ctrl_tag_int(h);
-    let mut idx = int_index(key, mask);
-    let start = idx;
-    let ctrl = m.ctrl;
-    let slots = m.slots;
-    loop {
-        let c = unsafe { *ctrl.add(idx) };
-        if c == CTRL_EMPTY {
-            return 0;
-        }
-        if c == tag {
-            let s = unsafe { &*slots.add(idx) };
-            if s.key == key {
-                return s.val;
-            }
-        }
-        idx = (idx + 1) & mask;
-        if idx == start {
-            return 0;
-        }
-    }
+    unsafe { find_int(m, key).map_or(0, |idx| (*m.slots.add(idx)).val) }
 }
 
 /// `map_get(m, str_key)` → value or `0`.
@@ -413,7 +473,7 @@ pub unsafe extern "C" fn lpp_map_get_str(map: *mut c_void, key: *const c_char) -
         return 0;
     }
     let m = unsafe { &*(map as *mut LppMap) };
-    if m.len == 0 {
+    if m.len == 0 || !m.may_have_strings {
         return 0;
     }
     let mask = (m.cap - 1) as usize;
@@ -455,26 +515,7 @@ pub unsafe extern "C" fn lpp_map_has(map: *mut c_void, key: i64) -> i64 {
     if m.len == 0 {
         return 0;
     }
-    let mask = (m.cap - 1) as usize;
-    let h = hash_int(key);
-    let tag = ctrl_tag_int(h);
-    let mut idx = int_index(key, mask);
-    let start = idx;
-    let ctrl = m.ctrl;
-    let slots = m.slots;
-    loop {
-        let c = unsafe { *ctrl.add(idx) };
-        if c == CTRL_EMPTY {
-            return 0;
-        }
-        if c == tag && unsafe { (*slots.add(idx)).key == key } {
-            return 1;
-        }
-        idx = (idx + 1) & mask;
-        if idx == start {
-            return 0;
-        }
-    }
+    i64::from(unsafe { find_int(m, key) }.is_some())
 }
 
 /// `map_has(m, str_key)` → `1`/`0`.
@@ -488,7 +529,7 @@ pub unsafe extern "C" fn lpp_map_has_str(map: *mut c_void, key: *const c_char) -
         return 0;
     }
     let m = unsafe { &*(map as *mut LppMap) };
-    if m.len == 0 {
+    if m.len == 0 || !m.may_have_strings {
         return 0;
     }
     let mask = (m.cap - 1) as usize;
@@ -540,33 +581,12 @@ pub unsafe extern "C" fn lpp_map_remove(map: *mut c_void, key: i64) {
     if m.len == 0 {
         return;
     }
-    let mask = (m.cap - 1) as usize;
-    let h = hash_int(key);
-    let tag = ctrl_tag_int(h);
-    let mut idx = int_index(key, mask);
-    let start = idx;
-    let ctrl = m.ctrl;
-    let slots = m.slots;
-    loop {
-        let c = unsafe { *ctrl.add(idx) };
-        if c == CTRL_EMPTY {
-            return;
+    if let Some(idx) = unsafe { find_int(m, key) } {
+        if m.arc_values != 0 {
+            unsafe { lpp_arc_release((*m.slots.add(idx)).val as *mut c_void) };
         }
-        if c == tag {
-            let s = unsafe { &*slots.add(idx) };
-            if s.key == key {
-                if m.arc_values != 0 {
-                    unsafe { lpp_arc_release(s.val as *mut c_void) };
-                }
-                unsafe { *ctrl.add(idx) = CTRL_TOMB };
-                m.len -= 1;
-                return;
-            }
-        }
-        idx = (idx + 1) & mask;
-        if idx == start {
-            return;
-        }
+        unsafe { *m.ctrl.add(idx) = CTRL_TOMB };
+        m.len -= 1;
     }
 }
 
@@ -581,7 +601,7 @@ pub unsafe extern "C" fn lpp_map_remove_str(map: *mut c_void, key: *const c_char
         return;
     }
     let m = unsafe { &mut *(map as *mut LppMap) };
-    if m.len == 0 {
+    if m.len == 0 || !m.may_have_strings {
         return;
     }
     let mask = (m.cap - 1) as usize;
@@ -783,6 +803,7 @@ pub unsafe extern "C" fn lpp_map_clear(map: *mut c_void) {
         }
     }
     m.may_have_strings = false;
+    m.dense = true;
     unsafe { memset(m.ctrl.cast::<c_void>(), 0, cap) };
     m.len = 0;
     m.used_slots = 0;
@@ -804,6 +825,64 @@ pub unsafe extern "C" fn lpp_map_capacity(map: *mut c_void) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_slots_survive_tombstones_sparse_keys_and_string_conversion() {
+        unsafe {
+            let m = lpp_map_new();
+            for key in 0..12 {
+                lpp_map_put(m, key, 3 * key);
+            }
+            for key in 0..8 {
+                lpp_map_remove(m, key);
+            }
+            lpp_map_put(m, 1, 10);
+            assert_eq!(lpp_map_capacity(m), 16);
+            lpp_map_put(m, 1, 11);
+            assert_eq!(lpp_map_len(m), 5);
+            for key in [-1, 16, i64::MAX, i64::MIN] {
+                assert_eq!(lpp_map_has(m, key), 0);
+                lpp_map_remove(m, key);
+            }
+            lpp_map_put(m, i64::MIN, 91);
+            assert_eq!(lpp_map_get(m, i64::MIN), 91);
+            assert_eq!(lpp_map_get(m, 1), 11);
+            for key in 8..12 {
+                assert_eq!(lpp_map_get(m, key), 3 * key);
+            }
+
+            lpp_map_clear(m);
+            lpp_map_put(m, 4, 44);
+            let name = lpp_arc_alloc(2).cast::<c_char>();
+            *name = b'x' as c_char;
+            lpp_map_put_str(m, name, 55);
+            lpp_arc_release(name.cast());
+            assert_eq!(lpp_map_get(m, 4), 44);
+            assert_eq!(lpp_map_get_str(m, c"x".as_ptr()), 55);
+            lpp_arc_release(m);
+        }
+    }
+
+    #[test]
+    fn direct_growth_and_hash_conversion_transfer_arc_values_once() {
+        use crate::arc::refcount_cell;
+        use std::sync::atomic::Ordering;
+        unsafe {
+            let m = lpp_map_new_arc();
+            let value = lpp_arc_alloc(8);
+            for key in 0..512 {
+                lpp_map_put(m, key, value as i64);
+            }
+            lpp_map_put(m, 2, value as i64);
+            lpp_map_remove(m, 3);
+            lpp_map_put(m, -1, value as i64);
+            assert_eq!((*refcount_cell(value)).load(Ordering::Relaxed), 513);
+            lpp_map_clear(m);
+            assert_eq!((*refcount_cell(value)).load(Ordering::Relaxed), 1);
+            lpp_arc_release(m);
+            lpp_arc_release(value);
+        }
+    }
 
     #[test]
     fn aligned_and_signed_keys_survive_growth_and_tombstones() {
