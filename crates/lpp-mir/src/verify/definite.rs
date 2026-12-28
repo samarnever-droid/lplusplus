@@ -106,24 +106,26 @@ fn analyze_function(
     for parameter in program.function_parameters(function) {
         entry_state.insert(local_positions[parameter.index()]);
     }
-    let top = DenseBitSet::full(locals.len());
-    let mut inputs = vec![top.clone(); blocks.len()];
-    let mut outputs = vec![top.clone(); blocks.len()];
-    let mut block_gens: Vec<DenseBitSet> = Vec::with_capacity(blocks.len());
-    for (position, block_id) in blocks.iter().enumerate() {
-        let mut block_gen = DenseBitSet::empty(locals.len());
-        if reachable[position] {
-            let block = program.block(*block_id).unwrap();
-            for instruction_id in program.block_instructions(block) {
-                let instruction = program.instruction(*instruction_id).unwrap();
-                if let InstructionKind::Assign { target, .. } = instruction.kind {
-                    block_gen.insert(local_positions[target.index()]);
-                }
-            }
+    // Only outgoing states must survive a worklist visit. Keep the logical
+    // input/output budget above stable for callers that set explicit limits.
+    let mut outputs = vec![DenseBitSet::full(locals.len()); blocks.len()];
+    let read_input = |position: usize, outputs: &[DenseBitSet], state: &mut DenseBitSet| {
+        if position == entry {
+            state.copy_from(&entry_state);
+            return;
         }
-        block_gens.push(block_gen);
-    }
-    inputs[entry] = entry_state;
+        let mut preds = predecessors[position]
+            .iter()
+            .copied()
+            .filter(|&p| reachable[p]);
+        let first = preds
+            .next()
+            .expect("reachable non-entry block has a predecessor");
+        state.copy_from(&outputs[first]);
+        for pred in preds {
+            state.intersect_with(&outputs[pred]);
+        }
+    };
 
     // Worklist-based fixpoint over reachable blocks (O(E * words) instead of O(B^2 * words)).
     let mut worklist = VecDeque::with_capacity(blocks.len());
@@ -138,8 +140,7 @@ fn analyze_function(
     }
     let max_pops = limits.max_iterations.saturating_mul(reachable_count.max(1));
     let mut pops = 0usize;
-    let mut incoming = DenseBitSet::empty(locals.len());
-    let mut next_output = DenseBitSet::empty(locals.len());
+    let mut initialized = DenseBitSet::empty(locals.len());
 
     while let Some(position) = worklist.pop_front() {
         if pops >= max_pops {
@@ -165,24 +166,17 @@ fn analyze_function(
         pops += 1;
         in_worklist[position] = false;
 
-        if position == entry {
-            incoming.copy_from(&inputs[entry]);
-        } else {
-            incoming.copy_from(&top);
-            for &predecessor in &predecessors[position] {
-                if reachable[predecessor] {
-                    incoming.intersect_with(&outputs[predecessor]);
-                }
+        read_input(position, &outputs, &mut initialized);
+        // Assignments are usually sparse. Apply them in place instead of
+        // materializing another locals-wide bitset for every block.
+        let block = program.block(blocks[position]).unwrap();
+        for &id in program.block_instructions(block) {
+            if let InstructionKind::Assign { target, .. } = program.instruction(id).unwrap().kind {
+                initialized.insert(local_positions[target.index()]);
             }
         }
-        next_output.copy_from(&incoming);
-        next_output.union_with(&block_gens[position]);
-
-        if inputs[position] != incoming {
-            inputs[position].copy_from(&incoming);
-        }
-        if outputs[position] != next_output {
-            outputs[position].copy_from(&next_output);
+        if outputs[position] != initialized {
+            std::mem::swap(&mut outputs[position], &mut initialized);
             for &succ in &successors[position] {
                 if reachable[succ] && !in_worklist[succ] {
                     in_worklist[succ] = true;
@@ -197,7 +191,7 @@ fn analyze_function(
             continue;
         }
         let block = program.block(*block_id).unwrap();
-        let mut initialized = inputs[position].clone();
+        read_input(position, &outputs, &mut initialized);
         for instruction_id in program.block_instructions(block) {
             let instruction = program.instruction(*instruction_id).unwrap();
             report_uninitialized_reads(
@@ -395,12 +389,6 @@ impl DenseBitSet {
     fn intersect_with(&mut self, other: &Self) {
         for (word, other) in self.words.iter_mut().zip(&other.words) {
             *word &= *other;
-        }
-    }
-
-    fn union_with(&mut self, other: &Self) {
-        for (word, other) in self.words.iter_mut().zip(&other.words) {
-            *word |= *other;
         }
     }
 }

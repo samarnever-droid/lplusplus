@@ -86,6 +86,14 @@ impl MirPass for InlinePass {
         let agg_pod_cache = build_agg_pod_cache(program, context.types);
         let callers: Vec<_> = program.functions().map(|(id, _)| id).collect();
 
+        // Foreign code can observe task counters, even for a pure task.
+        let fuse_awaits = !self.explicit_only
+            && self.hot_callees.is_none()
+            && program.external_function_count() == 0
+            && callers
+                .iter()
+                .all(|&id| program.function_attrs(id).export_name.is_none());
+
         for caller_id in callers {
             let mut worklist: VecDeque<BasicBlockId> = {
                 let Some(caller) = program.function(caller_id) else {
@@ -149,7 +157,27 @@ impl MirPass for InlinePass {
                         continue;
                     }
 
-                    if !is_eligible_callee(
+                    let target = if program
+                        .function(callee_id)
+                        .is_some_and(|f| f.kind == MirFunctionKind::Async)
+                    {
+                        if !fuse_awaits
+                            || !matches!(callee, Operand::Function(_))
+                            || !is_single_def_immutable(&caller_facts, target)
+                            || !is_pure_int_task(program, context.types, callee_id, arguments.len())
+                        {
+                            continue;
+                        }
+                        let Some(result) = sole_immediate_await(
+                            program,
+                            caller_id,
+                            target,
+                            instructions.get(inst_idx + 1),
+                        ) else {
+                            continue;
+                        };
+                        result
+                    } else if is_eligible_callee(
                         program,
                         context.types,
                         &agg_pod_cache,
@@ -157,8 +185,10 @@ impl MirPass for InlinePass {
                         &capture_args,
                         &caller_facts,
                     ) {
+                        target
+                    } else {
                         continue;
-                    }
+                    };
 
                     inlined_closure |= matches!(callee, Operand::Copy(_));
                     if let Some(next_block) = inline_call_site(
@@ -516,6 +546,88 @@ fn is_inline_safe_type(
     }
 }
 
+// A straight-line, non-trapping integer computation cannot suspend, access
+// worker-local state, observe scheduling, or require a managed task payload.
+fn is_pure_int_task(
+    program: &MirProgram,
+    types: &TypeInterner,
+    id: MirFunctionId,
+    arity: usize,
+) -> bool {
+    use lpp_mir::BinaryOperator::{Add, BitAnd, BitOr, BitXor, Multiply, Subtract};
+    let callee = program.function(id).unwrap();
+    let attrs = program.function_attrs(id);
+    let is_int = |ty| matches!(types.kind(ty), TypeKind::Primitive(PrimitiveType::Int));
+    if attrs.is_noinline
+        || attrs.is_cold
+        || attrs.is_naked
+        || attrs.is_interrupt
+        || attrs.is_unsafe
+        || program.function_blocks(callee).len() != 1
+        || program.function_parameters(callee).len() != arity
+        || !program.function_captures(callee).is_empty()
+        || !is_int(callee.return_type)
+        || !program
+            .function_locals(callee)
+            .iter()
+            .all(|&l| is_int(program.local(l).unwrap().ty))
+    {
+        return false;
+    }
+
+    let block = program.block(callee.entry).unwrap();
+    let instructions = program.block_instructions(block);
+    matches!(block.terminator, Terminator::Return(Some(_)))
+        && instructions.len() <= MAX_INLINE_INSTRUCTIONS
+        && instructions.iter().all(|&i| {
+            matches!(
+                program.instruction(i).unwrap().kind,
+                InstructionKind::Assign {
+                    value: Rvalue::Use(_)
+                        | Rvalue::Binary {
+                            operator: Add | Subtract | Multiply | BitAnd | BitOr | BitXor,
+                            ..
+                        },
+                    ..
+                }
+            )
+        })
+}
+
+fn sole_immediate_await(
+    program: &MirProgram,
+    caller: MirFunctionId,
+    task: MirLocalId,
+    next: Option<&InstructionId>,
+) -> Option<MirLocalId> {
+    let next = *next?;
+    let InstructionKind::Assign {
+        target,
+        value: Rvalue::Await(Operand::Copy(local)),
+    } = program.instruction(next)?.kind
+    else {
+        return None;
+    };
+    if local != task || program.local(task)?.kind != MirLocalKind::Temporary {
+        return None;
+    }
+    for &id in program.function_blocks(program.function(caller)?) {
+        let block = program.block(id)?;
+        if lpp_mir::terminator_operands(block.terminator).contains(&Operand::Copy(task)) {
+            return None;
+        }
+        for &inst in program.block_instructions(block) {
+            if inst != next
+                && lpp_mir::instruction_operands(program, program.instruction(inst)?.kind)
+                    .contains(&Operand::Copy(task))
+            {
+                return None;
+            }
+        }
+    }
+    Some(target)
+}
+
 fn is_eligible_callee(
     program: &MirProgram,
     types: &TypeInterner,
@@ -808,7 +920,17 @@ fn inline_call_site(
             })?;
             spliced.push(assign_ret);
         }
-        spliced.extend_from_slice(&caller_block_insts[inst_idx + 1..]);
+        // For a fused async call, call_target is the await destination.
+        let mut resume = inst_idx + 1;
+        if program.function(callee_id).unwrap().kind == MirFunctionKind::Async {
+            let replacement = program.instruction(old_call_id).unwrap().kind;
+            program
+                .instruction_mut(caller_block_insts[resume])
+                .unwrap()
+                .kind = replacement;
+            resume += 1;
+        }
+        spliced.extend_from_slice(&caller_block_insts[resume..]);
         program.set_block_instructions(block_id, &spliced)?;
         return Ok(None);
     }

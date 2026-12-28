@@ -182,3 +182,33 @@ fn inlined_closure_allocation_requires_a_remaining_use() {
         );
     }
 }
+
+#[test]
+fn fuse_only_unobservable_immediately_awaited_integer_tasks() {
+    for (declarations, body, caller, expected_calls) in [
+        ("", "return x * 3 + 1", "print(calc(5).await)", 0),
+        (
+            "",
+            "return x * 3 + 1",
+            "t := calc(5)\n    print(t.await)\n    print(t.await)",
+            1,
+        ),
+        ("", "print(x)\n    return x", "print(calc(5).await)", 1),
+        ("", "return 8 / x", "print(calc(5).await)", 1),
+        (
+            "extern \"C\":\n    def lpp_async_tasks_completed() -> Int\n",
+            "return x + 1",
+            "print(calc(5).await)\n    print(lpp_async_tasks_completed())",
+            1,
+        ),
+    ] {
+        let source = format!(
+            "{declarations}\nasync def calc(x: Int) -> Int:\n    {body}\n\nasync def main():\n    {caller}\n"
+        );
+        let (mut program, types) = executable(&source);
+        assert_eq!(direct_call_count(&program), 1);
+        run_optimization_with_lto(&mut program, &types, OptimizationLevel::O3, true).unwrap();
+        assert!(verify_mir(&program, &types).is_empty());
+        assert_eq!(direct_call_count(&program), expected_calls, "{source}");
+    }
+}
