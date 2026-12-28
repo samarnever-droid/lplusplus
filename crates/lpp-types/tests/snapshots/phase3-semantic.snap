@@ -125,7 +125,7 @@ lists
   items [HirItemId(0), HirItemId(1), HirItemId(2)]
   match_arms []
 semantic-v4
-metrics SemanticMetrics { hir_nodes: 74, interned_types: 33, interned_type_lists: 5, type_list_entries: 6, inference_variables: 3, aggregate_facts: 0, place_facts: 1, enum_flow_facts: 0, builtin_facts: 0, trait_rules: 0, generic_instances: 1, minimum_payload_bytes: 3376 }
+metrics SemanticMetrics { hir_nodes: 74, interned_types: 34, interned_type_lists: 5, type_list_entries: 6, inference_variables: 3, aggregate_facts: 0, place_facts: 1, enum_flow_facts: 0, builtin_facts: 0, trait_rules: 0, generic_instances: 1, minimum_payload_bytes: 3388 }
 types
   TypeId(0) Error
   TypeId(1) Never
@@ -133,72 +133,73 @@ types
   TypeId(3) Primitive(Bool)
   TypeId(4) Primitive(Int)
   TypeId(5) Primitive(Float)
-  TypeId(6) Primitive(String)
-  TypeId(7) Primitive(Char)
-  TypeId(8) Primitive(U8)
-  TypeId(9) Primitive(U16)
-  TypeId(10) Primitive(U32)
-  TypeId(11) Primitive(I8)
-  TypeId(12) Primitive(I16)
-  TypeId(13) Primitive(I32)
-  TypeId(14) Primitive(StrSlice)
-  TypeId(15) Primitive(VectorI64x2)
-  TypeId(16) Primitive(U64)
-  TypeId(17) Primitive(USize)
-  TypeId(18) Primitive(ISize)
-  TypeId(19) Primitive(RawPtr)
-  TypeId(20) Nominal { definition: DefId(0), arguments: TypeListId(0) }
-  TypeId(21) Function { parameters: TypeListId(1), result: TypeId(20) }
-  TypeId(22) Tuple(TypeListId(1))
-  TypeId(23) Function { parameters: TypeListId(2), result: TypeId(22) }
-  TypeId(24) GenericParameter(TypeParamId(0))
-  TypeId(25) Function { parameters: TypeListId(3), result: TypeId(24) }
-  TypeId(26) List(TypeId(4))
-  TypeId(27) InferenceVariable(InferVarId(0))
-  TypeId(28) Function { parameters: TypeListId(2), result: TypeId(4) }
-  TypeId(29) InferenceVariable(InferVarId(1))
-  TypeId(30) Function { parameters: TypeListId(2), result: TypeId(29) }
-  TypeId(31) Tuple(TypeListId(4))
-  TypeId(32) InferenceVariable(InferVarId(2))
+  TypeId(6) Primitive(F32)
+  TypeId(7) Primitive(String)
+  TypeId(8) Primitive(Char)
+  TypeId(9) Primitive(U8)
+  TypeId(10) Primitive(U16)
+  TypeId(11) Primitive(U32)
+  TypeId(12) Primitive(I8)
+  TypeId(13) Primitive(I16)
+  TypeId(14) Primitive(I32)
+  TypeId(15) Primitive(StrSlice)
+  TypeId(16) Primitive(VectorI64x2)
+  TypeId(17) Primitive(U64)
+  TypeId(18) Primitive(USize)
+  TypeId(19) Primitive(ISize)
+  TypeId(20) Primitive(RawPtr)
+  TypeId(21) Nominal { definition: DefId(0), arguments: TypeListId(0) }
+  TypeId(22) Function { parameters: TypeListId(1), result: TypeId(21) }
+  TypeId(23) Tuple(TypeListId(1))
+  TypeId(24) Function { parameters: TypeListId(2), result: TypeId(23) }
+  TypeId(25) GenericParameter(TypeParamId(0))
+  TypeId(26) Function { parameters: TypeListId(3), result: TypeId(25) }
+  TypeId(27) List(TypeId(4))
+  TypeId(28) InferenceVariable(InferVarId(0))
+  TypeId(29) Function { parameters: TypeListId(2), result: TypeId(4) }
+  TypeId(30) InferenceVariable(InferVarId(1))
+  TypeId(31) Function { parameters: TypeListId(2), result: TypeId(30) }
+  TypeId(32) Tuple(TypeListId(4))
+  TypeId(33) InferenceVariable(InferVarId(2))
 type_lists
   TypeListId(0) []
-  TypeListId(1) [TypeId(4), TypeId(6)]
+  TypeListId(1) [TypeId(4), TypeId(7)]
   TypeListId(2) [TypeId(4)]
-  TypeListId(3) [TypeId(24)]
-  TypeListId(4) [TypeId(29), TypeId(6)]
+  TypeListId(3) [TypeId(25)]
+  TypeListId(4) [TypeId(30), TypeId(7)]
 inference
-  InferVarId(0) InferenceVariable { parent: InferVarId(0), type_id: TypeId(27), level: InferenceLevel(1), origin: Some(OriginId(15)), binding: Some(TypeId(26)), rank: 0 }
-  InferVarId(1) InferenceVariable { parent: InferVarId(1), type_id: TypeId(29), level: InferenceLevel(1), origin: Some(OriginId(22)), binding: Some(TypeId(4)), rank: 0 }
-  InferVarId(2) InferenceVariable { parent: InferVarId(2), type_id: TypeId(32), level: InferenceLevel(1), origin: Some(OriginId(25)), binding: Some(TypeId(31)), rank: 0 }
+  InferVarId(0) InferenceVariable { parent: InferVarId(0), type_id: TypeId(28), level: InferenceLevel(1), origin: Some(OriginId(15)), binding: Some(TypeId(27)), rank: 0 }
+  InferVarId(1) InferenceVariable { parent: InferVarId(1), type_id: TypeId(30), level: InferenceLevel(1), origin: Some(OriginId(22)), binding: Some(TypeId(4)), rank: 0 }
+  InferVarId(2) InferenceVariable { parent: InferVarId(2), type_id: TypeId(33), level: InferenceLevel(1), origin: Some(OriginId(25)), binding: Some(TypeId(32)), rank: 0 }
 assignments
   expression ExprId(0) Some(TypeId(4))
   expression ExprId(1) Some(TypeId(4))
-  expression ExprId(2) Some(TypeId(26))
-  expression ExprId(3) Some(TypeId(28))
-  expression ExprId(4) Some(TypeId(26))
+  expression ExprId(2) Some(TypeId(27))
+  expression ExprId(3) Some(TypeId(29))
+  expression ExprId(4) Some(TypeId(27))
   expression ExprId(5) Some(TypeId(4))
   expression ExprId(6) Some(TypeId(4))
   expression ExprId(7) Some(TypeId(4))
-  expression ExprId(8) Some(TypeId(6))
-  expression ExprId(9) Some(TypeId(22))
-  expression ExprId(10) Some(TypeId(22))
-  expression ExprId(11) Some(TypeId(24))
+  expression ExprId(8) Some(TypeId(7))
+  expression ExprId(9) Some(TypeId(23))
+  expression ExprId(10) Some(TypeId(23))
+  expression ExprId(11) Some(TypeId(25))
   local LocalId(0) Some(TypeId(4))
-  local LocalId(1) Some(TypeId(26))
-  local LocalId(2) Some(TypeId(22))
-  local LocalId(3) Some(TypeId(24))
+  local LocalId(1) Some(TypeId(27))
+  local LocalId(2) Some(TypeId(23))
+  local LocalId(3) Some(TypeId(25))
   type_ref TypeRefId(0) Some(TypeId(4))
-  type_ref TypeRefId(1) Some(TypeId(6))
+  type_ref TypeRefId(1) Some(TypeId(7))
   type_ref TypeRefId(2) Some(TypeId(4))
   type_ref TypeRefId(3) Some(TypeId(4))
-  type_ref TypeRefId(4) Some(TypeId(6))
-  type_ref TypeRefId(5) Some(TypeId(22))
+  type_ref TypeRefId(4) Some(TypeId(7))
+  type_ref TypeRefId(5) Some(TypeId(23))
   type_ref TypeRefId(6) Some(TypeId(4))
-  type_ref TypeRefId(7) Some(TypeId(24))
-  type_ref TypeRefId(8) Some(TypeId(24))
-  item HirItemId(0) Some(TypeId(21))
-  item HirItemId(1) Some(TypeId(23))
-  item HirItemId(2) Some(TypeId(25))
+  type_ref TypeRefId(7) Some(TypeId(25))
+  type_ref TypeRefId(8) Some(TypeId(25))
+  item HirItemId(0) Some(TypeId(22))
+  item HirItemId(1) Some(TypeId(24))
+  item HirItemId(2) Some(TypeId(26))
 aggregate_facts
 place_facts
   expression ExprId(6) ListIndex
