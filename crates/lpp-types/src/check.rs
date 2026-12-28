@@ -27,7 +27,7 @@ pub struct ShadowInferenceOptions {
 impl Default for ShadowInferenceOptions {
     fn default() -> Self {
         Self {
-            work_units: 1_000_000,
+            work_units: 20_000_000,
             max_type_depth: TypeWorkBudget::DEFAULT_MAX_DEPTH,
             trait_limits: TraitSolverLimits::default(),
             instance_limits: InstanceLimits::default(),

@@ -170,10 +170,10 @@ def parse_args(args: list[str]):
             link_flags.extend([a, args[i + 1]])
             i += 1
         elif a.startswith(("-I", "-D", "-U", "-std=", "-isystem", "-iquote", "-include", "-W", "-f", "-m", "-g")):
-            # Keep compile flags; drop -fPIC/-fpic/-flto for IR emission consistency
+            # Keep compile flags; drop -fPIC/-fpic/-flto/-msse*/-mavx* for scalar IR emission consistency
             if a in ("-fPIC", "-fpic", "-fPIE", "-fpie"):
                 pass
-            elif a.startswith("-flto"):
+            elif a.startswith(("-flto", "-msse", "-mavx", "-mfma", "-mbmi", "-mpopcnt")):
                 pass
             else:
                 clang_compile_flags.append(a)

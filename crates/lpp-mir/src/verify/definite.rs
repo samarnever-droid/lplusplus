@@ -13,8 +13,8 @@ pub struct DefiniteInitializationLimits {
 impl Default for DefiniteInitializationLimits {
     fn default() -> Self {
         Self {
-            max_state_words: 16_000_000,
-            max_iterations: 1_000_000,
+            max_state_words: 512_000_000,
+            max_iterations: 8_000_000,
         }
     }
 }

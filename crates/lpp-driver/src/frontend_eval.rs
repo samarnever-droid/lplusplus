@@ -173,7 +173,11 @@ pub fn check_in_memory(
         }]
     })?;
 
-    let work_units = package.expressions.len().saturating_mul(10).max(1_000_000);
+    let work_units = package
+        .expressions
+        .len()
+        .saturating_mul(100)
+        .max(20_000_000);
     let mut inference = infer_hir_package(
         &package,
         ShadowInferenceOptions {

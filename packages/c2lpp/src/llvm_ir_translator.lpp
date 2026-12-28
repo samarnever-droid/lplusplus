@@ -3925,7 +3925,57 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
     if str_starts_with(callee, "@llvm.va_start"):
         list_push(out, str_concat(ind, str_concat("_va_init(", str_concat(arg_exprs[0], ", _va)\n"))))
         return
-    if str_starts_with(callee, "@llvm.va_end") || str_starts_with(callee, "@llvm.lifetime.") || str_starts_with(callee, "@llvm.dbg.") || str_starts_with(callee, "@llvm.prefetch.") || str_starts_with(callee, "@llvm.assume") || str_starts_with(callee, "@llvm.experimental."):
+    if callee == "@llvm.x86.sse2.pause":
+        if !m.freestanding:
+            list_push(out, str_concat(ind, "cpu_pause()\n"))
+        return
+    if callee == "@llvm.x86.sse2.mfence" || callee == "@llvm.x86.sse2.lfence" || callee == "@llvm.x86.sse2.sfence":
+        list_push(out, str_concat(ind, "memory_barrier()\n"))
+        return
+    if str_starts_with(callee, "@llvm.va_end") || str_starts_with(callee, "@llvm.lifetime.") || str_starts_with(callee, "@llvm.dbg.") || str_starts_with(callee, "@llvm.prefetch.") || str_starts_with(callee, "@llvm.assume") || str_starts_with(callee, "@llvm.experimental.") || str_starts_with(callee, "@llvm.invariant.end.") || str_starts_with(callee, "@llvm.sideeffect"):
+        return
+    if str_starts_with(callee, "@llvm.invariant.start.") || str_starts_with(callee, "@llvm.is.constant."):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, " = 0\n")))
+        return
+    if str_starts_with(callee, "@llvm.launder.invariant.group.") || str_starts_with(callee, "@llvm.strip.invariant.group."):
+        if str_len(lhs) > 0 && len(arg_exprs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(arg_exprs[0], "\n")))))
+        return
+    if callee == "@llvm.x86.addcarry.64" && len(arg_exprs) >= 3:
+        if str_len(lhs) > 0:
+            ind2 := str_concat(ind, "    ")
+            list_push(out, str_concat(ind, "if true:\n"))
+            list_push(out, str_concat(ind2, str_concat("_ac_c := (", str_concat(arg_exprs[0], ") & 1\n"))))
+            list_push(out, str_concat(ind2, str_concat("_ac_a := ", str_concat(arg_exprs[1], "\n"))))
+            list_push(out, str_concat(ind2, str_concat("_ac_b := ", str_concat(arg_exprs[2], "\n"))))
+            list_push(out, str_concat(ind2, "_ac_s1 := _ac_a + _ac_b\n"))
+            list_push(out, str_concat(ind2, "_ac_c1 := 0\n"))
+            list_push(out, str_concat(ind2, "mut _ac_co := 0\n"))
+            list_push(out, str_concat(ind2, "if (_ac_s1 as U64) < (_ac_a as U64):\n"))
+            list_push(out, str_concat(ind2, "    _ac_co = 1\n"))
+            list_push(out, str_concat(ind2, "_ac_s2 := _ac_s1 + _ac_c\n"))
+            list_push(out, str_concat(ind2, "if (_ac_s2 as U64) < (_ac_s1 as U64):\n"))
+            list_push(out, str_concat(ind2, "    _ac_co = 1\n"))
+            list_push(out, str_concat(ind2, str_concat(lhs, " = _ac_co\n")))
+            list_push(out, str_concat(ind2, str_concat(lhs, "_1 = _ac_s2\n")))
+        return
+    if callee == "@llvm.x86.subborrow.64" && len(arg_exprs) >= 3:
+        if str_len(lhs) > 0:
+            ind2 := str_concat(ind, "    ")
+            list_push(out, str_concat(ind, "if true:\n"))
+            list_push(out, str_concat(ind2, str_concat("_sb_b := (", str_concat(arg_exprs[0], ") & 1\n"))))
+            list_push(out, str_concat(ind2, str_concat("_sb_x := ", str_concat(arg_exprs[1], "\n"))))
+            list_push(out, str_concat(ind2, str_concat("_sb_y := ", str_concat(arg_exprs[2], "\n"))))
+            list_push(out, str_concat(ind2, "_sb_d1 := _sb_x - _sb_y\n"))
+            list_push(out, str_concat(ind2, "mut _sb_bo := 0\n"))
+            list_push(out, str_concat(ind2, "if (_sb_x as U64) < (_sb_y as U64):\n"))
+            list_push(out, str_concat(ind2, "    _sb_bo = 1\n"))
+            list_push(out, str_concat(ind2, "_sb_d2 := _sb_d1 - _sb_b\n"))
+            list_push(out, str_concat(ind2, "if (_sb_d1 as U64) < (_sb_b as U64):\n"))
+            list_push(out, str_concat(ind2, "    _sb_bo = 1\n"))
+            list_push(out, str_concat(ind2, str_concat(lhs, " = _sb_bo\n")))
+            list_push(out, str_concat(ind2, str_concat(lhs, "_1 = _sb_d2\n")))
         return
     if str_starts_with(callee, "@llvm.va_copy"):
         list_push(out, str_concat(ind, str_concat("memcpy(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], ", 24)\n"))))))

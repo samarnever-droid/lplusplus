@@ -460,7 +460,11 @@ fn prepare_compiled_mir(
     }
     let t1 = std::time::Instant::now();
 
-    let work_units = package.expressions.len().saturating_mul(10).max(1_000_000);
+    let work_units = package
+        .expressions
+        .len()
+        .saturating_mul(100)
+        .max(20_000_000);
     let inference_options = ShadowInferenceOptions {
         work_units,
         ..Default::default()
