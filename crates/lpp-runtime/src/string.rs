@@ -54,10 +54,17 @@ fn is_ws(c: u8) -> bool {
 pub unsafe extern "C" fn lpp_str_concat(a: *const c_char, b: *const c_char) -> *mut c_char {
     let ab = unsafe { cstr_bytes(a) };
     let bb = unsafe { cstr_bytes(b) };
-    let mut out = Vec::with_capacity(ab.len() + bb.len());
-    out.extend_from_slice(ab);
-    out.extend_from_slice(bb);
-    unsafe { arc_string(&out) }
+    let len = ab.len() + bb.len();
+    let out = unsafe { lpp_arc_alloc((len + 1) as i64) }.cast::<u8>();
+    if out.is_null() {
+        return unsafe { lpp_empty_str() }.cast();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(ab.as_ptr(), out, ab.len());
+        std::ptr::copy_nonoverlapping(bb.as_ptr(), out.add(ab.len()), bb.len());
+        *out.add(len) = 0;
+    }
+    out.cast()
 }
 
 /// `str_repeat(s, n)` — ARC-allocated `s` repeated `n` times. `n <= 0` (or an
@@ -373,6 +380,31 @@ pub unsafe extern "C" fn lpp_str_lower(s: *const c_char) -> *mut c_char {
     unsafe { arc_string(&out) }
 }
 
+// Both u64::MAX and the signed minimum (including its sign) fit in 20
+// bytes. Emit pairs backwards, leaving the final NUL to arc_string.
+fn decimal(mut magnitude: u64, negative: bool) -> *mut c_char {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while magnitude >= 100 {
+        let pair = (magnitude % 100) as u8;
+        magnitude /= 100;
+        pos -= 2;
+        buf[pos] = b'0' + pair / 10;
+        buf[pos + 1] = b'0' + pair % 10;
+    }
+    pos -= 1;
+    buf[pos] = b'0' + (magnitude % 10) as u8;
+    if magnitude >= 10 {
+        pos -= 1;
+        buf[pos] = b'0' + (magnitude / 10) as u8;
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    unsafe { arc_string(&buf[pos..]) }
+}
+
 /// `int_to_str(val)` — decimal, matching C `snprintf("%lld")`.
 ///
 /// # Safety
@@ -380,8 +412,7 @@ pub unsafe extern "C" fn lpp_str_lower(s: *const c_char) -> *mut c_char {
 /// Caller must invoke this string FFI entry point according to the L++ C ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_int_to_str(val: i64) -> *mut c_char {
-    let s = val.to_string();
-    unsafe { arc_string(s.as_bytes()) }
+    decimal(val.unsigned_abs(), val < 0)
 }
 
 /// `u64_to_str(a)` — unsigned decimal, matching C `snprintf("%llu")`.
@@ -391,8 +422,7 @@ pub unsafe extern "C" fn lpp_int_to_str(val: i64) -> *mut c_char {
 /// Caller must invoke this string FFI entry point according to the L++ C ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lpp_u64_to_str(a: i64) -> *mut c_char {
-    let s = (a as u64).to_string();
-    unsafe { arc_string(s.as_bytes()) }
+    decimal(a as u64, false)
 }
 
 /// `u64_to_hex(a)` — lowercase hex, matching C `snprintf("%llx")`.
@@ -515,7 +545,7 @@ pub unsafe extern "C" fn lpp_str_eq(a: *const c_char, b: *const c_char) -> i64 {
     if a.is_null() || b.is_null() {
         return 0;
     }
-    i64::from(unsafe { cstr_bytes(a) } == unsafe { cstr_bytes(b) })
+    i64::from(unsafe { libc::strcmp(a, b) } == 0)
 }
 
 /// # Safety
@@ -719,6 +749,32 @@ mod tests {
         mix(h, b.len() as i64);
         for &byte in b {
             mix(h, i64::from(byte));
+        }
+    }
+
+    #[test]
+    fn decimal_formats_boundaries_and_internal_zeroes() {
+        for n in [
+            i64::MIN,
+            -10001,
+            -100,
+            -1,
+            0,
+            9,
+            10,
+            99,
+            100,
+            10001,
+            i64::MAX,
+        ] {
+            unsafe {
+                let signed = lpp_int_to_str(n);
+                let unsigned = lpp_u64_to_str(n);
+                assert_eq!(cstr_bytes(signed), n.to_string().as_bytes());
+                assert_eq!(cstr_bytes(unsigned), (n as u64).to_string().as_bytes());
+                crate::arc::lpp_arc_release(signed.cast());
+                crate::arc::lpp_arc_release(unsigned.cast());
+            }
         }
     }
 

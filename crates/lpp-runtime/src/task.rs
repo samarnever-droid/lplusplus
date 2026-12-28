@@ -13,7 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
@@ -44,16 +44,20 @@ type TaskQueueItem = (usize, Arc<TaskHandle>);
 
 struct TaskHandle {
     worker_owns: AtomicBool,
-    finished: AtomicBool,
+    completion: AtomicU8,
     done_mu: Mutex<()>,
     done_cv: Condvar,
 }
 
 impl TaskHandle {
+    const RUNNING: u8 = 0;
+    const WAITING: u8 = 1;
+    const FINISHED: u8 = 2;
+
     fn new() -> Self {
         Self {
             worker_owns: AtomicBool::new(true),
-            finished: AtomicBool::new(false),
+            completion: AtomicU8::new(Self::RUNNING),
             done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
         }
@@ -61,13 +65,18 @@ impl TaskHandle {
 
     #[inline]
     fn is_finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+        self.completion.load(Ordering::Acquire) == Self::FINISHED
     }
 
     fn mark_finished(&self) {
-        let _guard = self.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.finished.store(true, Ordering::Release);
-        self.done_cv.notify_all();
+        // Registration and completion share one modification order. If
+        // completion wins, no waiter can subsequently enter the condvar.
+        // Otherwise synchronize with the waiter's check-and-sleep via
+        // done_mu, including when several threads await the same task.
+        if self.completion.swap(Self::FINISHED, Ordering::Release) == Self::WAITING {
+            let _guard = self.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.done_cv.notify_all();
+        }
     }
 
     fn wait_cooperatively(&self, pool: &'static TaskPool) {
@@ -76,12 +85,16 @@ impl TaskHandle {
                 continue;
             }
             let guard = self.done_mu.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.is_finished() {
-                let _guard = self
-                    .done_cv
-                    .wait_while(guard, |_| !self.is_finished())
-                    .unwrap_or_else(|e| e.into_inner());
-            }
+            let _ = self.completion.compare_exchange(
+                Self::RUNNING,
+                Self::WAITING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            let _guard = self
+                .done_cv
+                .wait_while(guard, |_| !self.is_finished())
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -453,8 +466,9 @@ pub unsafe extern "C" fn lpp_task_new(
             .unwrap_or_else(|e| e.into_inner());
         shard.insert(raw as usize, Arc::clone(&handle));
     }
-    // Retain one ARC reference for the queued/worker execution slot.
-    unsafe { lpp_arc_retain(raw) };
+    // This fresh allocation has yet to escape. Initialize the caller
+    // and worker references before publishing the payload to the queue.
+    unsafe { (*crate::arc::refcount_cell(raw)).store(2, Ordering::Relaxed) };
     enqueue_task(pool, (raw as usize, handle));
     raw
 }
@@ -564,6 +578,22 @@ mod tests {
     use crate::tuple::lpp_tuple_alloc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn completion_wakes_concurrent_waiters_and_remains_observable() {
+        let handle = TaskHandle::new();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| handle.wait_cooperatively(task_pool()));
+            }
+            while handle.completion.load(Ordering::Acquire) == TaskHandle::RUNNING {
+                std::thread::yield_now();
+            }
+            handle.mark_finished();
+        });
+        handle.wait_cooperatively(task_pool());
+        assert!(handle.is_finished());
+    }
 
     #[test]
     fn task_layout_matches_c() {

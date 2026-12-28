@@ -9,7 +9,7 @@
 //! contract, where `lpp_slice_init` fills a `storage` block the compiler
 //! reserved.
 
-use libc::{c_char, c_void, strlen};
+use libc::{c_char, c_void, strnlen};
 
 use crate::arc::{lpp_arc_alloc, lpp_weak_generation, lpp_weak_get};
 use crate::list::{lpp_list_get, lpp_list_len};
@@ -67,7 +67,10 @@ pub unsafe extern "C" fn lpp_slice_init(
         runtime_panic(&format!("invalid slice range: start {start}, len {length}"));
     }
     let source_length = if kind == 0 {
-        unsafe { strlen(base as *const libc::c_char) as i64 }
+        // A valid view only needs the prefix through its exclusive end.
+        // For an invalid range strnlen still returns the exact length.
+        let end = usize::try_from(start + length).unwrap_or(usize::MAX);
+        unsafe { strnlen(base.cast(), end) as i64 }
     } else {
         unsafe { lpp_list_len(base) }
     };
