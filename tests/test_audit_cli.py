@@ -149,9 +149,10 @@ def test_native_cli(lpp, runtime, work):
 
     for name in ("list_vector_rejected.lpp", "variadic_vector_rejected.lpp"):
         fixture = ROOT / "tests" / name
-        assert "check OK" in run(lpp, "--check", fixture).stdout
+        checked = run(lpp, "--check", fixture, status=1)
+        assert "VectorListElement" in checked.stderr, checked.stderr
         rejected = run(lpp, "-c", fixture, "-o", work / "unsupported.o", status=1)
-        assert "E5001" in rejected.stderr and "vector" in rejected.stderr, rejected.stderr
+        assert "VectorListElement" in rejected.stderr, rejected.stderr
 
     pin = work / "pin.lpp"
     pin.write_text(
