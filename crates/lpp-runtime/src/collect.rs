@@ -30,7 +30,7 @@
 //! cross-thread transfer/mutation of the same graph.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard};
 
@@ -52,10 +52,10 @@ pub type LppTraceFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 /// Buffered possible roots that trigger an opportunistic collection.
 const COLLECT_THRESHOLD: usize = 512;
 
-// The hosted runtime owns the high bits of the flags word. During a
-// trial the collector has exclusive access and uses these bits for a
-// one-based node index. No scratch index survives a round or changes
-// the header size.
+// The hosted runtime owns the high bits of the flags word. A buffered
+// root uses them for a one-based position under the root mutex. The
+// exclusive collector drains the buffer before tracing, reusing those
+// bits for a one-based trial index. Neither use changes the header size.
 const SLOT_SHIFT: u32 = 3;
 const FLAGS: u32 = (1 << SLOT_SHIFT) - 1;
 #[cfg(not(test))]
@@ -76,7 +76,7 @@ static REGISTRY: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 /// acyclic candidate doesn't postpone a collection of the remaining roots.
 #[derive(Default)]
 struct RootBuffer {
-    candidates: HashSet<usize>,
+    candidates: Vec<usize>,
     buffered_since_collection: usize,
 }
 
@@ -204,7 +204,23 @@ pub(crate) fn deregister(ptr: *mut c_void) {
     let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
     if flags & ARC_FLAG_BUFFERED != 0 {
         let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-        buffer.candidates.remove(&(ptr as usize));
+        // Another removal may have moved us while we waited for the mutex.
+        let slot = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) } >> SLOT_SHIFT;
+        let index = if slot as usize == MAX_SLOT {
+            buffer
+                .candidates
+                .iter()
+                .position(|&addr| addr == ptr as usize)
+                .expect("buffered overflow root")
+        } else {
+            slot as usize - 1
+        };
+        let removed = buffer.candidates.swap_remove(index);
+        debug_assert_eq!(removed, ptr as usize);
+        if let Some(&moved) = buffer.candidates.get(index) {
+            let flags = unsafe { (*flags_cell(moved as *mut c_void)).load(Ordering::Acquire) };
+            store_slot(moved, (index + 1).min(MAX_SLOT), flags);
+        }
     }
     if unsafe { destructor_of(ptr) }.is_none() {
         with_registry(|registry| {
@@ -219,12 +235,19 @@ pub(crate) fn note_possible_root_buffer(ptr: *mut c_void) {
     if flags & ARC_FLAG_BUFFERED != 0 {
         return;
     }
-    let previous = unsafe { (*flags_cell(ptr)).fetch_or(ARC_FLAG_BUFFERED, Ordering::AcqRel) };
-    if previous & ARC_FLAG_BUFFERED != 0 {
-        return; // another thread buffered it first
-    }
     let mut buffer = ROOT_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    buffer.candidates.insert(ptr as usize);
+    // Serialize the first insertion and publish the index together with
+    // BUFFERED. The caller holds a reference and excludes trial deletion.
+    let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
+    if flags & ARC_FLAG_BUFFERED != 0 {
+        return;
+    }
+    buffer.candidates.push(ptr as usize);
+    store_slot(
+        ptr as usize,
+        buffer.candidates.len().min(MAX_SLOT),
+        flags | ARC_FLAG_BUFFERED,
+    );
     buffer.buffered_since_collection = buffer.buffered_since_collection.saturating_add(1);
     if buffer.buffered_since_collection >= COLLECT_THRESHOLD && !IN_COLLECTOR.with(Cell::get) {
         COLLECTION_REQUESTED.with(|requested| requested.set(true));
@@ -369,7 +392,7 @@ unsafe fn collect_round() -> usize {
         overflow: HashMap::new(),
         edges: Vec::with_capacity(buffer.candidates.len()),
     };
-    for addr in buffer.candidates.drain() {
+    for addr in buffer.candidates.drain(..) {
         let flags = unsafe { (*flags_cell(addr as *mut c_void)).load(Ordering::Acquire) };
         store_slot(addr, 0, flags & !ARC_FLAG_BUFFERED);
         trial.visit(addr);
@@ -446,7 +469,9 @@ unsafe fn collect_round() -> usize {
         let base = base as usize;
         deregister(ptr);
         unsafe {
-            (*generation_cell(ptr)).fetch_add(1, Ordering::Release);
+            // Exclusive trial deletion is the only writer of this generation.
+            let generation = (*generation_cell(ptr)).load(Ordering::Relaxed);
+            (*generation_cell(ptr)).store(generation.wrapping_add(1), Ordering::Release);
             (*magic_cell(ptr)).store(0, Ordering::Release);
             (*flags_cell(ptr)).store(0, Ordering::Release);
         }
