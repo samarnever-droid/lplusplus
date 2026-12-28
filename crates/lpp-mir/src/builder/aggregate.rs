@@ -198,10 +198,19 @@ impl MirBuilder<'_> {
             TypeKind::Nominal { .. } => {
                 self.ensure_aggregate(ty, origin)?;
             }
-            TypeKind::List(element)
-            | TypeKind::Slice(element)
-            | TypeKind::Task(element)
-            | TypeKind::Ptr(element) => {
+            TypeKind::List(element) => {
+                if matches!(
+                    self.types.interner.kind(element),
+                    TypeKind::Primitive(PrimitiveType::VectorI64x2)
+                ) {
+                    return Err(self.error(
+                        origin,
+                        MirBuildErrorKind::Unsupported(UnsupportedConstruct::VectorListElement),
+                    ));
+                }
+                self.ensure_type_aggregates(element, origin)?;
+            }
+            TypeKind::Slice(element) | TypeKind::Task(element) | TypeKind::Ptr(element) => {
                 self.ensure_type_aggregates(element, origin)?;
             }
             TypeKind::Tuple(elements) => {

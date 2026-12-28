@@ -111,6 +111,7 @@ pub enum UnsupportedConstruct {
     UnresolvedName,
     FormattedString,
     ParameterDefault,
+    VectorListElement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
