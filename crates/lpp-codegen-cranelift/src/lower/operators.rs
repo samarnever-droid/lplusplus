@@ -296,12 +296,16 @@ impl<'m> Lowering<'m> {
                 Ok(())
             }
             Terminator::Return(operand) => {
+                let transferred = lpp_codegen_api::ownership_lowering::transferable_return(
+                    inst.program,
+                    inst.function,
+                    *operand,
+                    &self.shared_types,
+                )
+                .filter(|&local| !self.stack_locals.contains_key(&(inst.mir_id, local)));
                 let return_value = if let Some(operand) = operand {
                     let value = self.operand_value(inst, builder, operand)?;
-                    // A managed return retains for the caller: the
-                    // exit pass below releases the slot's own
-                    // reference, not the caller's.
-                    if is_managed(inst.types, inst.function.return_type) {
+                    if transferred.is_none() && is_managed(inst.types, inst.function.return_type) {
                         self.arc_retain(builder, value);
                     }
                     Some(value)
@@ -310,7 +314,7 @@ impl<'m> Lowering<'m> {
                 };
                 // The exit release pass: every managed slot that still
                 // owns a reference releases it, in declaration order.
-                self.exit_release_pass(inst, builder);
+                self.exit_release_pass(inst, builder, transferred);
                 let values: Vec<Value> = return_value.into_iter().collect();
                 builder.ins().return_(&values);
                 Ok(())

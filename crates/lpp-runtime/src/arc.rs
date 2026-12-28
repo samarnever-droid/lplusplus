@@ -4,13 +4,13 @@
 //! **identical ABI**: same header layout, same immortal sentinel, same
 //! memory ordering (acq_rel atomic retain/release, relaxed local fast
 //! path), same generation protocol for weak handles, same allocator
-//! (libc calloc/free — the C runtime's own allocator, so object
-//! identity and recycling behavior match byte for byte). The v1 C
+//! (libc calloc/free with bounded reuse of small plain blocks). The v1 C
 //! runtime remains the behavioral reference — see
 //! `tests/runtime_gate.rs`, which runs differential sequences against
 //! both implementations.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use libc::{c_void, calloc, free};
 
@@ -24,12 +24,27 @@ use crate::layout::{
 /// C reference keeps it `static` (unexported), and generated objects reach
 /// generations only through `lpp_weak_generation`, never this global, so it
 /// is deliberately NOT part of the exported ABI. First allocation gets
-/// generation 2 (`fetch_add(1) + 1`, starting at 1) — the same off-by-one
+/// generation 2 (starting at 1) — the same off-by-one
 /// the C runtime has, deliberately.
-static GENERATION_COUNTER: AtomicI32 = AtomicI32::new(1);
+// Only the low word is public. Keep the epoch internally to reject stale
+// allocation records even if another thread frees and recycles the address.
+static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn next_generation() -> i32 {
-    GENERATION_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
+// Reserve the last epoch for uncached allocation. The public generation
+// keeps wrapping, but a TLS size record can never become valid again.
+const UNCACHED_EPOCH: u64 = (u32::MAX as u64) << 32;
+
+fn advance_generation(current: u64) -> u64 {
+    current.checked_add(1).unwrap_or(UNCACHED_EPOCH)
+}
+
+fn next_generation() -> u64 {
+    let previous = GENERATION_COUNTER
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(advance_generation(n))
+        })
+        .unwrap();
+    advance_generation(previous)
 }
 
 // The hidden header lives `ARC_HEADER_SIZE` bytes before the payload.
@@ -107,6 +122,39 @@ pub(crate) fn is_valid_arc_ptr(ptr: *const c_void) -> bool {
     magic == ARC_MAGIC
 }
 
+// The compact ABI has no size field. Track a small window of allocations
+// on this thread, and fall back to libc for misses (including remote drops).
+// Recent entries are non-owning addresses and are never dereferenced.
+const CACHE_CLASSES: usize = 8;
+const RECENT: usize = 8;
+#[derive(Clone, Copy)]
+struct Allocation {
+    address: usize,
+    generation: u64,
+    class: usize,
+}
+
+struct PlainBlocks {
+    free: [Cell<*mut c_void>; CACHE_CLASSES],
+    recent: [Cell<Option<Allocation>>; RECENT],
+}
+
+impl Drop for PlainBlocks {
+    fn drop(&mut self) {
+        for slot in &self.free {
+            unsafe { free(slot.get()) };
+        }
+    }
+}
+
+thread_local! {
+    // One block per size class, at most 416 bytes plus allocator overhead.
+    static PLAIN_BLOCKS: PlainBlocks = const { PlainBlocks {
+        free: [const { Cell::new(std::ptr::null_mut()) }; CACHE_CLASSES],
+        recent: [const { Cell::new(None) }; RECENT],
+    }};
+}
+
 /// Allocate an ARC object with an optional type-specific destructor.
 ///
 /// The common header is 16 bytes. When a destructor exists, its 8-byte
@@ -136,16 +184,49 @@ pub unsafe extern "C" fn lpp_arc_alloc_with_destructor(
     else {
         return std::ptr::null_mut();
     };
-    let base = unsafe { calloc(1, total_size as libc::size_t) };
+    let class =
+        if !has_destructor && payload_size <= CACHE_CLASSES * 8 && payload_size.is_multiple_of(8) {
+            payload_size / 8
+        } else {
+            0
+        };
+    let cached = if class != 0 {
+        PLAIN_BLOCKS
+            .try_with(|cache| cache.free[class - 1].take())
+            .unwrap_or_default()
+    } else {
+        std::ptr::null_mut()
+    };
+    let base = if cached.is_null() {
+        unsafe { calloc(1, total_size as libc::size_t) }
+    } else {
+        // The header stays invalid until the fresh generation is installed.
+        unsafe {
+            cached
+                .cast::<u8>()
+                .add(ARC_HEADER_SIZE)
+                .write_bytes(0, payload_size)
+        };
+        cached
+    };
     if base.is_null() {
         return std::ptr::null_mut();
     }
     let header_base = unsafe { base.cast::<u8>().add(destructor_prefix) };
     let payload = unsafe { header_base.add(ARC_HEADER_SIZE) }.cast::<c_void>();
+    let generation = next_generation();
+    if class != 0 && generation < UNCACHED_EPOCH {
+        let _ = PLAIN_BLOCKS.try_with(|cache| {
+            cache.recent[generation as usize % RECENT].set(Some(Allocation {
+                address: base as usize,
+                generation,
+                class,
+            }));
+        });
+    }
     unsafe {
-        (*magic_cell(payload)).store(ARC_MAGIC, Ordering::Release);
         (*refcount_cell(payload)).store(1, Ordering::Relaxed);
-        (*generation_cell(payload)).store(next_generation(), Ordering::Relaxed);
+        (*generation_cell(payload)).store(generation as i32, Ordering::Relaxed);
         (*flags_cell(payload)).store(
             if has_destructor { ARC_FLAG_HAS_DTOR } else { 0 },
             Ordering::Relaxed,
@@ -156,6 +237,7 @@ pub unsafe extern "C" fn lpp_arc_alloc_with_destructor(
                 .cast::<Option<unsafe extern "C" fn(*mut c_void)>>();
             cell.write(Some(dtor));
         }
+        (*magic_cell(payload)).store(ARC_MAGIC, Ordering::Release);
     }
     payload
 }
@@ -253,15 +335,37 @@ pub unsafe extern "C" fn lpp_arc_replace_owned(
 /// base (which may precede the common header by eight bytes).
 unsafe fn drop_arc(ptr: *mut c_void) {
     lpp__runtime_drop_count.fetch_add(1, Ordering::Relaxed);
-    if unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) } & ARC_FLAG_COLLECTIBLE != 0 {
+    let flags = unsafe { (*flags_cell(ptr)).load(Ordering::Acquire) };
+    if flags & ARC_FLAG_COLLECTIBLE != 0 {
         crate::collect::deregister(ptr);
     }
     let (destructor, base) = unsafe { destructor_and_allocation_base(ptr) };
     unsafe {
-        (*generation_cell(ptr)).fetch_add(1, Ordering::Release);
+        let generation = (*generation_cell(ptr)).fetch_add(1, Ordering::Release);
         (*magic_cell(ptr)).store(0, Ordering::Release);
         if let Some(f) = destructor {
             f(ptr);
+        } else if flags & ARC_FLAG_COLLECTIBLE == 0 {
+            let cached = PLAIN_BLOCKS.try_with(|cache| {
+                let Some(entry) = cache.recent[generation as usize % RECENT].take() else {
+                    return false;
+                };
+                if entry.address != base as usize
+                    || entry.generation as i32 != generation
+                    || entry.generation >> 32 != GENERATION_COUNTER.load(Ordering::Relaxed) >> 32
+                {
+                    return false;
+                }
+                let slot = &cache.free[entry.class - 1];
+                if !slot.get().is_null() {
+                    return false;
+                }
+                slot.set(base);
+                true
+            });
+            if cached == Ok(true) {
+                return;
+            }
         }
         free(base);
     }
@@ -454,6 +558,35 @@ mod tests {
                 b2i(epos)
             ));
             out
+        }
+    }
+
+    #[test]
+    fn generation_epoch_cannot_wrap_back_into_cache() {
+        assert_eq!(advance_generation(u32::MAX as u64), 1 << 32);
+        assert_eq!(advance_generation(u64::MAX), UNCACHED_EPOCH);
+    }
+
+    #[test]
+    fn plain_cache_reinitializes_each_size_and_rejects_stale_weak_handles() {
+        unsafe {
+            for size in (8..=64).step_by(8) {
+                let first = lpp_arc_alloc(size);
+                first.cast::<u8>().write_bytes(0xab, size as usize);
+                let generation = lpp_weak_generation(first);
+                lpp_arc_release(first);
+                assert_eq!(lpp_weak_get(first as i64, generation), 0);
+                let next = lpp_arc_alloc(size);
+                assert_eq!(first, next);
+                assert_ne!(generation, lpp_weak_generation(next));
+                assert_eq!(lpp_weak_get(first as i64, generation), 0);
+                assert!(
+                    std::slice::from_raw_parts(next.cast::<u8>(), size as usize)
+                        .iter()
+                        .all(|&b| b == 0)
+                );
+                lpp_arc_release_local(next);
+            }
         }
     }
 

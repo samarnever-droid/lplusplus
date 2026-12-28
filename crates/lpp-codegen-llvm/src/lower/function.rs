@@ -2112,6 +2112,13 @@ impl<'a> FnCtx<'a> {
                 ));
             }
             Terminator::Return(operand) => {
+                let transferred = lpp_codegen_api::ownership_lowering::transferable_return(
+                    self.program,
+                    self.function,
+                    *operand,
+                    &self.plan.shared_types,
+                )
+                .filter(|&local| !self.plan.stack_locals.contains_key(&(self.mir_id, local)));
                 let ret_val = if let Some(op) = operand
                     && !is_void_type(self.types, self.function.return_type)
                 {
@@ -2120,7 +2127,7 @@ impl<'a> FnCtx<'a> {
                     let signed =
                         is_signed_integer_kind(Some(self.types.kind(self.function.return_type)));
                     let coerced = self.coerce(&vn, vt, expected, signed);
-                    if is_managed(self.types, self.function.return_type) {
+                    if transferred.is_none() && is_managed(self.types, self.function.return_type) {
                         self.arc_retain(&coerced);
                     }
                     Some((expected, coerced))
@@ -2130,7 +2137,7 @@ impl<'a> FnCtx<'a> {
 
                 for &local in self.program.function_locals(self.function) {
                     let desc = self.program.local(local).expect("l");
-                    if matches!(desc.kind, MirLocalKind::Capture) {
+                    if Some(local) == transferred || matches!(desc.kind, MirLocalKind::Capture) {
                         continue;
                     }
                     if self.plan.stack_locals.contains_key(&(self.mir_id, local)) {

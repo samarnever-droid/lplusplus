@@ -188,6 +188,11 @@ impl MirPass for InlinePass {
                 }
                 let _ = mutated_block;
             }
+            if !self.explicit_only && self.hot_callees.is_none() {
+                fold_pod_bindings(program, caller_id, &agg_pod_cache).map_err(|_| PassFailure {
+                    message: "MIR storage exhausted folding POD bindings",
+                })?;
+            }
             if inlined_closure {
                 remove_unused_closures(program, context.types, caller_id).map_err(|_| {
                     PassFailure {
@@ -198,6 +203,95 @@ impl MirPass for InlinePass {
         }
         Ok(())
     }
+}
+
+// A fresh POD result followed immediately by its only copy can be written
+// straight to the final binding. This avoids a second owner (or a byte copy
+// for Frame slots). Restrict both definitions to the same block and keep
+// mutable bindings, managed fields and other uses out of this rewrite.
+fn fold_pod_bindings(
+    program: &mut MirProgram,
+    caller: MirFunctionId,
+    pod: &BTreeMap<TypeId, bool>,
+) -> Result<(), lpp_mir::StorageExhausted> {
+    let function = program.function(caller).unwrap();
+    if !program.function_locals(function).iter().any(|&local| {
+        let desc = program.local(local).unwrap();
+        desc.kind == MirLocalKind::User && !desc.mutable && pod.get(&desc.ty) == Some(&true)
+    }) {
+        return Ok(());
+    }
+    let blocks = program.function_blocks(function).to_vec();
+    let mut reads = BTreeMap::<MirLocalId, usize>::new();
+    let mut defs = BTreeMap::<MirLocalId, usize>::new();
+    let mut read = |op| {
+        if let Operand::Copy(local) = op {
+            *reads.entry(local).or_default() += 1;
+        }
+    };
+    for &block in &blocks {
+        let block = program.block(block).unwrap();
+        for &id in program.block_instructions(block) {
+            let kind = program.instruction(id).unwrap().kind;
+            let target = match kind {
+                InstructionKind::Assign { target, .. } => target,
+                InstructionKind::Store { place, .. } => program.place(place).unwrap().root,
+            };
+            *defs.entry(target).or_default() += 1;
+            lpp_mir::instruction_operands(program, kind)
+                .into_iter()
+                .for_each(&mut read);
+        }
+        lpp_mir::terminator_operands(block.terminator)
+            .into_iter()
+            .for_each(&mut read);
+    }
+    for block in blocks {
+        let ids = program
+            .block_instructions(program.block(block).unwrap())
+            .to_vec();
+        let mut kept = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            if let InstructionKind::Assign {
+                target: dst,
+                value: Rvalue::Use(Operand::Copy(src)),
+            } = program.instruction(id).unwrap().kind
+                && let Some(&prev) = kept.last()
+                && let InstructionKind::Assign { target, value } =
+                    program.instruction(prev).unwrap().kind
+                && target == src
+                && matches!(
+                    value,
+                    Rvalue::Call {
+                        callee: Operand::Function(_),
+                        ..
+                    } | Rvalue::ConstructStruct { .. }
+                        | Rvalue::ConstructVariant { .. }
+                )
+                && reads.get(&src) == Some(&1)
+                && defs.get(&src) == Some(&1)
+                && defs.get(&dst) == Some(&1)
+            {
+                let from = program.local(src).unwrap();
+                let to = program.local(dst).unwrap();
+                if from.kind == MirLocalKind::Temporary
+                    && to.kind == MirLocalKind::User
+                    && !to.mutable
+                    && from.ty == to.ty
+                    && pod.get(&to.ty) == Some(&true)
+                {
+                    program.instruction_mut(prev).unwrap().kind =
+                        InstructionKind::Assign { target: dst, value };
+                    continue;
+                }
+            }
+            kept.push(id);
+        }
+        if kept.len() != ids.len() {
+            program.set_block_instructions(block, &kept)?;
+        }
+    }
+    Ok(())
 }
 
 // After devirtualization the capsule and copies of it can have no remaining

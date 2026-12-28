@@ -232,13 +232,20 @@ impl<'m> Lowering<'m> {
     /// The exit release pass: every heap-managed local of the function, in
     /// declaration order (the interpreter's rule at `Return`), skipping
     /// stack-allocated `Frame` locals.
-    pub(super) fn exit_release_pass(&mut self, inst: &Inst, builder: &mut FunctionBuilder) {
+    pub(super) fn exit_release_pass(
+        &mut self,
+        inst: &Inst,
+        builder: &mut FunctionBuilder,
+        transferred: Option<MirLocalId>,
+    ) {
         for &local in inst.program.function_locals(inst.function) {
             let descriptor = inst
                 .program
                 .local(local)
                 .expect("validated MIR retains locals");
-            if matches!(descriptor.kind, lpp_mir::MirLocalKind::Capture) {
+            if Some(local) == transferred
+                || matches!(descriptor.kind, lpp_mir::MirLocalKind::Capture)
+            {
                 continue;
             }
             if self.stack_locals.contains_key(&(inst.mir_id, local)) {

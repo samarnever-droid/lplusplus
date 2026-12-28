@@ -360,3 +360,23 @@ fn select_stack_locals(
         .filter(|local| !rejected.contains(local))
         .collect()
 }
+
+/// A returned local already owns one reference that exit cleanup would
+/// release. Transfer it to the caller instead. Captures borrow their
+/// environment's reference, and collectible slots keep the normal release
+/// path so possible roots are still buffered.
+pub fn transferable_return(
+    program: &MirProgram,
+    function: &MirFunction,
+    operand: Option<Operand>,
+    shared_types: &BTreeSet<TypeId>,
+) -> Option<MirLocalId> {
+    let Operand::Copy(local) = operand? else {
+        return None;
+    };
+    let desc = program.local(local)?;
+    (desc.kind != MirLocalKind::Capture
+        && desc.ty == function.return_type
+        && !shared_types.contains(&desc.ty))
+    .then_some(local)
+}
