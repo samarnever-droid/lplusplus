@@ -2057,3 +2057,43 @@ def main():
         "expected Child() + default Child() + Parent() to all heap-allocate (got {allocs})"
     );
 }
+
+#[test]
+fn optimized_frame_copies_preserve_integer_fields_and_enum_tags() {
+    let cp = pipeline(
+        r#"
+struct Point:
+    x: Int
+    y: Int
+
+enum Shape:
+    Empty
+    Dot(n: Int)
+    Line(a: Int, b: Int)
+
+def main():
+    mut total := 0
+    for i in 0..31:
+        p := Point(i + total, i * 3)
+        q := p
+        mut shape := Shape.Empty
+        if i % 3 == 1:
+            shape = Shape.Dot(q.y)
+        elif i % 3 == 2:
+            shape = Shape.Line(q.x, q.y)
+        other := shape
+        match other:
+            Empty:
+                total = total + 1
+            Dot(n):
+                total = total - n
+            Line(a, b):
+                total = total + a + b
+    print(total)
+"#,
+    );
+    let expected = run_arc_oracle(&cp);
+    let module =
+        compile_with_options(&cp, Target::host(), OptLevel::O3, false, None, None).unwrap();
+    assert_eq!(link_and_run(&module.object, "frame_words"), (expected, 0));
+}

@@ -278,10 +278,16 @@ impl<'m> Lowering<'m> {
                 let _ = aggregate;
                 // The subject is a plain read (no retain — the
                 // interpreter's rule); the tag is the I64 at offset 0.
-                let subject_value = self.operand_value(inst, builder, subject)?;
-                let tag = builder
-                    .ins()
-                    .load(cltypes::I64, MemFlags::new(), subject_value, 0);
+                let tag = if let Operand::Copy(local) = subject
+                    && let Some(words) = inst.frame_words.get(local)
+                {
+                    builder.use_var(words[0])
+                } else {
+                    let subject_value = self.operand_value(inst, builder, subject)?;
+                    builder
+                        .ins()
+                        .load(cltypes::I64, MemFlags::new(), subject_value, 0)
+                };
                 let target_blocks: Vec<Block> = inst
                     .program
                     .switch_targets(*targets)

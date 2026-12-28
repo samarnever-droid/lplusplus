@@ -126,6 +126,99 @@ fn can_accumulate(
 }
 
 impl<'m> Lowering<'m> {
+    // Split small integer-only Frame aggregates into SSA variables. Require
+    // every use to be a field read, tag switch or copy between such frames.
+    // Reject a whole type on any exception so a copy chain can never cross
+    // between the scalar and address representations.
+    fn scalar_frames(
+        &self,
+        program: &MirProgram,
+        types: &TypeInterner,
+        id: MirFunctionId,
+        function: &MirFunction,
+    ) -> BTreeMap<MirLocalId, usize> {
+        let mut candidates = BTreeMap::new();
+        let local_ty = |l| program.local(l).unwrap().ty;
+        for &local in program.function_locals(function) {
+            let Some(&size) = self.stack_locals.get(&(id, local)) else {
+                continue;
+            };
+            if size == 0
+                || size > 32
+                || !size.is_multiple_of(8)
+                || program.function_parameters(function).contains(&local)
+            {
+                continue;
+            }
+            let Some(agg) = self.aggregates.aggregate_for(local_ty(local)) else {
+                continue;
+            };
+            let layout = &self.layouts[&agg];
+            if layout.total_size == size
+                && layout
+                    .struct_fields
+                    .iter()
+                    .chain(layout.variant_fields.iter().flatten())
+                    .all(|slot| {
+                        matches!(types.kind(slot.ty), TypeKind::Primitive(PrimitiveType::Int))
+                            && slot.offset.is_multiple_of(8)
+                    })
+            {
+                candidates.insert(local, size as usize / 8);
+            }
+        }
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let mut rejected = BTreeSet::new();
+        let mut reject = |op| {
+            if let Operand::Copy(local) = op
+                && candidates.contains_key(&local)
+            {
+                rejected.insert(local_ty(local));
+            }
+        };
+        for &bid in program.function_blocks(function) {
+            let block = program.block(bid).unwrap();
+            for &iid in program.block_instructions(block) {
+                let kind = program.instruction(iid).unwrap().kind;
+                if let InstructionKind::Assign { target, value } = kind {
+                    match value {
+                        Rvalue::Use(Operand::Copy(src))
+                            if candidates.contains_key(&src)
+                                && candidates.contains_key(&target)
+                                && local_ty(src) == local_ty(target) =>
+                        {
+                            continue;
+                        }
+                        Rvalue::ConstructStruct { .. } | Rvalue::ConstructVariant { .. } => {}
+                        Rvalue::Load(place)
+                            if !candidates.contains_key(&target)
+                                && matches!(
+                                    program.place_projections(program.place(place).unwrap()),
+                                    [PlaceProjection::Field(_)]
+                                        | [PlaceProjection::Downcast(_), PlaceProjection::Field(_)]
+                                ) =>
+                        {
+                            continue;
+                        }
+                        _ => reject(Operand::Copy(target)),
+                    }
+                }
+                lpp_mir::instruction_operands(program, kind)
+                    .into_iter()
+                    .for_each(&mut reject);
+            }
+            if !matches!(block.terminator, Terminator::SwitchEnum { .. }) {
+                lpp_mir::terminator_operands(block.terminator)
+                    .into_iter()
+                    .for_each(&mut reject);
+            }
+        }
+        candidates.retain(|&local, _| !rejected.contains(&local_ty(local)));
+        candidates
+    }
+
     pub(super) fn lower_function(
         &mut self,
         program: &MirProgram,
@@ -231,6 +324,7 @@ impl<'m> Lowering<'m> {
                 let env_val = param_vals[0];
                 let variable = Variable::new(next_var);
                 builder.declare_var(variable, cltypes::I64);
+                next_var += 1;
                 builder.def_var(variable, env_val);
                 for (i, &local) in capture_locals.iter().enumerate() {
                     let view =
@@ -259,6 +353,26 @@ impl<'m> Lowering<'m> {
                 user_index += 1;
             }
 
+            let mut frame_words = HashMap::new();
+            if !debug_info
+                && self.module.isa().flags().opt_level()
+                    == cranelift_codegen::settings::OptLevel::Speed
+            {
+                for (local, count) in self.scalar_frames(program, types, mir_id, function) {
+                    if !used_locals.contains(&local) {
+                        continue;
+                    }
+                    let mut words = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let word = Variable::new(next_var);
+                        next_var += 1;
+                        builder.declare_var(word, cltypes::I64);
+                        words.push(word);
+                    }
+                    frame_words.insert(local, words);
+                }
+            }
+
             // Zero-init only reachable non-parameter value locals; the 4B
             // invariant keeps the reads sound. Non-escaping `Frame` POD
             // structs/tuples sit directly in a sized `StackSlot` (0 B heap,
@@ -267,7 +381,7 @@ impl<'m> Lowering<'m> {
                 if !used_locals.contains(&local) {
                     continue;
                 }
-                if !params.contains(&local) {
+                if !params.contains(&local) && !frame_words.contains_key(&local) {
                     let variable = *local_vars.get(&local).expect("local variable");
                     if let Some(&stack_bytes) = self.stack_locals.get(&(mir_id, local)) {
                         let slot = builder.func.create_sized_stack_slot(StackSlotData {
@@ -317,6 +431,7 @@ impl<'m> Lowering<'m> {
                 program,
                 types,
                 local_vars: &local_vars,
+                frame_words: &frame_words,
                 env_var,
                 capture_slots: &capture_slots,
                 mir_id,

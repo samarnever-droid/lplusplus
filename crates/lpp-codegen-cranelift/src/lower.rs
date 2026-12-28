@@ -124,6 +124,7 @@ struct Inst<'a> {
     program: &'a MirProgram,
     types: &'a TypeInterner,
     local_vars: &'a HashMap<MirLocalId, Variable>,
+    frame_words: &'a HashMap<MirLocalId, Vec<Variable>>,
     env_var: Option<Variable>,
     capture_slots: &'a HashMap<MirLocalId, u32>,
     mir_id: MirFunctionId,

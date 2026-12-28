@@ -15,6 +15,40 @@ impl<'m> Lowering<'m> {
             .ty;
         let is_void = is_void_type(inst.types, target_ty);
 
+        if let Some(words) = inst.frame_words.get(&target) {
+            let (start, fields) = match value {
+                Rvalue::Use(Operand::Copy(src)) => {
+                    for (&dst, &source) in words.iter().zip(&inst.frame_words[src]) {
+                        let val = builder.use_var(source);
+                        builder.def_var(dst, val);
+                    }
+                    return Ok(());
+                }
+                Rvalue::ConstructStruct { fields, .. } => (0, fields),
+                Rvalue::ConstructVariant {
+                    variant, fields, ..
+                } => {
+                    let ordinal = inst.program.variant(*variant).unwrap().ordinal;
+                    let tag = builder.ins().iconst(cltypes::I64, i64::from(ordinal));
+                    builder.def_var(words[0], tag);
+                    (1, fields)
+                }
+                _ => unreachable!("scalar frame definition checked before lowering"),
+            };
+            let values = inst.program.operands(*fields);
+            for (idx, &word) in words[start..].iter().enumerate() {
+                let v = if let Some(op) = values.get(idx) {
+                    let v = self.operand_value(inst, builder, op)?;
+                    coerce_to(builder, v, cltypes::I64)
+                } else {
+                    // Define inactive payload words too, so whole-value copies
+                    // never read an undefined variable on a shorter variant.
+                    builder.ins().iconst(cltypes::I64, 0)
+                };
+                builder.def_var(word, v);
+            }
+            return Ok(());
+        }
         let produced = match value {
             Rvalue::Use(operand) => {
                 if let Operand::Copy(src) = operand
@@ -408,7 +442,11 @@ impl<'m> Lowering<'m> {
                     inst.mir_id,
                     false,
                 )?;
-                if resolution.steps.is_empty() {
+                if let Some(words) = inst.frame_words.get(&resolution.root)
+                    && let [PlaceStep::Field { offset, .. }] = resolution.steps.as_slice()
+                {
+                    Some(builder.use_var(words[*offset as usize / 8]))
+                } else if resolution.steps.is_empty() {
                     Some(self.operand_value(inst, builder, &Operand::Copy(resolution.root))?)
                 } else {
                     let base = self.place_chain_base(inst, builder, &resolution)?;
