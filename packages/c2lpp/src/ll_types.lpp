@@ -774,6 +774,45 @@ def ll_emit_cpp_abi_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool, d
     if !map_has(defined_syms, "@__dso_handle"):
         fputs("def __c2lpp_ga___dso_handle() -> Int:\n", fp)
         fputs("    return 0\n\n", fp)
+    if !map_has(defined_syms, "@stdin"):
+        fputs("def __c2lpp_ga_stdin() -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        b := static_zero_buf(9017, 24)\n", fp)
+        fputs("        if _ld64(b) == 0:\n", fp)
+        fputs("            mr := static_zero_buf(9018, 4)\n", fp)
+        fputs("            _st8(mr, 114)\n", fp)
+        fputs("            _st64(b, fdopen(0, mr))\n", fp)
+        fputs("        return b\n\n", fp)
+    if !map_has(defined_syms, "@stdout"):
+        fputs("def __c2lpp_ga_stdout() -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        b := static_zero_buf(9017, 24)\n", fp)
+        fputs("        if _ld64(b + 8) == 0:\n", fp)
+        fputs("            mw := static_zero_buf(9019, 4)\n", fp)
+        fputs("            _st8(mw, 119)\n", fp)
+        fputs("            _st64(b + 8, fdopen(1, mw))\n", fp)
+        fputs("        return b + 8\n\n", fp)
+    if !map_has(defined_syms, "@stderr"):
+        fputs("def __c2lpp_ga_stderr() -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        b := static_zero_buf(9017, 24)\n", fp)
+        fputs("        if _ld64(b + 16) == 0:\n", fp)
+        fputs("            mw := static_zero_buf(9019, 4)\n", fp)
+        fputs("            _st8(mw, 119)\n", fp)
+        fputs("            _st64(b + 16, fdopen(2, mw))\n", fp)
+        fputs("        return b + 16\n\n", fp)
+    if !map_has(defined_syms, "@_ZTVN10__cxxabiv117__class_type_infoE"):
+        fputs("def __c2lpp_ga__ZTVN10__cxxabiv117__class_type_infoE() -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        return static_zero_buf(9014, 128)\n\n", fp)
+    if !map_has(defined_syms, "@_ZTVN10__cxxabiv120__si_class_type_infoE"):
+        fputs("def __c2lpp_ga__ZTVN10__cxxabiv120__si_class_type_infoE() -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        return static_zero_buf(9015, 128)\n\n", fp)
+    if !map_has(defined_syms, "@_ZTVN10__cxxabiv121__vmi_class_type_infoE"):
+        fputs("def __c2lpp_ga__ZTVN10__cxxabiv121__vmi_class_type_infoE() -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        return static_zero_buf(9016, 128)\n\n", fp)
     if !map_has(defined_syms, "@__cxa_guard_acquire"):
         fputs("def __cxa_guard_acquire(guard_ptr: Int) -> Int:\n", fp)
         fputs("    if _ld8(guard_ptr) != 0:\n", fp)
@@ -2238,6 +2277,72 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
         ll_emit_wglob_registry(fp)
     ll_emit_i128_helpers(fp, safety_mode, freestanding)
 
+def ll_emit_native_f32_libm_wrappers(fp: RawPtr):
+    fputs("extern \"C\":\n", fp)
+    fputs("    def acosf(x: F32) -> F32\n", fp)
+    fputs("    def asinf(x: F32) -> F32\n", fp)
+    fputs("    def atanf(x: F32) -> F32\n", fp)
+    fputs("    def atan2f(y: F32, x: F32) -> F32\n", fp)
+    fputs("    def cosf(x: F32) -> F32\n", fp)
+    fputs("    def sinf(x: F32) -> F32\n", fp)
+    fputs("    def tanf(x: F32) -> F32\n", fp)
+    fputs("    def fmodf(x: F32, y: F32) -> F32\n", fp)
+    fputs("    def sqrtf(x: F32) -> F32\n", fp)
+    fputs("    def powf(x: F32, y: F32) -> F32\n", fp)
+    fputs("    def expf(x: F32) -> F32\n", fp)
+    fputs("    def logf(x: F32) -> F32\n", fp)
+    fputs("    def ldexpf(x: F32, exp: I32) -> F32\n", fp)
+    fputs("    def floorf(x: F32) -> F32\n", fp)
+    fputs("    def ceilf(x: F32) -> F32\n", fp)
+    fputs("    def roundf(x: F32) -> F32\n", fp)
+    fputs("    def truncf(x: F32) -> F32\n", fp)
+    fputs("    def rintf(x: F32) -> F32\n", fp)
+    fputs("    def fabsf(x: F32) -> F32\n", fp)
+    fputs("    def copysignf(x: F32, y: F32) -> F32\n", fp)
+    fputs("    def fmaf(a: F32, b: F32, c: F32) -> F32\n", fp)
+    fputs("    def coshf(x: F32) -> F32\n", fp)
+    fputs("    def sinhf(x: F32) -> F32\n", fp)
+    fputs("    def tanhf(x: F32) -> F32\n", fp)
+    fputs("    def hypotf(x: F32, y: F32) -> F32\n", fp)
+    fputs("    def cbrtf(x: F32) -> F32\n", fp)
+    fputs("    def log10f(x: F32) -> F32\n", fp)
+    fputs("    def exp2f(x: F32) -> F32\n", fp)
+    fputs("    def log2f(x: F32) -> F32\n", fp)
+    fputs("    def acoshf(x: F32) -> F32\n", fp)
+    fputs("    def asinhf(x: F32) -> F32\n", fp)
+    fputs("    def atanhf(x: F32) -> F32\n\n", fp)
+    u1 := ["acosf", "asinf", "atanf", "cosf", "sinf", "tanf", "sqrtf", "expf", "logf", "floorf", "ceilf", "roundf", "truncf", "rintf", "fabsf", "coshf", "sinhf", "tanhf", "cbrtf", "log10f", "exp2f", "log2f", "acoshf", "asinhf", "atanhf"]
+    mut i := 0
+    while i < len(u1):
+        fn_n := u1[i]
+        fputs(str_concat("def _c2lpp_f32_", str_concat(fn_n, "(x: Float) -> Float:\n")), fp)
+        fputs(str_concat("    return ", str_concat(fn_n, "(x as F32) as Float\n\n")), fp)
+        i = i + 1
+    u2 := ["atan2f", "fmodf", "powf", "copysignf", "hypotf"]
+    i = 0
+    while i < len(u2):
+        fn_n := u2[i]
+        fputs(str_concat("def _c2lpp_f32_", str_concat(fn_n, "(a: Float, b: Float) -> Float:\n")), fp)
+        fputs(str_concat("    return ", str_concat(fn_n, "(a as F32, b as F32) as Float\n\n")), fp)
+        i = i + 1
+    fputs("def _c2lpp_f32_ldexpf(x: Float, e: Int) -> Float:\n", fp)
+    fputs("    return ldexpf(x as F32, e as I32) as Float\n\n", fp)
+    fputs("def _c2lpp_f32_fmaf(a: Float, b: Float, c: Float) -> Float:\n", fp)
+    fputs("    return fmaf(a as F32, b as F32, c as F32) as Float\n\n", fp)
+
+def ll_emit_xcall_unit_tree(fp: RawPtr, unit_names: List[Str], lo: Int, hi: Int, ind: Str):
+    if lo >= hi:
+        fputs(str_concat(ind, "return 0\n"), fp)
+        return
+    if lo + 1 == hi:
+        fputs(str_concat(ind, str_concat("return _c2lpp_xcall_", str_concat(unit_names[lo], "(fid, sig_h, args_ptr, ret_ptr)\n"))), fp)
+        return
+    mid := (lo + hi) / 2
+    fputs(str_concat(ind, str_concat("if u < ", str_concat(int_to_str(mid), ":\n"))), fp)
+    ll_emit_xcall_unit_tree(fp, unit_names, lo, mid, str_concat(ind, "    "))
+    fputs(str_concat(ind, "else:\n"), fp)
+    ll_emit_xcall_unit_tree(fp, unit_names, mid, hi, str_concat(ind, "    "))
+
 def ll_emit_shared_runtime_file(out_path: Str, safety_mode: Bool, uses_pthreads: Bool, freestanding: Bool, unit_names: List[Str]) -> Int:
     tmp_path := str_concat(out_path, ".tmp")
     fp := fopen(tmp_path, "w")
@@ -2246,6 +2351,8 @@ def ll_emit_shared_runtime_file(out_path: Str, safety_mode: Bool, uses_pthreads:
             return 1
     empty_defs := map_new()
     ll_emit_runtime_prelude_ex(fp, 64, safety_mode, uses_pthreads, freestanding, empty_defs)
+    if !freestanding:
+        ll_emit_native_f32_libm_wrappers(fp)
     if len(unit_names) > 0:
         fputs("extern \"C\":\n", fp)
         mut ui := 0
@@ -2261,11 +2368,23 @@ def ll_emit_shared_runtime_file(out_path: Str, safety_mode: Bool, uses_pthreads:
             fputs(str_concat("    c2lpp_init_", str_concat(unit_names[ui], "()\n")), fp)
             ui = ui + 1
         fputs("\n", fp)
+        fputs("def _c2lpp_xcall_unit(u: Int, fid: Int, sig_h: Int, args_ptr: Int, ret_ptr: Int) -> Int:\n", fp)
+        ll_emit_xcall_unit_tree(fp, unit_names, 0, len(unit_names), "    ")
+        fputs("\n", fp)
         fputs("def _c2lpp_xcall_all(fid: Int, sig_h: Int, args_ptr: Int, ret_ptr: Int) -> Int:\n", fp)
+        fputs("    unsafe:\n", fp)
+        fputs("        cache := static_zero_buf(9013, 65536)\n", fp)
+        fputs("        slot := ((((fid ^ ((fid as U64 >> (17 as U64)) as Int)) & 4095) * 16) + cache)\n", fp)
+        fputs("        if _ld64(slot) == fid:\n", fp)
+        fputs("            cu := _ld64(slot + 8)\n", fp)
+        fputs("            if cu > 0:\n", fp)
+        fputs("                return _c2lpp_xcall_unit(cu - 1, fid, sig_h, args_ptr, ret_ptr)\n", fp)
         ui = 0
         while ui < len(unit_names):
-            fputs(str_concat("    if _c2lpp_xcall_", str_concat(unit_names[ui], "(fid, sig_h, args_ptr, ret_ptr) != 0:\n")), fp)
-            fputs("        return 1\n", fp)
+            fputs(str_concat("        if _c2lpp_xcall_", str_concat(unit_names[ui], "(fid, sig_h, args_ptr, ret_ptr) != 0:\n")), fp)
+            fputs("            _st64(slot, fid)\n", fp)
+            fputs(str_concat("            _st64(slot + 8, ", str_concat(int_to_str(ui + 1), ")\n")), fp)
+            fputs("            return 1\n", fp)
             ui = ui + 1
         fputs("    return 0\n\n", fp)
     else:

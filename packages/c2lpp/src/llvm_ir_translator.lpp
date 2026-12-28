@@ -766,6 +766,9 @@ def ll_is_f32_libm_fn(sym: Str) -> Bool:
 def ll_is_cpp_abi_fn(sym: Str) -> Bool:
     return sym == "@_Znwm" || sym == "@_Znam" || sym == "@_ZdlPv" || sym == "@_ZdaPv" || sym == "@_ZdlPvm" || sym == "@_ZdaPvm" || sym == "@__cxa_atexit" || sym == "@__cxa_guard_acquire" || sym == "@__cxa_guard_release" || sym == "@__cxa_guard_abort" || sym == "@__cxa_pure_virtual"
 
+def ll_is_libc_varargs_fn(sym: Str) -> Bool:
+    return sym == "@open" || sym == "@open64" || sym == "@openat" || sym == "@openat64" || sym == "@fcntl" || sym == "@fcntl64" || sym == "@ioctl" || sym == "@syscall" || sym == "@mremap" || sym == "@prctl" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@sscanf" || sym == "@__isoc99_sscanf" || sym == "@dprintf" || sym == "@asprintf" || sym == "@execl" || sym == "@execlp" || sym == "@execle"
+
 def ll_parse_global_ctors_line(m: LLModule, rhs: Str):
     # Parse: appending global [N x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @fn, ptr null }, ...]
     br := str_find(rhs, "[")
@@ -4265,8 +4268,9 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         else:
             target_name = ll_sanitize_name(str_substr(callee, 1, str_len(callee) - 1))
 
-        # Check if defined variadic function -> pack extra args into shadow stack
-        if map_has(m.func_varargs, callee) && map_get(m.func_varargs, callee) == 1 && map_has(m.func_ids, callee):
+        # Check if defined variadic function (or cross-TU user variadic function) -> pack extra args into shadow stack
+        is_user_va := (map_has(m.func_varargs, callee) && map_get(m.func_varargs, callee) == 1) || (str_len(m.unit_id) > 0 && map_has(m.extern_varargs, callee) && map_get(m.extern_varargs, callee) == 1 && !ll_is_libc_varargs_fn(callee))
+        if is_user_va && map_has(m.func_ids, callee):
             fsig := ll_get_func_sig(m, callee)
             us := str_find(fsig, "_")
             n_fixed := str_len(fsig) - us - 1
@@ -4753,7 +4757,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     lp_c := str_find(rest_c, "(")
                     if lp_c > 1:
                         csym := str_trim(str_substr(rest_c, 0, lp_c))
-                        if map_has(m.extern_varargs, csym):
+                        if !str_starts_with(csym, "@llvm."):
                             rp_c := ll_find_matching(rest_c, lp_c, "(", ")")
                             if rp_c > lp_c:
                                 cargs_s := str_trim(str_substr(rest_c, lp_c + 1, rp_c - lp_c - 1))
@@ -4880,17 +4884,21 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             us := str_find(sig, "_")
             ret_ch := str_substr(sig, 0, us)
             mut pchars := str_substr(sig, us + 1, str_len(sig) - us - 1)
-            # Pad variadic libc calls (open64, fcntl64, mremap, printf, ...) to fixed arity
+            # Pad variadic libc calls (open64, fcntl64, mremap, printf, ...) to fixed arity;
+            # cross-TU user variadic functions take a single trailing _va: Int pointer.
             if map_has(m.extern_varargs, esym) && map_get(m.extern_varargs, esym) == 1:
-                mut want_n := 6
-                if esym == "@printf" || esym == "@fprintf" || esym == "@snprintf" || esym == "@sprintf" || esym == "@__isoc99_sscanf":
-                    want_n = 10
-                if map_has(m.extern_max_args, esym):
-                    obs := map_get(m.extern_max_args, esym)
-                    if obs > want_n:
-                        want_n = obs
-                while str_len(pchars) < want_n:
+                if str_len(unit_id) > 0 && !ll_is_libc_varargs_fn(esym):
                     pchars = str_concat(pchars, "i")
+                else:
+                    mut want_n := 6
+                    if esym == "@printf" || esym == "@fprintf" || esym == "@snprintf" || esym == "@sprintf" || esym == "@__isoc99_sscanf":
+                        want_n = 10
+                    if map_has(m.extern_max_args, esym):
+                        obs := map_get(m.extern_max_args, esym)
+                        if obs > want_n:
+                            want_n = obs
+                    while str_len(pchars) < want_n:
+                        pchars = str_concat(pchars, "i")
             mut pdecls := list_new()
             mut pi := 0
             while pi < str_len(pchars):

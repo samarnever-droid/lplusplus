@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""
+c2lpp-cc / c2lpp-cxx: Universal Drop-In C / C++ Compiler Wrapper for L++.
+
+Works with Make, CMake, Ninja, Autotools (./configure), and SCons:
+  CC=/path/to/c2lpp-cc CXX=/path/to/c2lpp-cxx make
+
+Environment overrides:
+  C2LPP_BIN      Path to compiled c2lpp binary
+  LPP_BIN        Path to lpp compiler binary
+  LPP_RT_DIR     Directory containing liblpp_runtime.so / liblpp_runtime.a
+  C2LPP_SAFETY   "1" (default, memory-safe) or "0" (unsafe)
+  C2LPP_BACKEND  "cranelift" (default) or "llvm"
+  C2LPP_OPT      Optimization level for lpp (default: "-O2")
+  C2LPP_VERBOSE  "1" to log translated commands to stderr
+"""
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+C_EXTS = {".c", ".i"}
+CXX_EXTS = {".cpp", ".cc", ".cxx", ".C", ".ii", ".c++"}
+ASM_EXTS = {".s", ".S"}
+OBJ_EXTS = {".o", ".lo", ".obj"}
+ARCH_EXTS = {".a", ".so"}
+
+
+def is_cxx_mode() -> bool:
+    if os.environ.get("C2LPP_MODE") == "cxx":
+        return True
+    name = os.path.basename(sys.argv[0])
+    return name.endswith("cxx") or name.endswith("++")
+
+
+def find_repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def resolve_tools():
+    repo = find_repo_root()
+    lpp = os.environ.get("LPP_BIN")
+    if not lpp:
+        for cand in [
+            repo / "target" / "release" / "lpp",
+            repo / "target" / "debug" / "lpp",
+            Path("/tmp/lpp-target/release/lpp"),
+            Path("/tmp/lpp-target/debug/lpp"),
+        ]:
+            if cand.exists():
+                lpp = str(cand)
+                break
+    if not lpp:
+        lpp = shutil.which("lpp") or "lpp"
+
+    rt_dir = os.environ.get("LPP_RT_DIR")
+    if not rt_dir:
+        lpp_parent = Path(lpp).resolve().parent
+        if (lpp_parent / "liblpp_runtime.so").exists() or (lpp_parent / "liblpp_runtime.a").exists():
+            rt_dir = str(lpp_parent)
+        else:
+            for cand in [
+                repo / "target" / "release",
+                repo / "target" / "debug",
+                Path("/tmp/lpp-target/release"),
+                Path("/tmp/lpp-target/debug"),
+            ]:
+                if (cand / "liblpp_runtime.so").exists() or (cand / "liblpp_runtime.a").exists():
+                    rt_dir = str(cand)
+                    break
+
+    c2lpp = os.environ.get("C2LPP_BIN")
+    if not c2lpp:
+        for cand in [
+            repo / "packages" / "c2lpp" / "bin" / "c2lpp",
+            Path("/tmp/lpp_c2lpp_cc/c2lpp"),
+        ]:
+            if cand.exists():
+                c2lpp = str(cand)
+                break
+    if not c2lpp:
+        c2lpp = shutil.which("c2lpp")
+    if not c2lpp:
+        sys.stderr.write("c2lpp-cc: cannot find c2lpp binary (set C2LPP_BIN)\n")
+        sys.exit(1)
+
+    return lpp, c2lpp, rt_dir
+
+
+def log(msg: str):
+    if os.environ.get("C2LPP_VERBOSE") == "1":
+        sys.stderr.write(f"[c2lpp-cc] {msg}\n")
+
+
+def run_cmd(cmd, **kwargs):
+    log(" ".join(cmd))
+    res = subprocess.run(cmd, **kwargs)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    return res
+
+
+def unit_id_for(src_path: str, out_path: str) -> str:
+    h = hashlib.sha256(f"{os.path.abspath(src_path)}::{os.path.abspath(out_path)}".encode()).hexdigest()[:10]
+    stem = re.sub(r"[^A-Za-z0-9]", "_", Path(src_path).stem)[:16]
+    return f"u_{stem}_{h}"
+
+
+def should_passthrough(args: list[str]) -> bool:
+    if not args:
+        return True
+    passthrough_flags = {
+        "-E", "-M", "-MM", "-v", "--version", "-V", "-dumpmachine",
+        "-dumpversion", "-print-search-dirs", "-print-libgcc-file-name",
+        "-print-multiarch", "-print-target-triple", "-fsyntax-only",
+    }
+    for a in args:
+        if a in passthrough_flags or a.startswith("-print-file-name=") or a.startswith("-print-prog-name="):
+            return True
+        if a == "-":
+            return True
+    return False
+
+
+def parse_args(args: list[str]):
+    compile_only = False
+    is_shared = False
+    out_file = None
+    sources = []
+    objects = []
+    clang_compile_flags = []
+    link_flags = []
+    dep_flags = []
+    opt_flag = None
+
+    flags_with_arg_compile = {
+        "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
+        "-D", "-U", "-x", "-target", "--target", "-mcpu", "-march", "-mtune",
+    }
+    flags_with_arg_dep = {"-MF", "-MT", "-MQ"}
+    flags_with_arg_link = {"-L", "-l", "-rpath", "-soname", "-T", "-u", "-e", "-z", "-Xlinker"}
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-c":
+            compile_only = True
+        elif a == "-shared":
+            is_shared = True
+            link_flags.append(a)
+        elif a == "-o" and i + 1 < len(args):
+            out_file = args[i + 1]
+            i += 1
+        elif a.startswith("-o") and len(a) > 2:
+            out_file = a[2:]
+        elif a in ("-MD", "-MMD", "-MP"):
+            dep_flags.append(a)
+        elif a in flags_with_arg_dep and i + 1 < len(args):
+            dep_flags.extend([a, args[i + 1]])
+            i += 1
+        elif a in flags_with_arg_compile and i + 1 < len(args):
+            clang_compile_flags.extend([a, args[i + 1]])
+            i += 1
+        elif a in flags_with_arg_link and i + 1 < len(args):
+            link_flags.extend([a, args[i + 1]])
+            i += 1
+        elif a.startswith(("-I", "-D", "-U", "-std=", "-isystem", "-iquote", "-include", "-W", "-f", "-m", "-g")):
+            # Keep compile flags; drop -fPIC/-fpic/-flto for IR emission consistency
+            if a in ("-fPIC", "-fpic", "-fPIE", "-fpie"):
+                pass
+            elif a.startswith("-flto"):
+                pass
+            else:
+                clang_compile_flags.append(a)
+        elif a.startswith("-O"):
+            opt_flag = a
+            clang_compile_flags.append(a)
+        elif a.startswith(("-L", "-l", "-Wl,", "-pthread", "-static", "-rdynamic", "-pie", "-no-pie", "-nostdlib")):
+            link_flags.append(a)
+            if a == "-pthread":
+                clang_compile_flags.append(a)
+        elif not a.startswith("-"):
+            ext = Path(a).suffix
+            if ext in C_EXTS or ext in CXX_EXTS or ext in ASM_EXTS:
+                sources.append(a)
+            else:
+                objects.append(a)
+        else:
+            # Unknown flag: forward conservatively
+            clang_compile_flags.append(a)
+            link_flags.append(a)
+        i += 1
+
+    return {
+        "compile_only": compile_only,
+        "is_shared": is_shared,
+        "out_file": out_file,
+        "sources": sources,
+        "objects": objects,
+        "clang_compile_flags": clang_compile_flags,
+        "link_flags": link_flags,
+        "dep_flags": dep_flags,
+        "opt_flag": opt_flag,
+    }
+
+
+def compile_source_to_obj(
+    src: str,
+    obj: str,
+    cxx_default: bool,
+    clang_flags: list[str],
+    dep_flags: list[str],
+    lpp_bin: str,
+    c2lpp_bin: str,
+    safety: str,
+    backend: str,
+    lpp_opt: str,
+    tmpdir: Path,
+):
+    ext = Path(src).suffix
+    is_cxx = cxx_default or (ext in CXX_EXTS)
+    compiler = "clang++" if is_cxx else "clang"
+
+    if ext in ASM_EXTS:
+        run_cmd([compiler, "-c", src, "-o", obj] + clang_flags)
+        return
+
+    # If -MD / -MMD was requested, generate the depfile cleanly via clang
+    if dep_flags:
+        dep_cmd = [compiler, "-fsyntax-only"] + dep_flags + clang_flags + [src]
+        if "-MT" not in dep_flags and "-MQ" not in dep_flags:
+            dep_cmd += ["-MT", obj]
+        subprocess.run(dep_cmd, check=False)
+
+    uid = unit_id_for(src, obj)
+    ll_path = tmpdir / f"{uid}.ll"
+    lpp_path = tmpdir / f"{uid}.lpp"
+
+    ir_cmd = [
+        compiler,
+        "-S", "-emit-llvm",
+        "-fno-pic", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops",
+    ]
+    if is_cxx:
+        ir_cmd.append("-fno-exceptions")
+    # Ensure at least -O1 so LLVM IR is mem2reg'd cleanly
+    if not any(f.startswith("-O") for f in clang_flags):
+        ir_cmd.append("-O1")
+    ir_cmd += clang_flags + [src, "-o", str(ll_path)]
+    run_cmd(ir_cmd)
+
+    safety_flag = "--safety=true" if safety == "1" else "--safety=false"
+    run_cmd([
+        c2lpp_bin,
+        "--from-ll", str(ll_path),
+        "-o", str(lpp_path),
+        "--unit", uid,
+        "--no-runtime",
+        safety_flag,
+    ])
+
+    lpp_cmd = [lpp_bin, str(lpp_path), "--emit-object", "-o", obj]
+    if backend == "llvm":
+        lpp_cmd += ["--backend", "llvm", lpp_opt]
+    else:
+        lpp_cmd += [lpp_opt]
+    run_cmd(lpp_cmd)
+
+
+def scan_c2lpp_symbols(obj_and_archives: list[str]):
+    units = []
+    seen_units = set()
+    has_c_main = False
+    for path in obj_and_archives:
+        if not os.path.exists(path):
+            continue
+        res = subprocess.run(["nm", "-g", "--defined-only", path], capture_output=True, text=True)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            sym = parts[-1]
+            if sym == "c_main":
+                has_c_main = True
+            elif sym.startswith("c2lpp_init_"):
+                uid = sym[len("c2lpp_init_"):]
+                if uid != "all_units" and uid != "globals" and uid not in seen_units:
+                    seen_units.add(uid)
+                    units.append(uid)
+    units.sort()
+    return units, has_c_main
+
+
+def main():
+    args = sys.argv[1:]
+    cxx_mode = is_cxx_mode()
+    raw_compiler = "clang++" if cxx_mode else "clang"
+
+    if should_passthrough(args):
+        os.execvp(raw_compiler, [raw_compiler] + args)
+
+    parsed = parse_args(args)
+    lpp_bin, c2lpp_bin, rt_dir = resolve_tools()
+    safety = os.environ.get("C2LPP_SAFETY", "1")
+    backend = os.environ.get("C2LPP_BACKEND", "cranelift")
+    lpp_opt = os.environ.get("C2LPP_OPT", "-O2")
+
+    with tempfile.TemporaryDirectory(prefix="c2lpp_cc_") as td:
+        tmpdir = Path(td)
+
+        if parsed["compile_only"]:
+            if not parsed["sources"]:
+                os.execvp(raw_compiler, [raw_compiler] + args)
+            for src in parsed["sources"]:
+                obj = parsed["out_file"] or (Path(src).stem + ".o")
+                compile_source_to_obj(
+                    src, obj, cxx_mode, parsed["clang_compile_flags"],
+                    parsed["dep_flags"], lpp_bin, c2lpp_bin, safety, backend, lpp_opt, tmpdir,
+                )
+            return
+
+        # Compile any direct source files first
+        compiled_objs = []
+        for idx, src in enumerate(parsed["sources"]):
+            obj = str(tmpdir / f"src_{idx}_{Path(src).stem}.o")
+            compile_source_to_obj(
+                src, obj, cxx_mode, parsed["clang_compile_flags"],
+                parsed["dep_flags"], lpp_bin, c2lpp_bin, safety, backend, lpp_opt, tmpdir,
+            )
+            compiled_objs.append(obj)
+
+        all_inputs = compiled_objs + parsed["objects"]
+        units, has_c_main = scan_c2lpp_symbols(all_inputs)
+
+        extra_objs = []
+        if units:
+            rt_lpp = tmpdir / "c2lpp_rt.lpp"
+            rt_obj = tmpdir / "c2lpp_rt.o"
+            safety_flag = "--safety=true" if safety == "1" else "--safety=false"
+            run_cmd([
+                c2lpp_bin,
+                "--emit-runtime", str(rt_lpp),
+                "--units", ",".join(units),
+                safety_flag,
+            ])
+            rt_cmd = [lpp_bin, str(rt_lpp), "--emit-object", "-o", str(rt_obj)]
+            if backend == "llvm":
+                rt_cmd += ["--backend", "llvm", lpp_opt]
+            else:
+                rt_cmd += [lpp_opt]
+            run_cmd(rt_cmd)
+            extra_objs.append(str(rt_obj))
+
+            if has_c_main and not parsed["is_shared"]:
+                ent_lpp = tmpdir / "c2lpp_entry.lpp"
+                ent_obj = tmpdir / "c2lpp_entry.o"
+                run_cmd([c2lpp_bin, "--emit-entry", str(ent_lpp), "--argc-argv"])
+                ent_cmd = [lpp_bin, str(ent_lpp), "--emit-object", "-o", str(ent_obj)]
+                if backend == "llvm":
+                    ent_cmd += ["--backend", "llvm", lpp_opt]
+                else:
+                    ent_cmd += [lpp_opt]
+                run_cmd(ent_cmd)
+                extra_objs.append(str(ent_obj))
+
+        out_bin = parsed["out_file"] or "a.out"
+        link_cmd = [raw_compiler, "-o", out_bin]
+        if extra_objs:
+            link_cmd += ["-Wl,--start-group"] + all_inputs + extra_objs + ["-Wl,--end-group"] + parsed["link_flags"]
+        else:
+            link_cmd += all_inputs + parsed["link_flags"]
+        if rt_dir and units:
+            link_cmd += [f"-L{rt_dir}", f"-Wl,-rpath,{rt_dir}", "-llpp_runtime"]
+        if "-lm" not in parsed["link_flags"]:
+            link_cmd.append("-lm")
+        if "-lpthread" not in parsed["link_flags"] and "-pthread" not in parsed["link_flags"]:
+            link_cmd.append("-lpthread")
+        run_cmd(link_cmd)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+export C2LPP_MODE=cxx
+exec "$(dirname "$0")/c2lpp-cc" "$@"
