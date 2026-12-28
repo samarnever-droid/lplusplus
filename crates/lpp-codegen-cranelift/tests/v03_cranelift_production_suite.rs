@@ -2097,3 +2097,40 @@ def main():
         compile_with_options(&cp, Target::host(), OptLevel::O3, false, None, None).unwrap();
     assert_eq!(link_and_run(&module.object, "frame_words"), (expected, 0));
 }
+
+#[test]
+fn optimized_mutable_frames_preserve_branch_updates_and_loop_remainders() {
+    let cp = pipeline(
+        r#"
+struct Point:
+    x: Int
+    y: Int
+
+def main():
+    mut p := Point(1, 3)
+    mut i := 0
+    while i < 19:
+        p.x = p.x + 7
+        if (i & 1) == 0:
+            p.y = p.y ^ p.x
+        else:
+            p.y = p.y + p.x
+        i = i + 1
+    mut total := 0
+    while i < 30:
+        total = total + (i * p.x + p.y)
+        i = i + 1
+    print(i)
+    print(total)
+    print(p.y)
+"#,
+    );
+    let expected = run_arc_oracle(&cp);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let module = compile_with_options(&cp, Target::host(), level, false, None, None).unwrap();
+        assert_eq!(
+            link_and_run(&module.object, "frame_store"),
+            (expected.clone(), 0)
+        );
+    }
+}

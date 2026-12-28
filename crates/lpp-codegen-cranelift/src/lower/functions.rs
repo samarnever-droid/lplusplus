@@ -125,9 +125,221 @@ fn can_accumulate(
         })
 }
 
+// When a freshly constructed Frame enum flows through a small copy-only
+// join into a match, the incoming edge already determines the arm. Replay
+// the copies (the payload may remain live) and skip the second branch.
+fn known_match_arm<'a>(
+    inst: &'a Inst,
+    block: &lpp_mir::BasicBlock,
+) -> Option<(&'a [lpp_mir::InstructionId], BasicBlockId)> {
+    let p = inst.program;
+    let Terminator::Goto(next) = block.terminator else {
+        return None;
+    };
+    let join = p.block(next)?;
+    let Terminator::SwitchEnum {
+        subject: Operand::Copy(mut local),
+        targets,
+        ..
+    } = join.terminator
+    else {
+        return None;
+    };
+    let copies = p.block_instructions(join);
+    if copies.len() > 4 || !inst.frame_words.contains_key(&local) {
+        return None;
+    }
+    for &id in copies.iter().rev() {
+        let InstructionKind::Assign {
+            target,
+            value: Rvalue::Use(Operand::Copy(src)),
+        } = p.instruction(id)?.kind
+        else {
+            return None;
+        };
+        if !inst.frame_words.contains_key(&target) {
+            return None;
+        }
+        if target == local {
+            local = src;
+        }
+    }
+    for &id in p.block_instructions(block).iter().rev() {
+        match p.instruction(id)?.kind {
+            InstructionKind::Assign {
+                target,
+                value: Rvalue::Use(Operand::Copy(src)),
+            } if target == local => local = src,
+            InstructionKind::Assign {
+                target,
+                value: Rvalue::ConstructVariant { variant, .. },
+            } if target == local => {
+                let tag = p.variant(variant)?.ordinal as usize;
+                return Some((copies, *p.switch_targets(targets).get(tag)?));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// A terminal comparison that immediately returns its argument can also
+// be tested at a recursive call site. Restrict this to the same pure
+// integer functions accepted by the accumulator transform.
+fn recursive_identity_guard(inst: &Inst) -> Option<(IntCC, i64)> {
+    let p = inst.program;
+    let &[param] = p.function_parameters(inst.function) else {
+        return None;
+    };
+    let entry = p.block(inst.function.entry)?;
+    let Terminator::Branch {
+        condition: Operand::Copy(cond),
+        then_block,
+        ..
+    } = entry.terminator
+    else {
+        return None;
+    };
+    let &[test] = p.block_instructions(entry) else {
+        return None;
+    };
+    let InstructionKind::Assign {
+        target,
+        value:
+            Rvalue::Binary {
+                left: Operand::Copy(arg),
+                operator,
+                right: Operand::Constant(Constant::Integer(limit)),
+            },
+    } = p.instruction(test)?.kind
+    else {
+        return None;
+    };
+    let ret = p.block(then_block)?;
+    if arg != param
+        || target != cond
+        || !p.block_instructions(ret).is_empty()
+        || ret.terminator != Terminator::Return(Some(Operand::Copy(param)))
+    {
+        return None;
+    }
+    let cc = match operator {
+        BinaryOperator::Less => IntCC::SignedLessThan,
+        BinaryOperator::LessEqual => IntCC::SignedLessThanOrEqual,
+        BinaryOperator::Greater => IntCC::SignedGreaterThan,
+        BinaryOperator::GreaterEqual => IntCC::SignedGreaterThanOrEqual,
+        _ => return None,
+    };
+    Some((cc, limit))
+}
+
+// A single-block integer loop ending in i = i + 1, with an otherwise
+// untouched counter and a single comparison i < bound on the back edge.
+// Keep a scalar path for short trips and non-multiples of four.
+fn unroll_guard(
+    inst: &Inst,
+    body: BasicBlockId,
+) -> Option<(MirLocalId, i64, lpp_mir::InstructionId)> {
+    let p = inst.program;
+    let block = p.block(body)?;
+    let Terminator::Goto(header) = block.terminator else {
+        return None;
+    };
+    let header = p.block(header)?;
+    let Terminator::Branch {
+        condition: Operand::Copy(cond),
+        then_block,
+        ..
+    } = header.terminator
+    else {
+        return None;
+    };
+    let &[test] = p.block_instructions(header) else {
+        return None;
+    };
+    let InstructionKind::Assign {
+        target,
+        value:
+            Rvalue::Binary {
+                left: Operand::Copy(counter),
+                operator: BinaryOperator::Less,
+                right: Operand::Constant(Constant::Integer(bound)),
+            },
+    } = p.instruction(test)?.kind
+    else {
+        return None;
+    };
+    let integer =
+        |l| inst.types.kind(p.local(l).unwrap().ty) == TypeKind::Primitive(PrimitiveType::Int);
+    if then_block != body
+        || cond != target
+        || !integer(counter)
+        || inst.capture_slots.contains_key(&counter)
+    {
+        return None;
+    }
+    let [prefix @ .., add, store] = p.block_instructions(block) else {
+        return None;
+    };
+    let InstructionKind::Assign {
+        target: tmp,
+        value:
+            Rvalue::Binary {
+                left: Operand::Copy(src),
+                operator: BinaryOperator::Add,
+                right: Operand::Constant(Constant::Integer(1)),
+            },
+    } = p.instruction(*add)?.kind
+    else {
+        return None;
+    };
+    let InstructionKind::Store {
+        place,
+        value: Operand::Copy(result),
+    } = p.instruction(*store)?.kind
+    else {
+        return None;
+    };
+    let dest = p.place(place)?;
+    if src != counter
+        || tmp != result
+        || dest.root != counter
+        || !p.place_projections(dest).is_empty()
+        || prefix.len() > 14
+    {
+        return None;
+    }
+    let mut reads_frame = false;
+    for &id in prefix {
+        match p.instruction(id)?.kind {
+            InstructionKind::Assign { target, value } if target != counter && integer(target) => {
+                match value {
+                    Rvalue::Use(_) | Rvalue::Binary { .. } | Rvalue::Unary { .. } => {}
+                    Rvalue::Load(place) if inst.frame_words.contains_key(&p.place(place)?.root) => {
+                        reads_frame = true;
+                    }
+                    _ => return None,
+                }
+            }
+            InstructionKind::Store { place, .. } => {
+                let place = p.place(place)?;
+                if place.root == counter
+                    || !integer(place.root)
+                    || !p.place_projections(place).is_empty()
+                    || inst.capture_slots.contains_key(&place.root)
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    reads_frame.then_some((counter, bound.checked_sub(3)?, test))
+}
+
 impl<'m> Lowering<'m> {
     // Split small integer-only Frame aggregates into SSA variables. Require
-    // every use to be a field read, tag switch or copy between such frames.
+    // every use to be a field access, tag switch or copy between such frames.
     // Reject a whole type on any exception so a copy chain can never cross
     // between the scalar and address representations.
     fn scalar_frames(
@@ -182,6 +394,20 @@ impl<'m> Lowering<'m> {
             let block = program.block(bid).unwrap();
             for &iid in program.block_instructions(block) {
                 let kind = program.instruction(iid).unwrap().kind;
+                if let InstructionKind::Store { place, value } = kind {
+                    let place = program.place(place).unwrap();
+                    if candidates.contains_key(&place.root)
+                        && matches!(
+                            program.place_projections(place),
+                            [PlaceProjection::Field(_)]
+                        )
+                    {
+                        // Only a direct write to an integer field. Whole-place,
+                        // indexed and indirect stores still reject the frame.
+                        reject(value);
+                        continue;
+                    }
+                }
                 if let InstructionKind::Assign { target, value } = kind {
                     match value {
                         Rvalue::Use(Operand::Copy(src))
@@ -519,6 +745,27 @@ impl<'m> Lowering<'m> {
         }
         let tail = accumulator.and_then(|_| additive_tail(inst.program, inst.mir_id, basic));
         let instructions = inst.program.block_instructions(basic);
+        if self.pgo_fingerprint.is_none()
+            && !inst.frame_words.is_empty()
+            && let Some((counter, limit, test)) = unroll_guard(inst, block)
+        {
+            // i < bound - 3 guarantees three further taken back edges
+            // without signed overflow. Replay the test for its local write.
+            let i = builder.use_var(inst.local_vars[&counter]);
+            let enough = builder.ins().icmp_imm(IntCC::SignedLessThan, i, limit);
+            let bulk = builder.create_block();
+            let last = builder.create_block();
+            builder.ins().brif(enough, bulk, &[], last, &[]);
+            builder.switch_to_block(bulk);
+            for _ in 0..3 {
+                for &id in instructions {
+                    self.lower_instr(inst, builder, inst.program.instruction(id).unwrap())?;
+                }
+                self.lower_instr(inst, builder, inst.program.instruction(test).unwrap())?;
+            }
+            builder.ins().jump(last, &[]);
+            builder.switch_to_block(last);
+        }
         let count = if tail.is_some() {
             instructions.len() - 2
         } else {
@@ -530,7 +777,46 @@ impl<'m> Lowering<'m> {
                 .instruction(instruction)
                 .expect("validated MIR retains instructions");
             builder.set_srcloc(cranelift_codegen::ir::SourceLoc::new(instr.origin.raw()));
-            self.lower_instr(inst, builder, instr)?;
+            if accumulator.is_some()
+                && let InstructionKind::Assign {
+                    target,
+                    value:
+                        Rvalue::Call {
+                            callee: Operand::Function(id),
+                            arguments,
+                        },
+                } = instr.kind
+                && id == inst.mir_id
+                && let Some((cc, limit)) = recursive_identity_guard(inst)
+                && let &[arg] = inst.program.operands(arguments)
+            {
+                let arg = self.operand_value(inst, builder, &arg)?;
+                let done = builder.create_block();
+                let call = builder.create_block();
+                let base = builder.ins().icmp_imm(cc, arg, limit);
+                builder.def_var(inst.local_vars[&target], arg);
+                builder.ins().brif(base, done, &[], call, &[]);
+                builder.switch_to_block(call);
+                let callee = self
+                    .module
+                    .declare_func_in_func(self.func_ids[&id], builder.func);
+                let result = builder.ins().call(callee, &[arg]);
+                let value = builder.func.dfg.first_result(result);
+                builder.def_var(inst.local_vars[&target], value);
+                builder.ins().jump(done, &[]);
+                builder.switch_to_block(done);
+            } else {
+                self.lower_instr(inst, builder, instr)?;
+            }
+        }
+        if !inst.frame_words.is_empty()
+            && let Some((copies, arm)) = known_match_arm(inst, basic)
+        {
+            for &id in copies {
+                self.lower_instr(inst, builder, inst.program.instruction(id).unwrap())?;
+            }
+            builder.ins().jump(cl_blocks[&arm], &[]);
+            return Ok(());
         }
         builder.set_srcloc(cranelift_codegen::ir::SourceLoc::new(basic.origin.raw()));
         if let Some(acc) = accumulator
@@ -653,6 +939,15 @@ impl<'m> Lowering<'m> {
             inst.mir_id,
             true,
         )?;
+
+        if let Some(words) = inst.frame_words.get(&resolution.root)
+            && let [PlaceStep::Field { offset, .. }] = resolution.steps.as_slice()
+        {
+            let value = self.operand_value(inst, builder, value)?;
+            let stored = coerce_to(builder, value, cltypes::I64);
+            builder.def_var(words[*offset as usize / 8], stored);
+            return Ok(());
+        }
 
         if resolution.steps.is_empty() {
             // Bare local: cell death, then the new value lands. A
