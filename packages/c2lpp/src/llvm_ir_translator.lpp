@@ -144,7 +144,7 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
         mut uses := map_new()
         ll_count_ssa_uses(lines, fn_start, fn_end, uses)
 
-        # Track insertelement definitions in this function
+        # Track insertelement, bitcast iK -> <N x iM>, and SSE2 vector defs
         mut def_line := map_new()
         mut def_parent := map_new()
         mut def_lanes := map_new()
@@ -153,6 +153,15 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
         mut vec_vals := list_new()
         mut parent_strs := list_new()
         mut ety_strs := list_new()
+        mut bcast_idx := map_new()
+        mut bcast_src := list_new()
+        mut bcast_sty := list_new()
+        mut bcast_ety := list_new()
+        mut bcast_n := list_new()
+        mut repl_map := map_new()
+        mut repl_lists := list_new()
+        mut drop_uses := map_new()
+        mut drop_queue := list_new()
 
         mut li := fn_start
         while li < fn_end:
@@ -216,13 +225,155 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
                                     map_put(def_lanes, lhs, vid)
                                     map_put(def_n, lhs, cnt)
                                     map_put(def_ety, lhs, eid)
+            elif str_starts_with(tr, "%") && str_contains(tr, " = bitcast i") && str_contains(tr, " to <"):
+                beq := str_find(tr, " = bitcast ")
+                lhs := str_trim(str_substr(tr, 0, beq))
+                rest := str_trim(str_substr(tr, beq + 11, str_len(tr) - beq - 11))
+                to_p := str_find(rest, " to <")
+                if to_p > 0:
+                    src_part := str_trim(str_substr(rest, 0, to_p))
+                    dst_ty := str_trim(str_substr(rest, to_p + 4, str_len(rest) - to_p - 4))
+                    sv := ll_split_type_and_val(src_part)
+                    vt := ll_parse_vec_ty(dst_ty)
+                    if len(vt) == 2 && str_starts_with(sv[0], "i") && str_starts_with(vt[1], "i"):
+                        cnt := str_to_int(vt[0])
+                        ew := str_to_int(str_substr(vt[1], 1, str_len(vt[1]) - 1))
+                        sw := str_to_int(str_substr(sv[0], 1, str_len(sv[0]) - 1))
+                        if cnt >= 1 && ew > 0 && sw > 0 && sw <= 128 && cnt * ew == sw:
+                            bid := len(bcast_src)
+                            list_push(bcast_src, sv[1])
+                            list_push(bcast_sty, sv[0])
+                            list_push(bcast_ety, vt[1])
+                            list_push(bcast_n, cnt)
+                            map_put(bcast_idx, lhs, bid)
+                            pid := len(parent_strs)
+                            list_push(parent_strs, "")
+                            map_put(def_line, lhs, li)
+                            map_put(def_parent, lhs, pid)
+            elif str_starts_with(tr, "%") && str_contains(tr, "@llvm.x86.sse2.pavg.b("):
+                peq := str_find(tr, " = ")
+                lhs := str_trim(str_substr(tr, 0, peq))
+                lp := str_find(tr, "@llvm.x86.sse2.pavg.b(")
+                cl := ll_find_matching(tr, lp + 21, "(", ")")
+                if peq > 0 && cl > lp + 21:
+                    ap := ll_split_top_level(str_trim(str_substr(tr, lp + 22, cl - lp - 22)))
+                    if len(ap) == 2:
+                        a0 := ll_split_type_and_val(ap[0])
+                        a1 := ll_split_type_and_val(ap[1])
+                        if map_has(def_lanes, a0[1]) && map_has(def_lanes, a1[1]):
+                            la := vec_vals[map_get(def_lanes, a0[1])]
+                            lb := vec_vals[map_get(def_lanes, a1[1])]
+                            if len(la) == 16 && len(lb) == 16:
+                                mut stmts := list_new()
+                                mut rlanes := list_new()
+                                mut k := 0
+                                while k < 16:
+                                    mut va := la[k]
+                                    mut vb := lb[k]
+                                    if str_len(va) == 0:
+                                        va = "0"
+                                    if str_len(vb) == 0:
+                                        vb = "0"
+                                    ks := int_to_str(k)
+                                    za := lhs + ".pa" + ks
+                                    zb := lhs + ".pb" + ks
+                                    sm := lhs + ".ps" + ks
+                                    s1 := lhs + ".p1_" + ks
+                                    sr := lhs + ".pr" + ks
+                                    rl := lhs + ".pl" + ks
+                                    list_push(stmts, "  " + za + " = zext i8 " + va + " to i16")
+                                    list_push(stmts, "  " + zb + " = zext i8 " + vb + " to i16")
+                                    list_push(stmts, "  " + sm + " = add i16 " + za + ", " + zb)
+                                    list_push(stmts, "  " + s1 + " = add i16 " + sm + ", 1")
+                                    list_push(stmts, "  " + sr + " = lshr i16 " + s1 + ", 1")
+                                    list_push(stmts, "  " + rl + " = trunc i16 " + sr + " to i8")
+                                    list_push(rlanes, rl)
+                                    k = k + 1
+                                rid := len(repl_lists)
+                                list_push(repl_lists, stmts)
+                                map_put(repl_map, int_to_str(li), rid)
+                                vid := len(vec_vals)
+                                list_push(vec_vals, rlanes)
+                                eid := len(ety_strs)
+                                list_push(ety_strs, "i8")
+                                map_put(def_lanes, lhs, vid)
+                                map_put(def_n, lhs, 16)
+                                map_put(def_ety, lhs, eid)
+                                mut du0 := 0
+                                if map_has(drop_uses, a0[1]):
+                                    du0 = map_get(drop_uses, a0[1])
+                                map_put(drop_uses, a0[1], du0 + 1)
+                                list_push(drop_queue, a0[1])
+                                mut du1 := 0
+                                if map_has(drop_uses, a1[1]):
+                                    du1 = map_get(drop_uses, a1[1])
+                                map_put(drop_uses, a1[1], du1 + 1)
+                                list_push(drop_queue, a1[1])
+            elif str_starts_with(tr, "%") && str_contains(tr, "@llvm.x86.sse2.packuswb.128("):
+                peq := str_find(tr, " = ")
+                lhs := str_trim(str_substr(tr, 0, peq))
+                lp := str_find(tr, "@llvm.x86.sse2.packuswb.128(")
+                cl := ll_find_matching(tr, lp + 27, "(", ")")
+                if peq > 0 && cl > lp + 27:
+                    ap := ll_split_top_level(str_trim(str_substr(tr, lp + 28, cl - lp - 28)))
+                    if len(ap) == 2:
+                        a0 := ll_split_type_and_val(ap[0])
+                        a1 := ll_split_type_and_val(ap[1])
+                        b_zero := a1[1] == "poison" || a1[1] == "undef" || a1[1] == "zeroinitializer"
+                        if map_has(def_lanes, a0[1]) && (b_zero || map_has(def_lanes, a1[1])):
+                            la := vec_vals[map_get(def_lanes, a0[1])]
+                            if len(la) == 8:
+                                mut stmts := list_new()
+                                mut rlanes := list_new()
+                                mut k := 0
+                                while k < 16:
+                                    mut sv := "0"
+                                    if k < 8:
+                                        sv = la[k]
+                                    elif !b_zero:
+                                        lb := vec_vals[map_get(def_lanes, a1[1])]
+                                        if len(lb) == 8:
+                                            sv = lb[k - 8]
+                                    if str_len(sv) == 0 || sv == "0":
+                                        list_push(rlanes, "0")
+                                    else:
+                                        ks := int_to_str(k)
+                                        c0 := lhs + ".pc0_" + ks
+                                        s0 := lhs + ".ps0_" + ks
+                                        c1 := lhs + ".pc1_" + ks
+                                        s1 := lhs + ".ps1_" + ks
+                                        rl := lhs + ".pkl" + ks
+                                        list_push(stmts, "  " + c0 + " = icmp slt i16 " + sv + ", 0")
+                                        list_push(stmts, "  " + s0 + " = select i1 " + c0 + ", i16 0, i16 " + sv)
+                                        list_push(stmts, "  " + c1 + " = icmp sgt i16 " + s0 + ", 255")
+                                        list_push(stmts, "  " + s1 + " = select i1 " + c1 + ", i16 255, i16 " + s0)
+                                        list_push(stmts, "  " + rl + " = trunc i16 " + s1 + " to i8")
+                                        list_push(rlanes, rl)
+                                    k = k + 1
+                                rid := len(repl_lists)
+                                list_push(repl_lists, stmts)
+                                map_put(repl_map, int_to_str(li), rid)
+                                vid := len(vec_vals)
+                                list_push(vec_vals, rlanes)
+                                eid := len(ety_strs)
+                                list_push(ety_strs, "i8")
+                                map_put(def_lanes, lhs, vid)
+                                map_put(def_n, lhs, 16)
+                                map_put(def_ety, lhs, eid)
+                                mut du0 := 0
+                                if map_has(drop_uses, a0[1]):
+                                    du0 = map_get(drop_uses, a0[1])
+                                map_put(drop_uses, a0[1], du0 + 1)
+                                list_push(drop_queue, a0[1])
+                                if !b_zero:
+                                    mut du1 := 0
+                                    if map_has(drop_uses, a1[1]):
+                                        du1 = map_get(drop_uses, a1[1])
+                                    map_put(drop_uses, a1[1], du1 + 1)
+                                    list_push(drop_queue, a1[1])
             li = li + 1
 
-        # Find expandable @llvm.vector.reduce.<op>.v<N><T> calls
-        mut repl_map := map_new()
-        mut repl_lists := list_new()
-        mut drop_uses := map_new()
-        mut drop_queue := list_new()
+        # Find expandable @llvm.vector.reduce.<op>.v<N><T>, bitcast, and extractelement calls
 
         li = fn_start
         while li < fn_end:
@@ -305,7 +456,7 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
                         if map_get(def_n, vname) == cnt && ety_strs[map_get(def_ety, vname)] == ety && str_starts_with(ety, "i"):
                             ew := str_to_int(str_substr(ety, 1, str_len(ety) - 1))
                             dw := str_to_int(str_substr(dst_ty, 1, str_len(dst_ty) - 1))
-                            if ew > 0 && dw > 0 && dw <= 64 && cnt * ew == dw:
+                            if ew > 0 && dw > 0 && dw <= 128 && cnt * ew == dw:
                                 vid := map_get(def_lanes, vname)
                                 lanes := vec_vals[vid]
                                 mut stmts := list_new()
@@ -342,6 +493,57 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
                                     du = map_get(drop_uses, vname)
                                 map_put(drop_uses, vname, du + 1)
                                 list_push(drop_queue, vname)
+            elif str_starts_with(tr, "%") && str_contains(tr, " = extractelement <"):
+                eeq := str_find(tr, " = extractelement <")
+                lhs := str_trim(str_substr(tr, 0, eeq))
+                rest := str_trim(str_substr(tr, eeq + 18, str_len(tr) - eeq - 18))
+                eparts := ll_split_top_level(rest)
+                if len(eparts) == 2:
+                    vtv := ll_split_type_and_val(eparts[0])
+                    itv := ll_split_type_and_val(eparts[1])
+                    vname := vtv[1]
+                    lane := str_to_int(itv[1])
+                    if map_has(bcast_idx, vname):
+                        bid := map_get(bcast_idx, vname)
+                        cnt := bcast_n[bid]
+                        if lane >= 0 && lane < cnt:
+                            src_v := bcast_src[bid]
+                            src_ty := bcast_sty[bid]
+                            ety := bcast_ety[bid]
+                            ew := str_to_int(str_substr(ety, 1, str_len(ety) - 1))
+                            mut stmts := list_new()
+                            if lane == 0:
+                                list_push(stmts, "  " + lhs + " = trunc " + src_ty + " " + src_v + " to " + ety)
+                            else:
+                                shv := lhs + ".vsh"
+                                list_push(stmts, "  " + shv + " = lshr " + src_ty + " " + src_v + ", " + int_to_str(lane * ew))
+                                list_push(stmts, "  " + lhs + " = trunc " + src_ty + " " + shv + " to " + ety)
+                            rid := len(repl_lists)
+                            list_push(repl_lists, stmts)
+                            map_put(repl_map, int_to_str(li), rid)
+                            mut du := 0
+                            if map_has(drop_uses, vname):
+                                du = map_get(drop_uses, vname)
+                            map_put(drop_uses, vname, du + 1)
+                            list_push(drop_queue, vname)
+                    elif map_has(def_lanes, vname):
+                        cnt := map_get(def_n, vname)
+                        ety := ety_strs[map_get(def_ety, vname)]
+                        if lane >= 0 && lane < cnt && str_starts_with(ety, "i"):
+                            lanes := vec_vals[map_get(def_lanes, vname)]
+                            mut lv := lanes[lane]
+                            if str_len(lv) == 0:
+                                lv = "0"
+                            mut stmts := list_new()
+                            list_push(stmts, "  " + lhs + " = or " + ety + " " + lv + ", 0")
+                            rid := len(repl_lists)
+                            list_push(repl_lists, stmts)
+                            map_put(repl_map, int_to_str(li), rid)
+                            mut du := 0
+                            if map_has(drop_uses, vname):
+                                du = map_get(drop_uses, vname)
+                            map_put(drop_uses, vname, du + 1)
+                            list_push(drop_queue, vname)
             li = li + 1
 
         # Propagate dead insertelement lines backwards only when total_uses == drop_uses
@@ -443,7 +645,14 @@ def ll_lower_abi_vectors_lines(lines: List[Str]) -> List[Str]:
             list_push(out, raw)
             i = i + 1
             continue
-        if !cur_in_fn || (!str_contains(tr, "<2 x float>") && !str_contains(tr, "<2 x i32>") && !str_contains(tr, "<4 x i1>")):
+        if !cur_in_fn:
+            if str_contains(tr, "<2 x float>") || str_contains(tr, "<2 x i32>"):
+                list_push(out, ll_rewrite_abi_vec_types(raw))
+            else:
+                list_push(out, raw)
+            i = i + 1
+            continue
+        if !str_contains(tr, "<2 x float>") && !str_contains(tr, "<2 x i32>") && !str_contains(tr, "<4 x i1>") && !str_contains(tr, " = alloca <"):
             list_push(out, raw)
             i = i + 1
             continue
@@ -451,6 +660,14 @@ def ll_lower_abi_vectors_lines(lines: List[Str]) -> List[Str]:
         if eq > 0 && str_starts_with(tr, "%"):
             lhs := str_trim(str_substr(tr, 0, eq))
             rhs := str_trim(str_substr(tr, eq + 3, str_len(tr) - eq - 3))
+            if str_starts_with(rhs, "alloca <"):
+                gt := str_find(rhs, ">")
+                if gt > 8:
+                    vinner := str_substr(rhs, 8, gt - 8)
+                    rest_a := str_substr(rhs, gt + 1, str_len(rhs) - gt - 1)
+                    list_push(out, "  " + lhs + " = alloca [" + vinner + "]" + rest_a)
+                    i = i + 1
+                    continue
             # Track <4 x i1> lane insertions and lower bitcast <4 x i1> %v to i4
             if str_starts_with(rhs, "insertelement <4 x i1> "):
                 rest := str_trim(str_substr(rhs, 23, str_len(rhs) - 23))
@@ -651,13 +868,13 @@ def ll_strip_attrs(s_in: Str) -> Str:
     mut ti := 0
     while ti < len(toks):
         t := toks[ti]
-        if t == "noundef" || t == "signext" || t == "zeroext" || t == "nonnull" || t == "readonly" || t == "writeonly" || t == "readnone" || t == "allocptr" || t == "writable" || t == "dead_on_unwind" || t == "nocapture" || t == "noalias" || t == "returned" || t == "inreg" || t == "swiftself" || t == "immarg" || t == "dso_local" || t == "internal" || t == "private" || t == "external" || t == "linkonce" || t == "linkonce_odr" || t == "weak" || t == "weak_odr" || t == "available_externally" || t == "common" || t == "unnamed_addr" || t == "local_unnamed_addr" || t == "hidden" || t == "protected" || t == "fastcc" || t == "ccc" || t == "coldcc" || t == "x86_thiscallcc" || t == "tail" || t == "musttail" || t == "notail" || t == "nuw" || t == "nsw" || t == "exact" || t == "inbounds" || t == "volatile" || t == "disjoint" || t == "nneg" || t == "nusw" || t == "fast" || t == "nnan" || t == "ninf" || t == "nsz" || t == "arcp" || t == "contract" || t == "afn" || t == "reassoc" || t == "comdat" || t == "nofree" || t == "nosync" || t == "willreturn" || t == "speculatable" || t == "convergent" || t == "nounwind":
+        if t == "noundef" || t == "signext" || t == "zeroext" || t == "nonnull" || t == "readonly" || t == "writeonly" || t == "readnone" || t == "allocptr" || t == "writable" || t == "dead_on_unwind" || t == "dead_on_return" || t == "nocapture" || t == "noalias" || t == "returned" || t == "inreg" || t == "swiftself" || t == "immarg" || t == "dso_local" || t == "internal" || t == "private" || t == "external" || t == "linkonce" || t == "linkonce_odr" || t == "weak" || t == "weak_odr" || t == "available_externally" || t == "common" || t == "unnamed_addr" || t == "local_unnamed_addr" || t == "hidden" || t == "protected" || t == "fastcc" || t == "ccc" || t == "coldcc" || t == "x86_thiscallcc" || t == "tail" || t == "musttail" || t == "notail" || t == "nuw" || t == "nsw" || t == "exact" || t == "inbounds" || t == "volatile" || t == "disjoint" || t == "nneg" || t == "nusw" || t == "fast" || t == "nnan" || t == "ninf" || t == "nsz" || t == "arcp" || t == "contract" || t == "afn" || t == "reassoc" || t == "comdat" || t == "nofree" || t == "nosync" || t == "willreturn" || t == "speculatable" || t == "convergent" || t == "nounwind":
             ti = ti + 1
             continue
         if t == "align" || t == "addrspace" || t == "section":
             ti = ti + 2
             continue
-        if str_starts_with(t, "dereferenceable") || str_starts_with(t, "align(") || str_starts_with(t, "byval(") || str_starts_with(t, "sret(") || str_starts_with(t, "nofree") || str_starts_with(t, "nosync") || str_starts_with(t, "willreturn") || str_starts_with(t, "memory(") || str_starts_with(t, "range(") || str_starts_with(t, "captures(") || str_starts_with(t, "initializes(") || str_starts_with(t, "comdat(") || str_starts_with(t, "allocsize("):
+        if str_starts_with(t, "dereferenceable") || str_starts_with(t, "align(") || str_starts_with(t, "byval(") || str_starts_with(t, "sret(") || str_starts_with(t, "nofree") || str_starts_with(t, "nosync") || str_starts_with(t, "willreturn") || str_starts_with(t, "memory(") || str_starts_with(t, "range(") || str_starts_with(t, "captures(") || str_starts_with(t, "initializes(") || str_starts_with(t, "comdat(") || str_starts_with(t, "allocsize(") || str_starts_with(t, "nofpclass("):
             ti = ti + 1
             continue
         list_push(out, t)
@@ -807,6 +1024,24 @@ def ll_resolve_pair_operand(m: LLModule, ty_in: Str, val_in: Str) -> List[Str]:
         vn := ll_ssa_lookup(m, val)
         list_push(out, str_concat(vn, ""))
         list_push(out, str_concat(vn, "_1"))
+        return out
+    if str_starts_with(val, "{") && str_ends_with(val, "}"):
+        inner := str_trim(str_substr(val, 1, str_len(val) - 2))
+        fparts := ll_split_top_level(inner)
+        mut e0 := "0"
+        mut e1 := "0"
+        if len(fparts) >= 1:
+            tv0 := ll_split_type_and_val(fparts[0])
+            e0 = ll_resolve_operand(m, tv0[0], tv0[1])
+            if ll_is_float_type(tv0[0]):
+                e0 = str_concat("_f64_to_i64(", str_concat(e0, ")"))
+        if len(fparts) >= 2:
+            tv1 := ll_split_type_and_val(fparts[1])
+            e1 = ll_resolve_operand(m, tv1[0], tv1[1])
+            if ll_is_float_type(tv1[0]):
+                e1 = str_concat("_f64_to_i64(", str_concat(e1, ")"))
+        list_push(out, e0)
+        list_push(out, e1)
         return out
     if ty == "i128":
         return ll_parse_i128_pair(val)
@@ -1250,6 +1485,21 @@ def ll_resolve_operand(m: LLModule, ty_in: Str, val_in: Str) -> Str:
             sub := str_trim(str_substr(val, lp + 1, rp - lp - 1))
             tv := ll_split_type_and_val(sub)
             return ll_resolve_operand(m, tv[0], tv[1])
+        return "0"
+    if str_starts_with(val, "<") && str_ends_with(val, ">"):
+        vinner := str_trim(str_substr(val, 1, str_len(val) - 2))
+        vparts := ll_split_top_level(vinner)
+        if len(vparts) == 2:
+            tv0 := ll_split_type_and_val(vparts[0])
+            tv1 := ll_split_type_and_val(vparts[1])
+            if tv0[0] == "float":
+                f0 := ll_resolve_operand(m, "float", tv0[1])
+                f1 := ll_resolve_operand(m, "float", tv1[1])
+                return str_concat("((f64_to_f32_bits(", str_concat(f0, str_concat(") & 4294967295) | ((f64_to_f32_bits(", str_concat(f1, ") & 4294967295) << 32))"))))
+            elif tv0[0] == "i32":
+                i0 := ll_resolve_operand(m, "i32", tv0[1])
+                i1 := ll_resolve_operand(m, "i32", tv1[1])
+                return str_concat("(((", str_concat(i0, str_concat(") & 4294967295) | (((", str_concat(i1, ") & 4294967295) << 32))"))))
         return "0"
     if ll_is_float_type(ty):
         return ll_float_literal_expr(val)
@@ -2100,14 +2350,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
         emitted_in_bb = emitted_in_bb + 1
 
         if s == "fence" || str_starts_with(s, "fence "):
-            if m.freestanding:
-                list_push(out, str_concat(ind, "memory_barrier()\n"))
-            elif str_contains(s, " acquire"):
-                list_push(out, str_concat(ind, "atomic_fence_acq()\n"))
-            elif str_contains(s, " release"):
-                list_push(out, str_concat(ind, "atomic_fence_rel()\n"))
-            else:
-                list_push(out, str_concat(ind, "atomic_fence()\n"))
+            list_push(out, str_concat(ind, "memory_barrier()\n"))
             continue
 
         # --- Terminators ---
@@ -2122,14 +2365,11 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                 list_push(out, str_concat(ind, "return\n"))
             elif str_starts_with(ret_rest, "{"):
                 cb := ll_find_matching(ret_rest, 0, "{", "}")
+                rty := str_trim(str_substr(ret_rest, 0, cb + 1))
                 rval := str_trim(str_substr(ret_rest, cb + 1, str_len(ret_rest) - cb - 1))
-                if rval == "zeroinitializer" || rval == "undef" || rval == "poison":
-                    list_push(out, str_concat(ind, "_ret1_set(0)\n"))
-                    list_push(out, str_concat(ind, "return 0\n"))
-                else:
-                    rv := ll_ssa_lookup(m, rval)
-                    list_push(out, str_concat(ind, str_concat("_ret1_set(", str_concat(rv, "_1)\n"))))
-                    list_push(out, str_concat(ind, str_concat("return ", str_concat(rv, "\n"))))
+                rp := ll_resolve_pair_operand(m, rty, rval)
+                list_push(out, str_concat(ind, str_concat("_ret1_set(", str_concat(rp[1], ")\n"))))
+                list_push(out, str_concat(ind, str_concat("return ", str_concat(rp[0], "\n"))))
             elif str_starts_with(ret_rest, "i128 "):
                 rval := str_trim(str_substr(ret_rest, 5, str_len(ret_rest) - 5))
                 rp := ll_resolve_pair_operand(m, "i128", rval)
@@ -2851,12 +3091,9 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     if ll_is_float_type(val_tv[0]):
                         ve = str_concat("_f64_to_i64(", str_concat(ve, ")"))
                     idx_s := str_trim(iparts[2])
-                    agg_is_zero := agg_val == "poison" || agg_val == "undef" || agg_val == "zeroinitializer"
-                    mut agg_e := "0"
-                    mut agg_e1 := "0"
-                    if !agg_is_zero:
-                        agg_e = ll_ssa_lookup(m, agg_val)
-                        agg_e1 = str_concat(agg_e, "_1")
+                    agg_p := ll_resolve_pair_operand(m, agg_tv[0], agg_val)
+                    agg_e := agg_p[0]
+                    agg_e1 := agg_p[1]
                     if idx_s == "0":
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(ve, "\n")))))
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat("_1 = ", str_concat(agg_e1, "\n")))))
@@ -3463,9 +3700,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                     map_put(def_bb, lhs, bbi)
                     list_push(all_vars, str_concat(lhs, ""))
                     list_push(all_var_bbs, bbi)
-                if str_starts_with(rhs, "load double,") || str_starts_with(rhs, "load float,") || str_starts_with(rhs, "load x86_fp80,") || str_starts_with(rhs, "load volatile double,") || str_starts_with(rhs, "load volatile float,") || str_starts_with(rhs, "fadd ") || str_starts_with(rhs, "fsub ") || str_starts_with(rhs, "fmul ") || str_starts_with(rhs, "fdiv ") || str_starts_with(rhs, "frem ") || str_starts_with(rhs, "fneg ") || str_starts_with(rhs, "sitofp ") || str_starts_with(rhs, "uitofp ") || str_starts_with(rhs, "fpext ") || str_starts_with(rhs, "fptrunc ") || (str_starts_with(rhs, "phi ") && (str_contains(rhs, " double [") || str_contains(rhs, " float [") || str_contains(rhs, " x86_fp80 ["))) || (str_starts_with(rhs, "freeze ") && (str_contains(rhs, " double ") || str_contains(rhs, " float ") || str_contains(rhs, " x86_fp80 "))) || (str_starts_with(rhs, "bitcast ") && (str_ends_with(rhs, " to double") || str_ends_with(rhs, " to float") || str_ends_with(rhs, " to x86_fp80"))) || (str_starts_with(rhs, "select ") && (str_contains(rhs, ", double ") || str_contains(rhs, ", float ") || str_contains(rhs, ", x86_fp80 "))):
-                    map_put(var_is_float, lhs, 1)
-                elif str_starts_with(rhs, "insertvalue ") || str_starts_with(rhs, "cmpxchg ") || str_starts_with(rhs, "atomicrmw "):
+                if str_starts_with(rhs, "insertvalue ") || str_starts_with(rhs, "cmpxchg ") || str_starts_with(rhs, "atomicrmw "):
                     if str_starts_with(rhs, "cmpxchg ") || str_starts_with(rhs, "atomicrmw "):
                         is_leaf_fn = false
                     if !str_starts_with(rhs, "atomicrmw "):
@@ -3474,6 +3709,8 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                 elif (str_starts_with(rhs, "phi ") && (str_starts_with(str_trim(str_substr(rhs, 4, str_len(rhs) - 4)), "{") || str_starts_with(str_trim(str_substr(rhs, 4, str_len(rhs) - 4)), "i128 "))) || (str_starts_with(rhs, "freeze ") && (str_starts_with(str_trim(str_substr(rhs, 7, str_len(rhs) - 7)), "{") || str_starts_with(str_trim(str_substr(rhs, 7, str_len(rhs) - 7)), "i128 "))) || (str_starts_with(rhs, "select ") && (str_contains(rhs, ", {") || str_contains(rhs, ", i128 "))) || str_starts_with(rhs, "load i128,") || str_starts_with(rhs, "load atomic i128,") || str_starts_with(rhs, "load volatile i128,") || str_contains(rhs, " to i128") || ((str_starts_with(rhs, "add ") || str_starts_with(rhs, "sub ") || str_starts_with(rhs, "mul ") || str_starts_with(rhs, "udiv ") || str_starts_with(rhs, "sdiv ") || str_starts_with(rhs, "urem ") || str_starts_with(rhs, "srem ") || str_starts_with(rhs, "shl ") || str_starts_with(rhs, "lshr ") || str_starts_with(rhs, "ashr ") || str_starts_with(rhs, "and ") || str_starts_with(rhs, "or ") || str_starts_with(rhs, "xor ")) && str_contains(rhs, " i128 ")):
                     map_put(var_is_pair, lhs, 1)
                     map_put(cross_bb, lhs, 1)
+                elif str_starts_with(rhs, "load double,") || str_starts_with(rhs, "load float,") || str_starts_with(rhs, "load x86_fp80,") || str_starts_with(rhs, "load volatile double,") || str_starts_with(rhs, "load volatile float,") || str_starts_with(rhs, "fadd ") || str_starts_with(rhs, "fsub ") || str_starts_with(rhs, "fmul ") || str_starts_with(rhs, "fdiv ") || str_starts_with(rhs, "frem ") || str_starts_with(rhs, "fneg ") || str_starts_with(rhs, "sitofp ") || str_starts_with(rhs, "uitofp ") || str_starts_with(rhs, "fpext ") || str_starts_with(rhs, "fptrunc ") || (str_starts_with(rhs, "phi ") && (str_contains(rhs, " double [") || str_contains(rhs, " float [") || str_contains(rhs, " x86_fp80 ["))) || str_starts_with(rhs, "freeze double ") || str_starts_with(rhs, "freeze float ") || str_starts_with(rhs, "freeze x86_fp80 ") || (str_starts_with(rhs, "bitcast ") && (str_ends_with(rhs, " to double") || str_ends_with(rhs, " to float") || str_ends_with(rhs, " to x86_fp80"))) || (str_starts_with(rhs, "select ") && !str_contains(rhs, "{") && (str_contains(rhs, ", double ") || str_contains(rhs, ", float ") || str_contains(rhs, ", x86_fp80 "))):
+                    map_put(var_is_float, lhs, 1)
                 elif str_starts_with(rhs, "extractvalue "):
                     evrest := str_trim(str_substr(rhs, 13, str_len(rhs) - 13))
                     eparts := ll_split_top_level(evrest)
@@ -3987,8 +4224,7 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         list_push(out, str_concat(ind, str_concat("_va_init(", str_concat(arg_exprs[0], ", _va)\n"))))
         return
     if callee == "@llvm.x86.sse2.pause":
-        if !m.freestanding:
-            list_push(out, str_concat(ind, "cpu_pause()\n"))
+        list_push(out, str_concat(ind, "memory_barrier()\n"))
         return
     if callee == "@llvm.x86.sse2.mfence" || callee == "@llvm.x86.sse2.lfence" || callee == "@llvm.x86.sse2.sfence":
         list_push(out, str_concat(ind, "memory_barrier()\n"))
@@ -4131,13 +4367,18 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = fshr64_raw(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], str_concat(", ", str_concat(arg_exprs[2], ")\n")))))))))
         return
-    if str_starts_with(callee, "@llvm.bitreverse.i32"):
+    if str_starts_with(callee, "@llvm.bitreverse.i"):
         if str_len(lhs) > 0:
-            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _bitreverse32(", str_concat(arg_exprs[0], ")\n")))))
-        return
-    if str_starts_with(callee, "@llvm.bitreverse.i64"):
-        if str_len(lhs) > 0:
-            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _bitreverse64(", str_concat(arg_exprs[0], ")\n")))))
+            br_bits := str_to_int(str_substr(callee, 18, str_len(callee) - 18))
+            if br_bits == 64:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _bitreverse64(", str_concat(arg_exprs[0], ")\n")))))
+            elif br_bits == 32:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _bitreverse32(", str_concat(arg_exprs[0], ")\n")))))
+            elif br_bits > 0 && br_bits < 64:
+                sh := int_to_str(64 - br_bits)
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ((_bitreverse64(", str_concat(arg_exprs[0], str_concat(") as U64) >> (", str_concat(sh, " as U64)) as Int\n")))))))
+            else:
+                list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _bitreverse64(", str_concat(arg_exprs[0], ")\n")))))
         return
     if str_starts_with(callee, "@llvm.ctpop."):
         if str_len(lhs) > 0:
@@ -4251,6 +4492,11 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
     if str_starts_with(callee, "@llvm.load.relative.i64"):
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _load_rel(", str_concat(arg_exprs[0], str_concat(", ", str_concat(arg_exprs[1], ")\n")))))))
+        return
+    if str_starts_with(callee, "@llvm.frexp."):
+        if str_len(lhs) > 0:
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _frexp_f64(", str_concat(arg_exprs[0], ")\n")))))
+            list_push(out, str_concat(ind, str_concat(lhs, "_1 = _ret1_get()\n")))
         return
     if str_starts_with(callee, "@llvm.copysign."):
         if str_len(lhs) > 0:
@@ -4586,15 +4832,19 @@ def ll_is_abi_only_vec_line(line: Str) -> Bool:
     tr := str_trim(line)
     if str_starts_with(tr, "declare "):
         return true
+    if str_contains(tr, " = alloca <"):
+        return true
     if str_contains(tr, "<4 x float>") || str_contains(tr, "<4 x i32>") || str_contains(tr, "<4 x i64>") || str_contains(tr, "<2 x double>") || str_contains(tr, "<2 x i64>") || str_contains(tr, "<8 x ") || str_contains(tr, "<16 x ") || str_contains(tr, "<vscale x "):
         return false
-    if str_starts_with(tr, "define ") || str_starts_with(tr, "ret ") || str_starts_with(tr, "call ") || str_starts_with(tr, "tail call "):
+    if str_starts_with(tr, "@") && (str_contains(tr, " global ") || str_contains(tr, " constant ") || str_contains(tr, " alias ")):
+        return true
+    if str_starts_with(tr, "define ") || str_starts_with(tr, "ret ") || str_starts_with(tr, "call ") || str_starts_with(tr, "tail call ") || str_starts_with(tr, "musttail call ") || str_starts_with(tr, "notail call "):
         return true
     if str_contains(tr, " = insertelement <2 x float> ") || str_contains(tr, " = insertelement <2 x i32> ") || str_contains(tr, " = extractelement <2 x float> ") || str_contains(tr, " = extractelement <2 x i32> ") || str_contains(tr, " = insertelement <4 x i1> "):
         return true
     if str_contains(tr, " = insertvalue ") || str_contains(tr, " = extractvalue ") || str_contains(tr, " = getelementptr ") || str_contains(tr, " = phi ") || str_contains(tr, " = select ") || str_contains(tr, " = freeze "):
         return true
-    if str_contains(tr, " = call ") || str_contains(tr, " = tail call "):
+    if str_contains(tr, " = call ") || str_contains(tr, " = tail call ") || str_contains(tr, " = musttail call ") || str_contains(tr, " = notail call "):
         return true
     if str_contains(tr, " = bitcast ") && (str_contains(tr, " to <2 x float>") || str_contains(tr, " to <2 x i32>") || str_contains(tr, " to i64") || str_contains(tr, " to i4")):
         return true
