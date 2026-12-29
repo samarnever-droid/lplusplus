@@ -1,0 +1,139 @@
+# strbuf.lpp — O(n) amortized mutable StringBuilder for L++.
+#
+# Backed by a contiguous byte buffer (`buf_alloc` / `buf_copy` / `buf_write_str` /
+# `buf_read_str` / `buf_free`) to avoid quadratic string concatenation in loops.
+
+struct StringBuilder:
+    handle: Int
+    len: Int
+    cap: Int
+
+def sb_with_capacity(initial_cap: Int) -> StringBuilder:
+    mut cap := initial_cap
+    if cap < 64:
+        cap = 64
+    handle := buf_alloc(cap)
+    return StringBuilder(handle, 0, cap)
+
+def sb_new() -> StringBuilder:
+    return sb_with_capacity(64)
+
+def sb_reserve(sb: StringBuilder, additional: Int) -> Void:
+    if additional <= 0:
+        return
+    needed := sb.len + additional
+    if needed <= sb.cap && sb.handle != 0:
+        return
+    mut new_cap := sb.cap
+    if new_cap < 64:
+        new_cap = 64
+    while new_cap < needed:
+        new_cap = new_cap * 2
+    new_handle := buf_alloc(new_cap)
+    if sb.handle != 0:
+        if sb.len > 0:
+            buf_copy(new_handle, 0, sb.handle, 0, sb.len)
+        buf_free(sb.handle)
+    sb.handle = new_handle
+    sb.cap = new_cap
+
+def sb_push(sb: StringBuilder, s: Str) -> Void:
+    n := str_len(s)
+    if n <= 0:
+        return
+    sb_reserve(sb, n)
+    buf_write_str(sb.handle, sb.len, s)
+    sb.len = sb.len + n
+
+def sb_push_line(sb: StringBuilder, s: Str) -> Void:
+    sb_push(sb, s)
+    sb_push_byte(sb, 10)
+
+def sb_push_byte(sb: StringBuilder, b: Int) -> Void:
+    sb_reserve(sb, 1)
+    buf_set8(sb.handle, sb.len, b & 255)
+    sb.len = sb.len + 1
+
+def sb_push_int(sb: StringBuilder, n: Int) -> Void:
+    sb_push(sb, int_to_str(n))
+
+def sb_push_float(sb: StringBuilder, f: Float) -> Void:
+    sb_push(sb, float_to_str(f))
+
+def sb_push_bool(sb: StringBuilder, b: Bool) -> Void:
+    sb_push(sb, bool_to_str(b))
+
+def sb_repeat(sb: StringBuilder, s: Str, count: Int) -> Void:
+    n := str_len(s)
+    if count <= 0 || n <= 0:
+        return
+    sb_reserve(sb, n * count)
+    mut i := 0
+    while i < count:
+        buf_write_str(sb.handle, sb.len, s)
+        sb.len = sb.len + n
+        i = i + 1
+
+def sb_len(sb: StringBuilder) -> Int:
+    return sb.len
+
+def sb_cap(sb: StringBuilder) -> Int:
+    return sb.cap
+
+def sb_is_empty(sb: StringBuilder) -> Bool:
+    return sb.len == 0
+
+def sb_clear(sb: StringBuilder) -> Void:
+    sb.len = 0
+
+def sb_to_str(sb: StringBuilder) -> Str:
+    if sb.handle == 0 || sb.len <= 0:
+        return ""
+    return buf_read_str(sb.handle, 0, sb.len)
+
+def sb_free(sb: StringBuilder) -> Void:
+    if sb.handle != 0:
+        buf_free(sb.handle)
+        sb.handle = 0
+        sb.len = 0
+        sb.cap = 0
+
+impl StringBuilder:
+    def reserve(self, additional: Int) -> Void:
+        sb_reserve(self, additional)
+
+    def push(self, s: Str) -> Void:
+        sb_push(self, s)
+
+    def push_line(self, s: Str) -> Void:
+        sb_push_line(self, s)
+
+    def push_byte(self, b: Int) -> Void:
+        sb_push_byte(self, b)
+
+    def push_int(self, n: Int) -> Void:
+        sb_push_int(self, n)
+
+    def push_float(self, f: Float) -> Void:
+        sb_push_float(self, f)
+
+    def push_bool(self, b: Bool) -> Void:
+        sb_push_bool(self, b)
+
+    def repeat(self, s: Str, count: Int) -> Void:
+        sb_repeat(self, s, count)
+
+    def length(self) -> Int:
+        return self.len
+
+    def is_empty(self) -> Bool:
+        return self.len == 0
+
+    def clear(self) -> Void:
+        sb_clear(self)
+
+    def to_str(self) -> Str:
+        return sb_to_str(self)
+
+    def free(self) -> Void:
+        sb_free(self)

@@ -13,7 +13,7 @@ This project is indexed by GitNexus as **lplusplus** (21104 symbols, 74797 relat
 
 ---
 
-# L++ (LPlusPlus) v0.3.2 — Complete AI Architecture & Language Specification
+# L++ (LPlusPlus) v0.4.0 — Complete AI Architecture & Language Specification
 
 > **For any AI Assistant / Agent**: This document is the single, authoritative, complete specification of the **L++ programming language**. When generating, debugging, or analyzing L++ code, **strictly follow the syntax, semantics, standard library, and architecture detailed below.**
 
@@ -25,7 +25,7 @@ This project is indexed by GitNexus as **lplusplus** (21104 symbols, 74797 relat
 
 ### Key Architectural Pillars:
 - **Fast Native Compilation**: Compiles native standalone executables via Cranelift AOT (`crates/lpp-codegen-cranelift`) and either the built-in direct linker (`lpp-link`) or host C toolchain fallback.
-- **Deterministic Zero-Overhead Memory Safety**: Zero tracing GC pauses on native paths. Uses `Frame` stack allocation for non-escaping POD structs/tuples, destructor-free `Owned` ARC (`null` destructor, zero indirect drop call), atomic refcounting, and **Bacon-Rajan trial-deletion cycle collection** for cycle-capable `Shared` types across Cranelift and LLVM (`docs/CYCLE_BREAKING.md`; WASM cycle collection remains open).
+- **Deterministic Zero-Overhead Memory Safety**: Zero tracing GC pauses on native paths. Uses `Frame` stack allocation for non-escaping POD structs/tuples, destructor-free `Owned` ARC (`null` destructor, zero indirect drop call), atomic refcounting, and **Bacon-Rajan trial-deletion cycle collection** for cycle-capable `Shared` types across Cranelift, LLVM, and WebAssembly (`docs/CYCLE_BREAKING.md`, `crates/lpp-codegen-wasm/src/cycle.rs`).
 - **Principled `unsafe` & Bare-Metal Kernels**: Explicit `unsafe` blocks/functions, `Ptr[T]`, `RawPtr`, volatile MMIO, port I/O, CPU control registers, `--deny-unsafe` enforcement, and `x86_64-unknown-none` / `aarch64-unknown-none` static ELF kernel targets (`--multiboot2`, `--image-base`).
 - **Multi-Backend Compilation Pipeline**:
   - **Cranelift Backend**: Default native backend for `x86_64`, `aarch64`, and bare-metal `*-unknown-none` targets with DWARF `-g` debug info.
@@ -300,6 +300,7 @@ def main():
 - `str_to_int(s: Str) -> Int`
 - `float_to_str(f: Float) -> Str`
 - `bool_to_str(b: Bool) -> Str`
+- `import stdlib.strbuf` — O(n) amortized mutable `StringBuilder` (`sb_new`, `sb_with_capacity`, `sb.push`, `sb.push_line`, `sb.push_byte`, `sb.push_int`, `sb.push_float`, `sb.push_bool`, `sb.repeat`, `sb.length`, `sb.clear`, `sb.to_str`, `sb.free`)
 
 ### 4.3. CLI, Filesystem, JSON & OS
 - `args_count() -> Int`

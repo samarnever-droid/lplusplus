@@ -1,0 +1,54 @@
+import stdlib.strbuf
+
+def main():
+    sb := sb_new()
+    if !sb.is_empty():
+        print_str("FAIL: not empty")
+        exit(1)
+
+    sb.push("Hello")
+    sb.push_byte(44)
+    sb.push(" ")
+    sb.push("L++ ")
+    sb.push_int(400)
+    sb.push(" ")
+    sb.push_bool(true)
+    sb.push_line("!")
+    sb.repeat("ab", 3)
+
+    out := sb.to_str()
+    expected := "Hello, L++ 400 true!\nababab"
+    if out != expected:
+        print_str("FAIL: mismatch: " + out)
+        exit(1)
+
+    # Clear and stress-test auto-growth (5,000 appends -> >45 KB)
+    sb.clear()
+    if sb.length() != 0:
+        print_str("FAIL: clear")
+        exit(1)
+
+    mut i := 0
+    while i < 5000:
+        sb.push("line_")
+        sb.push_int(i)
+        sb.push_byte(10)
+        i = i + 1
+
+    big := sb.to_str()
+    if str_len(big) != sb.length():
+        print_str("FAIL: big len")
+        exit(1)
+    if !str_starts_with(big, "line_0\nline_1\n"):
+        print_str("FAIL: big prefix")
+        exit(1)
+    if !str_ends_with(big, "line_4998\nline_4999\n"):
+        print_str("FAIL: big suffix")
+        exit(1)
+
+    sb.free()
+    if sb.length() != 0 || sb.to_str() != "":
+        print_str("FAIL: after free")
+        exit(1)
+
+    print_str("PASS strbuf")

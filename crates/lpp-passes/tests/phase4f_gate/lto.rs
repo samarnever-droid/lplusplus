@@ -212,3 +212,30 @@ fn fuse_only_unobservable_immediately_awaited_integer_tasks() {
         assert_eq!(direct_call_count(&program), expected_calls, "{source}");
     }
 }
+
+#[test]
+fn inlining_struct_parameter_field_mutation_preserves_valid_mir() {
+    let source = concat!(
+        "struct Counter:\n",
+        "    value: Int\n",
+        "\n",
+        "def bump(c: Counter, delta: Int) -> Void:\n",
+        "    c.value = c.value + delta\n",
+        "\n",
+        "def main() -> Int:\n",
+        "    c := Counter(10)\n",
+        "    bump(c, 5)\n",
+        "    bump(c, 7)\n",
+        "    return c.value\n",
+    );
+    let (mut program, types) = executable(source);
+    let entry = entry_function(&program);
+    let before = run_legacy(&program, &types, entry);
+    assert_eq!(before.value, ExecutionValue::Int(22));
+
+    run_optimization_with_lto(&mut program, &types, OptimizationLevel::O2, true).unwrap();
+    assert!(verify_mir(&program, &types).is_empty());
+    assert_eq!(direct_call_count(&program), 0);
+    let after = run_legacy(&program, &types, entry);
+    assert_eq!(after.value, ExecutionValue::Int(22));
+}

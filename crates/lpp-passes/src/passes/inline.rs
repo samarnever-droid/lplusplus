@@ -849,7 +849,7 @@ fn inline_call_site(
             ty: local_desc.ty,
             source: None,
             kind: MirLocalKind::Temporary,
-            mutable: local_desc.mutable,
+            mutable: local_desc.mutable || is_mutated_in_callee,
             origin: local_desc.origin,
         })?;
         new_caller_locals.push(cloned_local);
