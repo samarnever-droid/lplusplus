@@ -273,27 +273,40 @@ def compile_source_to_obj(
 
 
 def scan_c2lpp_symbols(obj_and_archives: list[str]):
-    units = []
-    seen_units = set()
+    units = set()
     has_c_main = False
-    for path in obj_and_archives:
-        if not os.path.exists(path):
-            continue
-        res = subprocess.run(["nm", "-g", "--defined-only", path], capture_output=True, text=True)
+    # Only bridge known platform data, never guess at unresolved program symbols.
+    native = {"__c2lpp_ga_in6addr_any", "__c2lpp_ga_in6addr_loopback"}
+    needed = set()
+    defined = set()
+    paths = [path for path in obj_and_archives if os.path.isfile(path)]
+    # Amortize nm startup without passing the entire link line to one subprocess.
+    for first in range(0, len(paths), 64):
+        res = subprocess.run(
+            ["nm", "-g", *paths[first:first + 64]], capture_output=True, text=True
+        )
         for line in res.stdout.splitlines():
+            if "c2lpp_" not in line and "c_main" not in line:
+                continue
             parts = line.split()
+            if len(parts) < 2:
+                continue
+            kind, sym = parts[-2:]
+            if kind == "U":
+                if sym in native:
+                    needed.add(sym)
+                continue
             if len(parts) < 3:
                 continue
-            sym = parts[-1]
-            if sym == "c_main":
+            if sym in native:
+                defined.add(sym)
+            elif sym == "c_main":
                 has_c_main = True
             elif sym.startswith("c2lpp_init_"):
                 uid = sym[len("c2lpp_init_"):]
-                if uid != "all_units" and uid != "globals" and uid not in seen_units:
-                    seen_units.add(uid)
-                    units.append(uid)
-    units.sort()
-    return units, has_c_main
+                if uid not in ("all_units", "globals"):
+                    units.add(uid)
+    return sorted(units), has_c_main, sorted(needed - defined)
 
 
 def main():
@@ -335,9 +348,22 @@ def main():
             compiled_objs.append(obj)
 
         all_inputs = compiled_objs + parsed["objects"]
-        units, has_c_main = scan_c2lpp_symbols(all_inputs)
+        units, has_c_main, native_globals = scan_c2lpp_symbols(all_inputs)
 
         extra_objs = []
+        if native_globals:
+            # Return the address of libc's real data, preserving pointer identity.
+            bridge = "#include <netinet/in.h>\n"
+            for accessor in native_globals:
+                symbol = accessor[len("__c2lpp_ga_"):]
+                bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
+            bridge_obj = tmpdir / "native_globals.o"
+            run_cmd(
+                ["clang", "-x", "c", "-fPIC", "-c", "-", "-o", str(bridge_obj)],
+                input=bridge, text=True,
+            )
+            extra_objs.append(str(bridge_obj))
+
         if units:
             rt_lpp = tmpdir / "c2lpp_rt.lpp"
             rt_obj = tmpdir / "c2lpp_rt.o"
