@@ -697,10 +697,10 @@ def main():
     if first == "--help" || first == "-h":
         print_str("c2lpp v0.11.0 — Multi-File C & C++ (-fno-exceptions -fno-rtti) to L++ Translator & Safety Compiler")
         print_str("Usage:")
-        print_str("  c2lpp <input.h|input.c|input.cpp> [-o output.lpp] [--cpp] [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [--auto-deps] [-- <clang flags...>]")
+        print_str("  c2lpp <input.h|input.c|input.cpp> [-o output.lpp] [--cpp] [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [--readable-names] [--emit-map <out.json>] [--auto-deps] [-- <clang flags...>]")
         print_str("  c2lpp <a.cpp> <b.cpp> ... -o <out_dir> [--cpp] [--safety=true|false] [-- <clang flags...>]")
-        print_str("  c2lpp --full <input.c|input.cpp> [-o output.lpp] [--cpp] [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [-I...]")
-        print_str("  c2lpp --from-ll <input.ll> -o <output.lpp> [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding]")
+        print_str("  c2lpp --full <input.c|input.cpp> [-o output.lpp] [--cpp] [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [--readable-names] [--emit-map <out.json>] [-I...]")
+        print_str("  c2lpp --from-ll <input.ll> -o <output.lpp> [--unit <id>] [--no-runtime] [--safety=true|false] [--freestanding] [--readable-names] [--emit-map <out.json>]")
         print_str("  c2lpp --emit-runtime <out.lpp> [--units u1,u2,...] [--safety=true|false] [--freestanding]")
         print_str("  c2lpp --emit-f32-shim <out.c>")
         print_str("  c2lpp --emit-entry <out.lpp> [--argc-argv]")
@@ -785,6 +785,14 @@ def main():
             if sa == "--with-runtime":
                 no_runtime = false
                 si = si + 1
+                continue
+            if sa == "--readable-names":
+                env_set("C2LPP_READABLE", "1")
+                si = si + 1
+                continue
+            if sa == "--emit-map" && si + 1 < argc:
+                env_set("C2LPP_EMIT_MAP", nxt)
+                si = si + 2
                 continue
             sf := parse_safety_flag(sa, nxt)
             if sf > 0:
@@ -871,6 +879,16 @@ def main():
         if a == "--auto-deps":
             auto_deps = true
             ai = ai + 1
+            continue
+        if a == "--readable-names":
+            env_set("C2LPP_READABLE", "1")
+            list_push(clang_flags, "-g")
+            ai = ai + 1
+            continue
+        if a == "--emit-map" && ai + 1 < argc:
+            env_set("C2LPP_EMIT_MAP", nxt)
+            list_push(clang_flags, "-g")
+            ai = ai + 2
             continue
         sf := parse_safety_flag(a, nxt)
         if sf > 0:

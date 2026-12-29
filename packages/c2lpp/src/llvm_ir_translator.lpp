@@ -937,6 +937,11 @@ struct LLModule:
     weak_globals: Map[Str, Int]
     weak_global_ids: Map[Str, Int]
     weak_global_list: List[Str]
+    readable_names: Bool
+    map_path: Str
+    dbg_var_names: Map[Str, Int]
+    dbg_var_list: List[Str]
+    map_fn_json: List[Str]
 
 def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     mut id_to_name := list_new()
@@ -953,7 +958,70 @@ def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     list_push(is_priv, 0)
     mut is_def := list_new()
     list_push(is_def, 0)
-    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new(), disp_ids, is_priv, is_def, map_new(), map_new(), list_new())
+    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new(), disp_ids, is_priv, is_def, map_new(), map_new(), list_new(), env_get("C2LPP_READABLE") == "1", env_get("C2LPP_EMIT_MAP"), map_new(), list_new(), list_new())
+
+def ll_parse_di_local_var(m: LLModule, line: Str):
+    if !str_starts_with(line, "!") || !str_contains(line, "!DILocalVariable("):
+        return
+    eq := str_find(line, " = ")
+    if eq <= 1:
+        return
+    md_id := str_trim(str_substr(line, 0, eq))
+    np := str_find(line, "name: \"")
+    if np < 0:
+        return
+    rest := str_substr(line, np + 7, str_len(line) - np - 7)
+    q := str_find(rest, "\"")
+    if q <= 0:
+        return
+    vname := str_substr(rest, 0, q)
+    idx := len(m.dbg_var_list)
+    list_push(m.dbg_var_list, vname)
+    map_put(m.dbg_var_names, md_id, idx)
+
+def ll_collect_fn_dbg_vars(m: LLModule, body_lines: List[Str], out_ssa: List[Str], out_lpp: List[Str], out_orig: List[Str]):
+    mut seen := map_new()
+    mut i := 0
+    n := len(body_lines)
+    while i < n:
+        tr := str_trim(body_lines[i])
+        i = i + 1
+        mut arg_s := ""
+        if str_starts_with(tr, "#dbg_value(") || str_starts_with(tr, "#dbg_declare("):
+            lp := str_find(tr, "(")
+            cl := ll_find_matching(tr, lp, "(", ")")
+            if cl > lp:
+                arg_s = str_substr(tr, lp + 1, cl - lp - 1)
+        elif str_contains(tr, "@llvm.dbg.value(") || str_contains(tr, "@llvm.dbg.declare("):
+            dp := str_find(tr, "@llvm.dbg.")
+            after := str_substr(tr, dp, str_len(tr) - dp)
+            lp := str_find(after, "(")
+            cl := ll_find_matching(after, lp, "(", ")")
+            if cl > lp:
+                arg_s = str_substr(after, lp + 1, cl - lp - 1)
+        if str_len(arg_s) > 0:
+            parts := ll_split_top_level(arg_s)
+            if len(parts) >= 2:
+                p0 := str_trim(parts[0])
+                mut p1 := str_trim(parts[1])
+                if str_starts_with(p1, "metadata "):
+                    p1 = str_trim(str_substr(p1, 9, str_len(p1) - 9))
+                if map_has(m.dbg_var_names, p1):
+                    # Extract %ssa token from p0 (e.g., "i64 %4", "ptr %2", "metadata i64 %4")
+                    pp := str_find(p0, "%")
+                    if pp >= 0:
+                        mut pe := pp + 1
+                        p0n := str_len(p0)
+                        while pe < p0n && ll_is_ident_ch(str_substr(p0, pe, 1)):
+                            pe = pe + 1
+                        if pe > pp + 1:
+                            ssa_tok := str_substr(p0, pp, pe - pp)
+                            if !map_has(seen, ssa_tok):
+                                map_put(seen, str_concat(ssa_tok, ""), 1)
+                                c_name := m.dbg_var_list[map_get(m.dbg_var_names, p1)]
+                                list_push(out_ssa, str_concat(ssa_tok, ""))
+                                list_push(out_lpp, ll_ssa_var(ssa_tok))
+                                list_push(out_orig, str_concat(c_name, ""))
 
 def ll_is_strict_local_linkage(line: Str) -> Bool:
     return str_contains(line, " internal ") || str_contains(line, " private ")
@@ -3621,6 +3689,27 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     def_hdr = str_concat(def_hdr, ":\n    unsafe:\n")
     mut analysis_ns := time_ns() - start
     fputs(def_hdr, fp)
+    if m.readable_names || str_len(m.map_path) > 0:
+        mut dbg_ssa := list_new()
+        mut dbg_lpp := list_new()
+        mut dbg_orig := list_new()
+        ll_collect_fn_dbg_vars(m, body_lines, dbg_ssa, dbg_lpp, dbg_orig)
+        if m.readable_names && len(dbg_ssa) > 0:
+            mut vm_parts := list_new()
+            mut dvi := 0
+            while dvi < len(dbg_ssa):
+                list_push(vm_parts, str_concat(dbg_lpp[dvi], str_concat("=", dbg_orig[dvi])))
+                dvi = dvi + 1
+            fputs(str_concat("        # var_map: ", str_concat(str_join(vm_parts, ", "), "\n")), fp)
+        if str_len(m.map_path) > 0:
+            mut vj := list_new()
+            mut dvi := 0
+            while dvi < len(dbg_ssa):
+                entry := str_concat("{\"ssa\":\"", str_concat(json_escape(dbg_ssa[dvi]), str_concat("\",\"lpp_name\":\"", str_concat(json_escape(dbg_lpp[dvi]), str_concat("\",\"c_name\":\"", str_concat(json_escape(dbg_orig[dvi]), "\"}"))))))
+                list_push(vj, entry)
+                dvi = dvi + 1
+            fn_j := str_concat("{\"c_name\":\"", str_concat(json_escape(sym), str_concat("\",\"lpp_name\":\"", str_concat(json_escape(lpp_name), str_concat("\",\"vars\":[", str_concat(str_join(vj, ","), "]}"))))))
+            list_push(m.map_fn_json, fn_j)
     body_analysis_started := time_ns()
 
     # Pass A: Split body_lines into basic blocks
@@ -4923,6 +5012,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                             list_push(cg_tgt, str_concat(tgt, ""))
                             if safety_mode && !freestanding:
                                 ll_scan_call_stack_args(cg_op, cur_def_fn, tgt, cur_fn_stk_ssa, cur_fn_param_idx, m.fn_param_may_be_stack, stk_edge_src, stk_edge_tgt)
+        if str_starts_with(ln, "!") && (m.readable_names || str_len(m.map_path) > 0):
+            ll_parse_di_local_var(m, ln)
+            i = i + 1
+            continue
         if str_starts_with(ln, "%") && str_contains(ln, " = type "):
             ll_register_struct_line(m.tenv, ln)
         elif str_starts_with(ln, "@") && str_contains(ln, " = "):
@@ -5808,6 +5901,42 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 fputs("        exit(rc)\n\n", fp)
 
     fclose(fp)
+    if str_len(m.map_path) > 0:
+        mfp := fopen(m.map_path, "w")
+        unsafe:
+            if !ptr_is_null(mfp as Ptr[U8]):
+                fputs("{\n  \"version\": 1,\n  \"unit\": \"", mfp)
+                fputs(json_escape(m.unit_id), mfp)
+                fputs("\",\n  \"globals_total_bytes\": ", mfp)
+                fputs(int_to_str(m.global_total), mfp)
+                fputs(",\n  \"globals\": [\n", mfp)
+                mut gi_m := 0
+                while gi_m < len(m.global_names):
+                    gsym := m.global_names[gi_m]
+                    goff := map_get(m.global_offsets, gsym)
+                    gsz := map_get(m.global_sizes, gsym)
+                    if gi_m > 0:
+                        fputs(",\n", mfp)
+                    fputs("    {\"c_name\":\"", mfp)
+                    fputs(json_escape(gsym), mfp)
+                    fputs("\",\"lpp_expr\":\"_gb + ", mfp)
+                    fputs(int_to_str(goff), mfp)
+                    fputs("\",\"offset\":", mfp)
+                    fputs(int_to_str(goff), mfp)
+                    fputs(",\"size\":", mfp)
+                    fputs(int_to_str(gsz), mfp)
+                    fputs("}", mfp)
+                    gi_m = gi_m + 1
+                fputs("\n  ],\n  \"functions\": [\n", mfp)
+                mut fi_m := 0
+                while fi_m < len(m.map_fn_json):
+                    if fi_m > 0:
+                        fputs(",\n", mfp)
+                    fputs("    ", mfp)
+                    fputs(m.map_fn_json[fi_m], mfp)
+                    fi_m = fi_m + 1
+                fputs("\n  ]\n}\n", mfp)
+                fclose(mfp)
     finished := time_ns()
     if env_get("BENCHMARK") == "1":
         analysis_ns := (analysis_finished - parsed) + function_analysis_ns
