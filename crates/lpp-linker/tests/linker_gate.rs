@@ -381,3 +381,42 @@ fn error_kinds_are_classified() {
         err.message
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_elf_exports_are_deterministic() {
+    if Command::new("cc").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tmp_dir("shared-exports");
+    let source = dir.join("exports.c");
+    let object = dir.join("exports.o");
+    let functions: String = (0..32)
+        .map(|n| format!("int exported_{n}(void) {{ return {n}; }}\n"))
+        .collect();
+    std::fs::write(&source, functions).unwrap();
+    assert!(
+        Command::new("cc")
+            .args(["-c", "-fPIC", "-fno-asynchronous-unwind-tables"])
+            .arg(source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let options = LinkOptions {
+        shared: true,
+        build_id: true,
+        ..LinkOptions::default()
+    };
+    let link = || {
+        let output = dir.join("exports.so");
+        link_typed(std::slice::from_ref(&object), &output, &options).unwrap();
+        std::fs::read(output).unwrap()
+    };
+    assert!(
+        link() == link(),
+        "shared ELF changed across identical links"
+    );
+}

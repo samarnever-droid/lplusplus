@@ -19,7 +19,6 @@ use lpp_types::{BuiltinId, PrimitiveType, TypeId, TypeInterner, TypeKind};
 use crate::plan::{
     ContainmentNode, OwnershipPlan, TypeStrategy, ValuePlacement, compute_ownership_plan,
 };
-use crate::snapshot::ownership_plan_snapshot;
 
 /// A plan proof failure, with the offending entity and origin when
 /// available.
@@ -1333,7 +1332,8 @@ pub fn verify_ownership_plan(
             return errors;
         }
     };
-    if ownership_plan_snapshot(plan) != ownership_plan_snapshot(&fresh) {
+    // Structural equality includes every ordered field in the snapshot.
+    if *plan != fresh {
         errors.push(OwnershipPlanError {
             kind: OwnershipPlanErrorKind::DeterminismMismatch,
             origin: None,

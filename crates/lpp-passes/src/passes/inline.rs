@@ -102,6 +102,8 @@ impl MirPass for InlinePass {
                 program.function_blocks(caller).iter().copied().collect()
             };
 
+            // Rejected calls can share analysis until the next splice.
+            let mut facts = std::cell::OnceCell::new();
             let mut inlined_closure = false;
             let mut safety_iters = 0usize;
             while let Some(block_id) = worklist.pop_front() {
@@ -120,7 +122,8 @@ impl MirPass for InlinePass {
                     continue;
                 };
                 let instructions: Vec<InstructionId> = program.block_instructions(block).to_vec();
-                let mut mutated_block = false;
+                let caller_facts =
+                    || facts.get_or_init(|| analyze_function_locals(program, caller_id));
 
                 for (inst_idx, &instruction_id) in instructions.iter().enumerate() {
                     let Some(instruction) = program.instruction(instruction_id) else {
@@ -134,13 +137,11 @@ impl MirPass for InlinePass {
                         continue;
                     };
 
-                    let arguments = program.operands(arguments).to_vec();
-
-                    let caller_facts = analyze_function_locals(program, caller_id);
+                    let arguments = program.operands(arguments);
 
                     let resolved = match callee {
                         Operand::Function(callee_id) => Some((callee_id, Vec::new())),
-                        Operand::Copy(fn_local) => resolve_unique_closure(&caller_facts, fn_local),
+                        Operand::Copy(fn_local) => resolve_unique_closure(caller_facts(), fn_local),
                         _ => None,
                     };
                     let Some((callee_id, capture_args)) = resolved else {
@@ -163,7 +164,7 @@ impl MirPass for InlinePass {
                     {
                         if !fuse_awaits
                             || !matches!(callee, Operand::Function(_))
-                            || !is_single_def_immutable(&caller_facts, target)
+                            || !is_single_def_immutable(caller_facts(), target)
                             || !is_pure_int_task(program, context.types, callee_id, arguments.len())
                         {
                             continue;
@@ -183,7 +184,7 @@ impl MirPass for InlinePass {
                         &agg_pod_cache,
                         callee_id,
                         &capture_args,
-                        &caller_facts,
+                        facts.get(),
                     ) {
                         target
                     } else {
@@ -191,7 +192,14 @@ impl MirPass for InlinePass {
                     };
 
                     inlined_closure |= matches!(callee, Operand::Copy(_));
-                    if let Some(next_block) = inline_call_site(
+                    // Constant arguments need no caller-local substitution proof.
+                    let substitution_facts = capture_args
+                        .iter()
+                        .chain(arguments)
+                        .any(|arg| matches!(arg, Operand::Copy(_)))
+                        .then(caller_facts);
+                    let arguments = arguments.to_vec();
+                    let next_block = inline_call_site(
                         program,
                         caller_id,
                         block_id,
@@ -200,23 +208,16 @@ impl MirPass for InlinePass {
                         callee_id,
                         &capture_args,
                         &arguments,
-                        &caller_facts,
+                        substitution_facts,
                     )
                     .map_err(|_| PassFailure {
                         message: "MIR storage exhausted while inlining",
-                    })? {
-                        worklist.push_front(next_block);
-                        mutated_block = true;
-                        break;
-                    } else {
-                        // Single-block splice rewrote `block_id` in place; re-visit it so
-                        // subsequent instructions (or nested inlined calls) are processed.
-                        worklist.push_front(block_id);
-                        mutated_block = true;
-                        break;
-                    }
+                    })?;
+                    facts.take();
+                    // A single-block splice rewrites the current block in place.
+                    worklist.push_front(next_block.unwrap_or(block_id));
+                    break;
                 }
-                let _ = mutated_block;
             }
             if !self.explicit_only && self.hot_callees.is_none() {
                 fold_pod_bindings(program, caller_id, &agg_pod_cache).map_err(|_| PassFailure {
@@ -634,7 +635,7 @@ fn is_eligible_callee(
     agg_pod_cache: &BTreeMap<TypeId, bool>,
     callee_id: MirFunctionId,
     capture_args: &[Operand],
-    caller_facts: &FunctionLocalFacts,
+    caller_facts: Option<&FunctionLocalFacts>,
 ) -> bool {
     let Some(callee) = program.function(callee_id) else {
         return false;
@@ -662,7 +663,9 @@ fn is_eligible_callee(
             for cap in capture_args {
                 match cap {
                     Operand::Constant(c) if is_scalar_constant(*c) => {}
-                    Operand::Copy(local) if is_single_def_immutable(caller_facts, *local) => {}
+                    Operand::Copy(local)
+                        if caller_facts
+                            .is_some_and(|facts| is_single_def_immutable(facts, *local)) => {}
                     _ => return false,
                 }
             }
@@ -753,7 +756,7 @@ fn inline_call_site(
     callee_id: MirFunctionId,
     capture_args: &[Operand],
     arguments: &[Operand],
-    caller_facts: &FunctionLocalFacts,
+    caller_facts: Option<&FunctionLocalFacts>,
 ) -> Result<Option<BasicBlockId>, lpp_mir::StorageExhausted> {
     let callee_facts = analyze_function_locals(program, callee_id);
 
@@ -833,7 +836,10 @@ fn inline_call_site(
 
         if !is_mutated_in_callee {
             match arg_op {
-                Operand::Copy(caller_loc) if is_single_def_immutable(caller_facts, *caller_loc) => {
+                Operand::Copy(caller_loc)
+                    if caller_facts
+                        .is_some_and(|facts| is_single_def_immutable(facts, *caller_loc)) =>
+                {
                     local_map.insert(callee_local, *caller_loc);
                     continue;
                 }

@@ -270,7 +270,7 @@ pub fn verify_ownership_balance(
     result
 }
 
-fn program_has_concurrency(program: &MirProgram) -> bool {
+pub(crate) fn program_has_concurrency(program: &MirProgram) -> bool {
     for (_, function) in program.functions() {
         if function.kind == MirFunctionKind::Async {
             return true;

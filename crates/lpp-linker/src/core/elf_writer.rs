@@ -298,16 +298,18 @@ pub fn write_elf_with_options_t(
     let init_off_in_text = align_up(rodata_off_in_text + merged.rodata.len(), 8);
     let fini_off_in_text = align_up(init_off_in_text + merged.init_array.len(), 8);
 
-    let exported_syms: Vec<ResolvedSym> = if opts.shared || dyn_mode {
+    let mut exported_syms: Vec<_> = if opts.shared || dyn_mode {
         merged
             .syms
             .values()
             .filter(|s| s.bind == Bind::Global || s.bind == Bind::Weak)
-            .cloned()
             .collect()
     } else {
         Vec::new()
     };
+    // Dynamic symbol indices, string offsets and the build ID must be stable
+    // across processes, regardless of the symbol table's random hash seed.
+    exported_syms.sort_unstable_by_key(|s| s.name.as_str());
 
     // After arrays: dynsym / dynstr / hash / rela
     let mut dyn_cursor = align_up(fini_off_in_text + merged.fini_array.len(), 8);

@@ -73,6 +73,32 @@ fn analyze_function(
     for (position, local) in locals.iter().enumerate() {
         local_positions[local.index()] = position;
     }
+    let mut entry_state = DenseBitSet::empty(locals.len());
+    for parameter in program.function_parameters(function) {
+        entry_state.insert(local_positions[parameter.index()]);
+    }
+    // A terminal entry needs no fixed point. Keep the normal
+    // zero-iteration diagnostic and the state budget above.
+    if blocks.len() == 1
+        && limits.max_iterations > 0
+        && matches!(
+            program.block(function.entry).unwrap().terminator,
+            Terminator::Return(_) | Terminator::Unreachable
+        )
+    {
+        check_block_reads(
+            program,
+            function_id,
+            function.entry,
+            &mut entry_state,
+            local_positions,
+            errors,
+        );
+        for local in locals {
+            local_positions[local.index()] = usize::MAX;
+        }
+        return;
+    }
     for (position, block) in blocks.iter().enumerate() {
         block_positions[block.index()] = position;
     }
@@ -102,10 +128,6 @@ fn analyze_function(
         }
     }
 
-    let mut entry_state = DenseBitSet::empty(locals.len());
-    for parameter in program.function_parameters(function) {
-        entry_state.insert(local_positions[parameter.index()]);
-    }
     // Only outgoing states must survive a worklist visit. Keep the logical
     // input/output budget above stable for callers that set explicit limits.
     let mut outputs = vec![DenseBitSet::full(locals.len()); blocks.len()];
@@ -190,35 +212,12 @@ fn analyze_function(
         if !reachable[position] {
             continue;
         }
-        let block = program.block(*block_id).unwrap();
         read_input(position, &outputs, &mut initialized);
-        for instruction_id in program.block_instructions(block) {
-            let instruction = program.instruction(*instruction_id).unwrap();
-            report_uninitialized_reads(
-                ReadSite {
-                    function: function_id,
-                    block: *block_id,
-                    instruction: Some(*instruction_id),
-                    origin: instruction.origin,
-                },
-                instruction_operands(program, instruction.kind),
-                &initialized,
-                local_positions,
-                errors,
-            );
-            if let InstructionKind::Assign { target, .. } = instruction.kind {
-                initialized.insert(local_positions[target.index()]);
-            }
-        }
-        report_uninitialized_reads(
-            ReadSite {
-                function: function_id,
-                block: *block_id,
-                instruction: None,
-                origin: block.origin,
-            },
-            terminator_operands(block.terminator),
-            &initialized,
+        check_block_reads(
+            program,
+            function_id,
+            *block_id,
+            &mut initialized,
             local_positions,
             errors,
         );
@@ -230,6 +229,47 @@ fn analyze_function(
     for block in blocks {
         block_positions[block.index()] = usize::MAX;
     }
+}
+
+fn check_block_reads(
+    program: &MirProgram,
+    function_id: MirFunctionId,
+    block_id: BasicBlockId,
+    initialized: &mut DenseBitSet,
+    local_positions: &[usize],
+    errors: &mut Vec<MirVerificationError>,
+) {
+    let block = program.block(block_id).unwrap();
+    for instruction_id in program.block_instructions(block) {
+        let instruction = program.instruction(*instruction_id).unwrap();
+        report_uninitialized_reads(
+            ReadSite {
+                function: function_id,
+                block: block_id,
+                instruction: Some(*instruction_id),
+                origin: instruction.origin,
+            },
+            instruction_operands(program, instruction.kind),
+            initialized,
+            local_positions,
+            errors,
+        );
+        if let InstructionKind::Assign { target, .. } = instruction.kind {
+            initialized.insert(local_positions[target.index()]);
+        }
+    }
+    report_uninitialized_reads(
+        ReadSite {
+            function: function_id,
+            block: block_id,
+            instruction: None,
+            origin: block.origin,
+        },
+        terminator_operands(block.terminator),
+        initialized,
+        local_positions,
+        errors,
+    );
 }
 
 #[derive(Clone, Copy)]

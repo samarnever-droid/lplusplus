@@ -984,6 +984,11 @@ fn compute_concurrency(
     types: &TypeInterner,
     nodes: &mut [TypeNode],
 ) -> BTreeSet<(MirFunctionId, MirLocalId)> {
+    // Without a spawn, thread_spawn or async function there are no seeds
+    // for either propagation pass. Newly built nodes start non-concurrent.
+    if !crate::balance::program_has_concurrency(program) {
+        return BTreeSet::new();
+    }
     let mut reachable_by_fn: BTreeMap<MirFunctionId, Vec<BasicBlockId>> = BTreeMap::new();
     for (fn_id, _) in program.functions() {
         reachable_by_fn.insert(fn_id, reachable_blocks(program, fn_id));
@@ -1490,12 +1495,14 @@ fn plan_cells(
     Ok(cells)
 }
 
-fn plan_arenas(program: &MirProgram, cells: &[CellPlan]) -> Vec<ArenaPlan> {
+fn plan_arenas(cells: &[CellPlan]) -> Vec<ArenaPlan> {
+    // plan_cells emits one contiguous run per function, in declaration order.
     let mut arenas = Vec::new();
-    for (function_id, _) in program.functions() {
-        let frame: Vec<MirLocalId> = cells
+    for group in cells.chunk_by(|a, b| a.function == b.function) {
+        let function_id = group[0].function;
+        let frame: Vec<MirLocalId> = group
             .iter()
-            .filter(|cell| cell.function == function_id && cell.placement == ValuePlacement::Frame)
+            .filter(|cell| cell.placement == ValuePlacement::Frame)
             .map(|cell| cell.local)
             .collect();
         if !frame.is_empty() {
@@ -1545,7 +1552,7 @@ pub fn compute_ownership_plan(
     let concurrent_cells = compute_concurrency(program, types, &mut nodes);
     let lookup = NodeLookup::build(&nodes);
     let cells = plan_cells(program, types, &index, &lookup, &concurrent_cells)?;
-    let arenas = plan_arenas(program, &cells);
+    let arenas = plan_arenas(&cells);
 
     let stats = OwnershipStats {
         cell_count: cells.len(),

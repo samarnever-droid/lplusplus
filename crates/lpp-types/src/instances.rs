@@ -204,6 +204,11 @@ impl InstancePlanner {
         limits: InstanceLimits,
     ) -> (Self, Vec<InstanceCollectionError>) {
         let mut planner = Self::new(limits);
+        // Without any type parameters neither calls nor methods can create
+        // an instance demand. Avoid building the expression-owner table.
+        if package.type_parameters.is_empty() {
+            return (planner, Vec::new());
+        }
         let mut diagnostics = Vec::new();
         let mut definition_items = vec![None; package.names.definitions.len()];
         for (item_id, item) in package.items.enumerate() {
