@@ -352,16 +352,22 @@ Source (.lpp)
 
 ### Scalability controls
 
-The Cranelift backend lowers and emits functions in **bounded batches** so its
-peak memory is independent of total program size — it scales from tiny embedded
-programs to very large codebases without holding the whole program's IR and
-machine code in memory at once. Byte output is identical regardless of batch
-size; only peak memory and wall time change.
+For programs with at least 64 MIR functions, Cranelift compiles functions in
+bounded batches and reuses machine code from previous builds. The compiler
+still checks the whole program, lowers each function, and resolves symbols
+against the current build. It emits functions in declaration order.
+
+The cache lives under `$XDG_CACHE_HOME/lpp/clif-v1` (default
+`~/.cache/lpp/clif-v1`). Each working directory, compiler binary, target and
+backend configuration has its own snapshot, limited to 64 MiB. Removing the
+directory forces a cold build. Unreadable or damaged snapshots are ignored.
 
 | Env var | Effect |
 | --- | --- |
-| `LPP_CODEGEN_BATCH` | Functions per codegen batch. Lower values reduce peak memory; the default is 256. |
-| `LPP_CODEGEN_THREADS` | Codegen worker threads. `1` forces the serial path (lowest overhead); the default uses available cores. |
+| `LPP_CODEGEN_BATCH` | Maximum functions per batch, default 256. Batches also flush after 16,384 CLIF instructions. |
+| `LPP_CODEGEN_THREADS` | Worker count, default up to eight available cores. Set to `1` for serial compilation. |
+| `LPP_NO_CACHE` | Set to bypass cache reads and writes. |
+| `LPP_PROFILE` | Set to print stage timings and Cranelift cache hits when caching is active. |
 
 ## Benchmark Results (BPW v3)
 

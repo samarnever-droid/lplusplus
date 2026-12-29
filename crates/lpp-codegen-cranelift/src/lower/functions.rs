@@ -449,20 +449,14 @@ impl<'m> Lowering<'m> {
         &mut self,
         program: &MirProgram,
         types: &TypeInterner,
-        spec: FunctionLowerSpec<'_>,
-    ) -> Result<(), CodegenError> {
+        spec: &FunctionLowerSpec<'_>,
+    ) -> Result<cranelift_codegen::Context, CodegenError> {
         let FunctionLowerSpec {
             mir_id,
             function,
-            export_name,
-            source_name,
             debug_info,
-        } = spec;
-        let func_id = *self
-            .func_ids
-            .get(&mir_id)
-            .expect("declare ran before lowering");
-
+            ..
+        } = *spec;
         let is_closure = matches!(function.kind, MirFunctionKind::Closure);
         let capture_locals: Vec<MirLocalId> = program
             .function_parameters(function)
@@ -702,28 +696,7 @@ impl<'m> Lowering<'m> {
             builder.finalize();
         }
 
-        self.module
-            .define_function(func_id, &mut ctx)
-            .map_err(|e| verify_failed(Some(mir_id), format!("define function: {e:?}")))?;
-
-        if debug_info && let Some(compiled) = ctx.compiled_code() {
-            let srclocs = compiled
-                .buffer
-                .get_srclocs_sorted()
-                .iter()
-                .map(|m| (m.start, m.loc))
-                .collect();
-            self.debug_records
-                .push(crate::dwarf::CompiledDebugFunction {
-                    export_name: export_name.to_string(),
-                    source_name: source_name.to_string(),
-                    origin_raw: function.origin.raw(),
-                    code_len: compiled.buffer.data().len() as u32,
-                    srclocs,
-                });
-        }
-
-        Ok(())
+        Ok(ctx)
     }
 
     pub(super) fn lower_block(

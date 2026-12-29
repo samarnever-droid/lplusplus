@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-cranelift-codegen = { version = "0.113", features = ["arm64", "x86"] }
+cranelift-codegen = { version = "0.113", features = ["arm64", "x86", "incremental-cache"] }
 cranelift-frontend = "0.113"
 cranelift-module = "0.113"
 cranelift-object = "0.113"
@@ -16,6 +16,8 @@ lpp-ownership = { path = "../lpp-ownership" }
 lpp-runtime-abi = { path = "../lpp-runtime-abi" }
 lpp-types = { path = "../lpp-types" }
 target-lexicon = "0.12"
+rayon = "1.10"
+sha2 = "0.10"
 
 [dev-dependencies]
 lpp-hir = { path = "../lpp-hir" }

@@ -1,4 +1,8 @@
 use super::*;
+use functions::FunctionLowerSpec;
+use rayon::prelude::*;
+
+type Pending<'a> = (FunctionLowerSpec<'a>, cranelift_codegen::Context);
 
 impl<'m> Lowering<'m> {
     pub(crate) fn new(
@@ -580,6 +584,44 @@ impl<'m> Lowering<'m> {
         names: &dyn lpp_codegen_api::NameResolver,
         debug_info: bool,
     ) -> Result<(), CodegenError> {
+        // Keep small compilations free of disk and thread startup costs.
+        let large = program.function_count() >= 64;
+        let mut cache = large
+            .then(|| cache::Cache::open(self.module.isa()))
+            .flatten();
+        let setting = |name| {
+            std::env::var(name)
+                .ok()?
+                .parse::<std::num::NonZeroUsize>()
+                .ok()
+                .map(|n| n.get())
+        };
+        let batch_size = if large {
+            setting("LPP_CODEGEN_BATCH").unwrap_or(256)
+        } else {
+            1
+        };
+        let pool = if batch_size > 1 {
+            let threads = setting("LPP_CODEGEN_THREADS")
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+                })
+                .min(batch_size)
+                .min(program.function_count());
+            if threads > 1 {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .stack_size(32 << 20)
+                    .build()
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut batch = Vec::new();
+        let mut instructions = 0;
         for (mir_id, function) in program.functions() {
             let export_name = plan
                 .export_names
@@ -590,17 +632,24 @@ impl<'m> Lowering<'m> {
                 .name
                 .and_then(|s| names.resolve(s.raw()))
                 .unwrap_or(export_name);
-            self.lower_function(
-                program,
-                types,
-                functions::FunctionLowerSpec {
-                    mir_id,
-                    function,
-                    export_name,
-                    source_name,
-                    debug_info,
-                },
-            )?;
+            let spec = FunctionLowerSpec {
+                mir_id,
+                function,
+                export_name,
+                source_name,
+                debug_info,
+            };
+            let ctx = self.lower_function(program, types, &spec)?;
+            instructions += ctx.func.dfg.num_insts();
+            batch.push((spec, ctx));
+            if batch.len() == batch_size || instructions >= 16_384 {
+                self.emit_batch(&mut batch, pool.as_ref(), cache.as_mut())?;
+                instructions = 0;
+            }
+        }
+        self.emit_batch(&mut batch, pool.as_ref(), cache.as_mut())?;
+        if let Some(cache) = cache {
+            cache.finish();
         }
         for &function_id in &plan.closure_dtors {
             self.lower_closure_dtor(program, types, function_id)?;
@@ -613,6 +662,70 @@ impl<'m> Lowering<'m> {
         }
         for &function_id in &plan.closure_thunks {
             self.lower_closure_thunk(program, types, function_id)?;
+        }
+        Ok(())
+    }
+
+    // Only independent CLIF compilation runs on workers. ObjectModule,
+    // debug records, diagnostics and cache updates retain declaration order.
+    fn emit_batch(
+        &mut self,
+        batch: &mut Vec<Pending<'_>>,
+        pool: Option<&rayon::ThreadPool>,
+        mut cache: Option<&mut cache::Cache>,
+    ) -> Result<(), CodegenError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let isa = self.module.isa();
+        let compile = |(_, ctx): &mut Pending<'_>| {
+            if let Some(cache) = cache.as_deref() {
+                cache.compile(ctx, isa)
+            } else {
+                ctx.compile(isa, &mut Default::default())
+                    .map(|_| cache::Update::default())
+                    .map_err(|error| format!("{error:?}"))
+            }
+        };
+        let results: Vec<_> = match pool {
+            Some(pool) if batch.len() > 1 => {
+                pool.install(|| batch.par_iter_mut().map(compile).collect())
+            }
+            _ => batch.iter_mut().map(compile).collect(),
+        };
+        for ((spec, ctx), result) in batch.drain(..).zip(results) {
+            let err = |msg| verify_failed(Some(spec.mir_id), format!("define function: {msg}"));
+            let update = result.map_err(err)?;
+            let code = ctx
+                .compiled_code()
+                .expect("successful Cranelift compilation");
+            self.module
+                .define_function_bytes(
+                    self.func_ids[&spec.mir_id],
+                    &ctx.func,
+                    u64::from(code.buffer.alignment),
+                    code.code_buffer(),
+                    code.buffer.relocs(),
+                )
+                .map_err(|e| err(format!("{e:?}")))?;
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.record(update);
+            }
+            if spec.debug_info {
+                self.debug_records
+                    .push(crate::dwarf::CompiledDebugFunction {
+                        export_name: spec.export_name.to_string(),
+                        source_name: spec.source_name.to_string(),
+                        origin_raw: spec.function.origin.raw(),
+                        code_len: code.buffer.data().len() as u32,
+                        srclocs: code
+                            .buffer
+                            .get_srclocs_sorted()
+                            .iter()
+                            .map(|m| (m.start, m.loc))
+                            .collect(),
+                    });
+            }
         }
         Ok(())
     }

@@ -179,6 +179,7 @@ mod intrinsics;
 use imports::*;
 use intrinsics::{arch_import_signature, intrinsic_arch_import};
 
+mod cache;
 mod declarations;
 mod entry;
 mod functions;
