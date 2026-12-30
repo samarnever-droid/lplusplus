@@ -295,16 +295,29 @@ def compile_source_to_obj(
         safety_flag,
     ])
 
+    lpp_size = lpp_path.stat().st_size
+    use_llvm = (backend == "llvm") or (lpp_size > 16 * 1024 * 1024)
     lpp_cmd = [lpp_bin, str(lpp_path), "--emit-object", "-o", obj]
-    if backend == "llvm":
-        lpp_cmd += ["--backend", "llvm", lpp_opt]
+    if use_llvm:
+        eff_opt = "-O0" if lpp_size > 16 * 1024 * 1024 else lpp_opt
+        if backend != "llvm":
+            sys.stderr.write(
+                f"[c2lpp-cc] large translated unit ({lpp_size // (1024 * 1024)} MB) on {src}; using --backend llvm {eff_opt}\n"
+            )
+        lpp_cmd += ["--backend", "llvm", eff_opt]
         run_cmd(lpp_cmd)
     else:
         lpp_cmd += [lpp_opt]
         log(" ".join(lpp_cmd))
         res = subprocess.run(lpp_cmd, capture_output=True, text=True)
-        if res.returncode != 0 and "CodeTooLarge" in (res.stderr + res.stdout):
-            sys.stderr.write(f"[c2lpp-cc] Cranelift CodeTooLarge on {src}; retrying with --backend llvm\n")
+        if res.returncode != 0 and (
+            "CodeTooLarge" in (res.stderr + res.stdout)
+            or res.returncode < 0
+            or res.returncode in (137, 143)
+        ):
+            sys.stderr.write(
+                f"[c2lpp-cc] Cranelift failed (rc={res.returncode}) on {src}; retrying with --backend llvm\n"
+            )
             run_cmd([lpp_bin, str(lpp_path), "--emit-object", "-o", obj, "--backend", "llvm", lpp_opt])
         else:
             if res.stdout:
@@ -332,9 +345,18 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
     units = {}  # Preserve link order for constructors with equal priority.
     has_c_main = False
     # Only bridge known platform data, never guess at unresolved program symbols.
-    native = {"__c2lpp_ga_in6addr_any", "__c2lpp_ga_in6addr_loopback"}
+    native = {
+        "__c2lpp_ga_in6addr_any",
+        "__c2lpp_ga_in6addr_loopback",
+        "__c2lpp_ga__ZSt7nothrow",
+        "__c2lpp_ga__r_debug",
+        "_c2lpp_cpuid",
+        "_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE",
+    }
     needed = set()
     defined = set()
+    weak_needed = set()
+    weak_defined = set()
     paths = [path for path in obj_and_archives if os.path.isfile(path)]
     # Amortize nm startup without passing the entire link line to one subprocess.
     for first in range(0, len(paths), 64):
@@ -342,7 +364,13 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
             ["nm", "-g", *paths[first:first + 64]], capture_output=True, text=True
         )
         for line in res.stdout.splitlines():
-            if "c2lpp_" not in line and "c_main" not in line:
+            if (
+                "c2lpp_" not in line
+                and "c_main" not in line
+                and "_ZTH" not in line
+                and "ZSTD_trace_" not in line
+                and "_M_start_thread" not in line
+            ):
                 continue
             parts = line.split()
             if len(parts) < 2:
@@ -351,18 +379,28 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
             if kind == "U":
                 if sym in native:
                     needed.add(sym)
+                elif sym.startswith("_ZTH") or sym.startswith("ZSTD_trace_"):
+                    weak_needed.add(sym)
                 continue
             if len(parts) < 3:
                 continue
             if sym in native:
                 defined.add(sym)
+            elif sym.startswith("_ZTH") or sym.startswith("ZSTD_trace_"):
+                weak_defined.add(sym)
             elif sym == "c_main":
                 has_c_main = True
             elif sym.startswith("c2lpp_init_"):
                 uid = sym[len("c2lpp_init_"):]
                 if uid not in ("all_units", "globals"):
                     units[uid] = None
-    return list(units), has_c_main, sorted(needed - defined)
+            elif sym.startswith("_c2lpp_ctors_"):
+                weak_defined.add(sym)
+    for uid in units:
+        ctors_sym = f"_c2lpp_ctors_{uid}"
+        if ctors_sym not in weak_defined:
+            weak_needed.add(ctors_sym)
+    return list(units), has_c_main, sorted(needed - defined), sorted(weak_needed - weak_defined)
 
 
 def main():
@@ -404,15 +442,66 @@ def main():
             compiled_objs.append(obj)
 
         all_inputs = compiled_objs + parsed["objects"]
-        units, has_c_main, native_globals = scan_c2lpp_symbols(all_inputs)
+        units, has_c_main, native_globals, weak_externs = scan_c2lpp_symbols(all_inputs)
 
         extra_objs = []
-        if native_globals:
-            # Return the address of libc's real data, preserving pointer identity.
-            bridge = "#include <netinet/in.h>\n"
+        extra_link_flags = []
+        std_thread_sym = "_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE"
+        if native_globals or weak_externs:
+            # Return the address of libc/libstdc++ real data, preserving pointer identity,
+            # provide weak no-op fallbacks for extern_weak C++/zstd hooks,
+            # and bridge libstdc++ std::thread::_M_start_thread through c2lpp CFI xcall.
+            bridge = "#include <netinet/in.h>\n#include <link.h>\n"
+            if "_c2lpp_cpuid" in native_globals:
+                bridge += (
+                    "#if defined(__x86_64__) || defined(__i386__)\n"
+                    "#include <cpuid.h>\n"
+                    "void _c2lpp_cpuid(long leaf, long subleaf, int *out) {\n"
+                    "    unsigned int a = 0, b = 0, c = 0, d = 0;\n"
+                    "    __cpuid_count((unsigned int)leaf, (unsigned int)subleaf, a, b, c, d);\n"
+                    "    out[0] = (int)a; out[1] = (int)b; out[2] = (int)c; out[3] = (int)d;\n"
+                    "}\n"
+                    "#else\n"
+                    "void _c2lpp_cpuid(long leaf, long subleaf, int *out) { out[0]=out[1]=out[2]=out[3]=0; }\n"
+                    "#endif\n"
+                )
+            if std_thread_sym in native_globals and units:
+                extra_link_flags.append(f"-Wl,--wrap={std_thread_sym}")
+                bridge += (
+                    "#include <pthread.h>\n#include <stdlib.h>\n"
+                    "extern void _sp_set(long p);\n"
+                    "extern long _c2lpp_xcall_all(long fid, long sig_h, long args_ptr, long ret_ptr);\n"
+                    "static void *_c2lpp_std_thread_run(void *state) {\n"
+                    "    void *stk = calloc(2097152, 1);\n"
+                    "    _sp_set((long)stk);\n"
+                    "    long *vt = *(long **)state;\n"
+                    "    long args[2] = { (long)state, 0 };\n"
+                    "    long ret[2] = { 0, 0 };\n"
+                    "    _c2lpp_xcall_all(vt[2], 8659470215325897079LL, (long)args, (long)ret);\n"
+                    "    vt = *(long **)state;\n"
+                    "    _c2lpp_xcall_all(vt[1], 8659470215325897079LL, (long)args, (long)ret);\n"
+                    "    _sp_set(0);\n"
+                    "    free(stk);\n"
+                    "    return (void *)0;\n"
+                    "}\n"
+                    f"void __wrap_{std_thread_sym}(pthread_t *tid, void **state_ptr, void (*depend)(void)) {{\n"
+                    "    (void)depend;\n"
+                    "    void *st = *state_ptr;\n"
+                    "    *state_ptr = (void *)0;\n"
+                    "    pthread_create(tid, (void *)0, _c2lpp_std_thread_run, st);\n"
+                    "}\n"
+                )
             for accessor in native_globals:
+                if accessor in ("_c2lpp_cpuid", std_thread_sym):
+                    continue
                 symbol = accessor[len("__c2lpp_ga_"):]
-                bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
+                if symbol == "_ZSt7nothrow":
+                    bridge += f"extern const char {symbol}[];\n"
+                    bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
+                else:
+                    bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
+            for wsym in weak_externs:
+                bridge += f"__attribute__((weak)) void {wsym}(void) {{}}\n"
             bridge_obj = tmpdir / "native_globals.o"
             run_cmd(
                 ["clang", "-x", "c", "-fPIC", "-c", "-", "-o", str(bridge_obj)],
@@ -451,7 +540,7 @@ def main():
                 extra_objs.append(str(ent_obj))
 
         out_bin = parsed["out_file"] or "a.out"
-        link_cmd = [raw_compiler, "-o", out_bin]
+        link_cmd = [raw_compiler, "-o", out_bin] + extra_link_flags
         if extra_objs:
             link_cmd += ["-Wl,--start-group"] + all_inputs + extra_objs + ["-Wl,--end-group"] + parsed["link_flags"]
         else:

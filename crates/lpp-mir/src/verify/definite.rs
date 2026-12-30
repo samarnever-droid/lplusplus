@@ -13,7 +13,7 @@ pub struct DefiniteInitializationLimits {
 impl Default for DefiniteInitializationLimits {
     fn default() -> Self {
         Self {
-            max_state_words: 512_000_000,
+            max_state_words: 1_024_000_000,
             max_iterations: 8_000_000,
         }
     }
@@ -51,24 +51,6 @@ fn analyze_function(
 ) {
     let locals = program.function_locals(function);
     let blocks = program.function_blocks(function);
-    let word_count = locals.len().div_ceil(64);
-    let required_words = word_count
-        .checked_mul(blocks.len())
-        .and_then(|words| words.checked_mul(2));
-    if required_words.is_none_or(|required| required > limits.max_state_words) {
-        errors.push(MirVerificationError {
-            function: Some(function_id),
-            block: None,
-            instruction: None,
-            origin: function.origin,
-            kind: MirVerificationErrorKind::DefiniteInitializationLimit {
-                resource: DefiniteInitializationResource::StateWords,
-                required: required_words.unwrap_or(usize::MAX),
-                limit: limits.max_state_words,
-            },
-        });
-        return;
-    }
 
     for (position, local) in locals.iter().enumerate() {
         local_positions[local.index()] = position;
@@ -86,6 +68,27 @@ fn analyze_function(
             Terminator::Return(_) | Terminator::Unreachable
         )
     {
+        let word_count = locals.len().div_ceil(64);
+        let required_words = word_count
+            .checked_mul(blocks.len())
+            .and_then(|words| words.checked_mul(2));
+        if required_words.is_none_or(|required| required > limits.max_state_words) {
+            errors.push(MirVerificationError {
+                function: Some(function_id),
+                block: None,
+                instruction: None,
+                origin: function.origin,
+                kind: MirVerificationErrorKind::DefiniteInitializationLimit {
+                    resource: DefiniteInitializationResource::StateWords,
+                    required: required_words.unwrap_or(usize::MAX),
+                    limit: limits.max_state_words,
+                },
+            });
+            for local in locals {
+                local_positions[local.index()] = usize::MAX;
+            }
+            return;
+        }
         check_block_reads(
             program,
             function_id,
@@ -128,12 +131,100 @@ fn analyze_function(
         }
     }
 
-    // Only outgoing states must survive a worklist visit. Keep the logical
-    // input/output budget above stable for callers that set explicit limits.
-    let mut outputs = vec![DenseBitSet::full(locals.len()); blocks.len()];
+    // Compute locals definitely initialized by the end of `entry` (parameters +
+    // entry-block assignments). Because `entry` dominates all reachable blocks,
+    // these locals are always initialized on entry to every non-entry block.
+    let mut entry_out = entry_state.clone();
+    {
+        let entry_block = program.block(blocks[entry]).unwrap();
+        for &id in program.block_instructions(entry_block) {
+            if let InstructionKind::Assign { target, .. } = program.instruction(id).unwrap().kind {
+                entry_out.insert(local_positions[target.index()]);
+            }
+        }
+    }
+
+    // Identify locals that actually cross basic-block boundaries (referenced in
+    // more than one reachable block and not already initialized by `entry`).
+    // Block-local temporaries never flow across CFG edges and are checked
+    // directly within their single owning block, avoiding O(blocks * locals)
+    // bitset blowup on large generated functions.
+    const UNSEEN: usize = usize::MAX;
+    const MULTI_BLOCK: usize = usize::MAX - 1;
+    let mut owner_block = vec![UNSEEN; locals.len()];
+    for (position, block_id) in blocks.iter().enumerate() {
+        if !reachable[position] {
+            continue;
+        }
+        let block = program.block(*block_id).unwrap();
+        let mut mark = |local: MirLocalId| {
+            let lp = local_positions[local.index()];
+            if lp < locals.len() && !entry_out.contains(lp) {
+                let slot = &mut owner_block[lp];
+                if *slot == UNSEEN {
+                    *slot = position;
+                } else if *slot != position {
+                    *slot = MULTI_BLOCK;
+                }
+            }
+        };
+        for &id in program.block_instructions(block) {
+            let inst = program.instruction(id).unwrap();
+            for op in instruction_operands(program, inst.kind) {
+                if let Operand::Copy(local) = op {
+                    mark(local);
+                }
+            }
+            if let InstructionKind::Assign { target, .. } = inst.kind {
+                mark(target);
+            }
+        }
+        for op in terminator_operands(block.terminator) {
+            if let Operand::Copy(local) = op {
+                mark(local);
+            }
+        }
+    }
+
+    let mut full_to_tracked = vec![usize::MAX; locals.len()];
+    let mut tracked_to_full = Vec::new();
+    for (lp, &owner) in owner_block.iter().enumerate() {
+        if owner == MULTI_BLOCK {
+            full_to_tracked[lp] = tracked_to_full.len();
+            tracked_to_full.push(lp);
+        }
+    }
+    let tracked_count = tracked_to_full.len();
+    let word_count = tracked_count.max(1).div_ceil(64);
+    let required_words = word_count
+        .checked_mul(blocks.len())
+        .and_then(|words| words.checked_mul(2));
+    if required_words.is_none_or(|required| required > limits.max_state_words) {
+        errors.push(MirVerificationError {
+            function: Some(function_id),
+            block: None,
+            instruction: None,
+            origin: function.origin,
+            kind: MirVerificationErrorKind::DefiniteInitializationLimit {
+                resource: DefiniteInitializationResource::StateWords,
+                required: required_words.unwrap_or(usize::MAX),
+                limit: limits.max_state_words,
+            },
+        });
+        for local in locals {
+            local_positions[local.index()] = usize::MAX;
+        }
+        for block in blocks {
+            block_positions[block.index()] = usize::MAX;
+        }
+        return;
+    }
+
+    let tracked_entry_state = DenseBitSet::empty(tracked_count);
+    let mut outputs = vec![DenseBitSet::full(tracked_count); blocks.len()];
     let read_input = |position: usize, outputs: &[DenseBitSet], state: &mut DenseBitSet| {
         if position == entry {
-            state.copy_from(&entry_state);
+            state.copy_from(&tracked_entry_state);
             return;
         }
         let mut preds = predecessors[position]
@@ -149,7 +240,7 @@ fn analyze_function(
         }
     };
 
-    // Worklist-based fixpoint over reachable blocks (O(E * words) instead of O(B^2 * words)).
+    // Worklist-based fixpoint over reachable blocks (O(E * tracked_words)).
     let mut worklist = VecDeque::with_capacity(blocks.len());
     let mut in_worklist = vec![false; blocks.len()];
     let mut reachable_count = 0usize;
@@ -162,7 +253,7 @@ fn analyze_function(
     }
     let max_pops = limits.max_iterations.saturating_mul(reachable_count.max(1));
     let mut pops = 0usize;
-    let mut initialized = DenseBitSet::empty(locals.len());
+    let mut initialized_tracked = DenseBitSet::empty(tracked_count);
 
     while let Some(position) = worklist.pop_front() {
         if pops >= max_pops {
@@ -188,17 +279,19 @@ fn analyze_function(
         pops += 1;
         in_worklist[position] = false;
 
-        read_input(position, &outputs, &mut initialized);
-        // Assignments are usually sparse. Apply them in place instead of
-        // materializing another locals-wide bitset for every block.
+        read_input(position, &outputs, &mut initialized_tracked);
         let block = program.block(blocks[position]).unwrap();
         for &id in program.block_instructions(block) {
             if let InstructionKind::Assign { target, .. } = program.instruction(id).unwrap().kind {
-                initialized.insert(local_positions[target.index()]);
+                let lp = local_positions[target.index()];
+                let tp = full_to_tracked[lp];
+                if tp != usize::MAX {
+                    initialized_tracked.insert(tp);
+                }
             }
         }
-        if outputs[position] != initialized {
-            std::mem::swap(&mut outputs[position], &mut initialized);
+        if outputs[position] != initialized_tracked {
+            std::mem::swap(&mut outputs[position], &mut initialized_tracked);
             for &succ in &successors[position] {
                 if reachable[succ] && !in_worklist[succ] {
                     in_worklist[succ] = true;
@@ -208,16 +301,27 @@ fn analyze_function(
         }
     }
 
+    let mut initialized_full = DenseBitSet::empty(locals.len());
     for (position, block_id) in blocks.iter().enumerate() {
         if !reachable[position] {
             continue;
         }
-        read_input(position, &outputs, &mut initialized);
+        if position == entry {
+            initialized_full.copy_from(&entry_state);
+        } else {
+            initialized_full.copy_from(&entry_out);
+            read_input(position, &outputs, &mut initialized_tracked);
+            for (tp, &lp) in tracked_to_full.iter().enumerate() {
+                if initialized_tracked.contains(tp) {
+                    initialized_full.insert(lp);
+                }
+            }
+        }
         check_block_reads(
             program,
             function_id,
             *block_id,
-            &mut initialized,
+            &mut initialized_full,
             local_positions,
             errors,
         );

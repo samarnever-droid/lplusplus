@@ -3895,6 +3895,10 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                     after_call := ll_strip_attrs(str_substr(rhs, cpos + 5, str_len(rhs) - cpos - 5))
                     if str_starts_with(after_call, "double ") || str_starts_with(after_call, "float ") || str_starts_with(after_call, "x86_fp80 "):
                         map_put(var_is_float, lhs, 1)
+                    elif str_contains(after_call, "asm ") && str_contains(after_call, "cpuid"):
+                        map_put(var_is_pair, lhs, 1)
+                        map_put(aggregate_arity, lhs, 4)
+                        map_put(cross_bb, lhs, 1)
                     elif str_starts_with(after_call, "{") || str_starts_with(after_call, "i128 "):
                         map_put(var_is_pair, lhs, 1)
                         map_put(cross_bb, lhs, 1)
@@ -4319,6 +4323,38 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
     if cpos < 0:
         return
     after_call := str_trim(str_substr(stmt, cpos + 5, str_len(stmt) - cpos - 5))
+    # Hardware CPUID inline assembly support (e.g. Godot x86_64 SSE4.2 / CPU feature detection)
+    if str_contains(after_call, "asm ") && str_contains(after_call, "cpuid"):
+        mut last_lp := -1
+        mut ci := 0
+        while ci < str_len(after_call):
+            if str_substr(after_call, ci, 1) == "(":
+                last_lp = ci
+            ci = ci + 1
+        mut leaf_e := "0"
+        mut subleaf_e := "0"
+        if last_lp >= 0:
+            last_rp := ll_find_matching(after_call, last_lp, "(", ")")
+            if last_rp > last_lp:
+                astr := str_trim(str_substr(after_call, last_lp + 1, last_rp - last_lp - 1))
+                if str_len(astr) > 0:
+                    ap := ll_split_top_level(astr)
+                    if len(ap) >= 1:
+                        tv0 := ll_split_type_and_val(ll_strip_attrs(ap[0]))
+                        leaf_e = ll_resolve_operand(m, tv0[0], tv0[1])
+                    if len(ap) >= 2:
+                        tv1 := ll_split_type_and_val(ll_strip_attrs(ap[1]))
+                        subleaf_e = ll_resolve_operand(m, tv1[0], tv1[1])
+        if str_len(lhs) > 0:
+            cbuf := str_concat("_cpuid_", lhs)
+            list_push(out, str_concat(ind, str_concat(cbuf, " := calloc(16, 1)\n")))
+            list_push(out, str_concat(ind, str_concat("_c2lpp_cpuid(", str_concat(leaf_e, str_concat(", ", str_concat(subleaf_e, str_concat(", ", str_concat(cbuf, ")\n"))))))))
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _ld32(", str_concat(cbuf, ")\n")))))
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat("_1 = _ld32(", str_concat(cbuf, " + 4)\n")))))
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat("_2 = _ld32(", str_concat(cbuf, " + 8)\n")))))
+            list_push(out, str_concat(ind, str_concat(lhs, str_concat("_3 = _ld32(", str_concat(cbuf, " + 12)\n")))))
+            list_push(out, str_concat(ind, str_concat("free(", str_concat(cbuf, ")\n"))))
+        return
     # Find the callee (@name or %var) right before the argument '('
     # Note: variadic calls have function type like `i32 (ptr, ptr, ...) @foo(args...)`
     # Find the last '(' that matches the call args (scan for `@` or `%` followed by `(`)
@@ -5315,11 +5351,11 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                         if is_thread_start:
                             raw_c = shim_u_pfx + "thread_start"
                         elif sym == "@pthread_create":
-                            raw_c = "_c2lpp_pthread_create"
+                            raw_c = str_concat(shim_u_pfx, "pthread_create")
                         elif sym == "@pthread_once":
-                            raw_c = "_c2lpp_pthread_once"
+                            raw_c = str_concat(shim_u_pfx, "pthread_once")
                         elif sym == "@qsort":
-                            raw_c = "_c2lpp_qsort"
+                            raw_c = str_concat(shim_u_pfx, "qsort")
                         elif sym == "@sigaction":
                             raw_c = "_c2lpp_sigaction"
                         elif sym == "@__sysv_signal":
@@ -5790,6 +5826,8 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                                 want_n = 10
                         while len(call_pargs) < want_n:
                             list_push(call_pargs, "0")
+                    elif map_has(m.func_varargs, fsym) && map_get(m.func_varargs, fsym) == 1:
+                        list_push(call_pargs, "0")
                     disp_id := m.func_dispatch_ids[fid]
                     if first_case:
                         fputs(str_concat("    if _fp == ", str_concat(int_to_str(disp_id), ":\n")), fp)
@@ -5961,7 +5999,6 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     if str_len(unit_id) > 0:
         shim_ind_pfx = str_concat("_call_ind_", str_concat(unit_id, "_"))
         shim_fn_pfx = str_concat("_c2lpp_", str_concat(unit_id, "_"))
-
     if !freestanding && map_has(m.func_ids, LL_THREAD_START):
         # libstdc++ stores translated IDs in the state vtable, not native addresses.
         fputs("def " + shim_fn_pfx + "thread_run(state: Int) -> Int:\n", fp)
@@ -5974,7 +6011,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("        if pthread_create(tid, 0, ptr_read[Int](cap as Ptr[Int]), state) != 0:\n            exit(1)\n\n", fp)
 
     if m.uses_pthreads:
-        fputs("def _c2lpp_pthread_trampoline(wrap: Int) -> Int:\n", fp)
+        fputs(str_concat("def ", str_concat(shim_fn_pfx, "pthread_trampoline(wrap: Int) -> Int:\n")), fp)
         fputs("    fn_fid := _ld64(wrap)\n", fp)
         fputs("    arg := _ld64(wrap + 8)\n", fp)
         fputs("    free(wrap)\n", fp)
@@ -5984,18 +6021,18 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("    _sp_set(0)\n", fp)
         fputs("    free(stk)\n", fp)
         fputs("    return res\n\n", fp)
-        fputs("def _c2lpp_pthread_create(tid_ptr: Int, attr: Int, fn_fid: Int, arg: Int) -> Int:\n", fp)
+        fputs(str_concat("def ", str_concat(shim_fn_pfx, "pthread_create(tid_ptr: Int, attr: Int, fn_fid: Int, arg: Int) -> Int:\n")), fp)
         fputs("    wrap := calloc(16, 1)\n", fp)
         fputs("    _st64(wrap, fn_fid)\n", fp)
         fputs("    _st64(wrap + 8, arg)\n", fp)
         fputs("    mut fn_addr := 0\n", fp)
         fputs("    unsafe:\n", fp)
-        fputs("        cap := _c2lpp_pthread_trampoline\n", fp)
+        fputs(str_concat("        cap := ", str_concat(shim_fn_pfx, "pthread_trampoline\n")), fp)
         fputs("        fn_addr = ptr_read[Int](cap as Ptr[Int])\n", fp)
         fputs("    return pthread_create(tid_ptr, attr, fn_addr, wrap)\n\n", fp)
 
     if m.uses_pthread_once:
-        fputs("def _c2lpp_pthread_once(once_ptr: Int, fn_fid: Int) -> Int:\n", fp)
+        fputs(str_concat("def ", str_concat(shim_fn_pfx, "pthread_once(once_ptr: Int, fn_fid: Int) -> Int:\n")), fp)
         fputs("    while true:\n", fp)
         fputs("        _atomic_lock()\n", fp)
         fputs("        st := _ld32(once_ptr)\n", fp)
@@ -6014,7 +6051,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("    return 0\n\n", fp)
 
     if m.uses_qsort:
-        fputs("def _c2lpp_qsort_rec(base: Int, lo: Int, hi: Int, sz: Int, cmp_fid: Int, tmp: Int):\n", fp)
+        fputs(str_concat("def ", str_concat(shim_fn_pfx, "qsort_rec(base: Int, lo: Int, hi: Int, sz: Int, cmp_fid: Int, tmp: Int):\n")), fp)
         fputs("    if lo >= hi:\n", fp)
         fputs("        return\n", fp)
         fputs("    if hi - lo <= 16:\n", fp)
@@ -6050,14 +6087,14 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("            i = i + 1\n", fp)
         fputs("            j = j - 1\n", fp)
         fputs("    if lo < j:\n", fp)
-        fputs("        _c2lpp_qsort_rec(base, lo, j, sz, cmp_fid, tmp)\n", fp)
+        fputs(str_concat("        ", str_concat(shim_fn_pfx, "qsort_rec(base, lo, j, sz, cmp_fid, tmp)\n")), fp)
         fputs("    if i < hi:\n", fp)
-        fputs("        _c2lpp_qsort_rec(base, i, hi, sz, cmp_fid, tmp)\n\n", fp)
-        fputs("def _c2lpp_qsort(base: Int, nmemb: Int, sz: Int, cmp_fid: Int):\n", fp)
+        fputs(str_concat("        ", str_concat(shim_fn_pfx, "qsort_rec(base, i, hi, sz, cmp_fid, tmp)\n\n")), fp)
+        fputs(str_concat("def ", str_concat(shim_fn_pfx, "qsort(base: Int, nmemb: Int, sz: Int, cmp_fid: Int):\n")), fp)
         fputs("    if nmemb <= 1 || sz <= 0:\n", fp)
         fputs("        return\n", fp)
         fputs("    tmp := calloc(sz, 1)\n", fp)
-        fputs("    _c2lpp_qsort_rec(base, 0, nmemb - 1, sz, cmp_fid, tmp)\n", fp)
+        fputs(str_concat("    ", str_concat(shim_fn_pfx, "qsort_rec(base, 0, nmemb - 1, sz, cmp_fid, tmp)\n")), fp)
         fputs("    free(tmp)\n\n", fp)
 
     # Auto-emit L++ entry point if C code defined @main (only in standalone mode; multi-file driver emits main())
