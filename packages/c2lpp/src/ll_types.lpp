@@ -745,6 +745,15 @@ def ll_emit_wglob_registry(fp: RawPtr):
     fputs("    _atomic_unlock()\n", fp)
     fputs("    return 0\n\n", fp)
 
+def ll_host_streams() -> List[Str]:
+    return ["stdin", "stdout", "stderr", "_ZSt3cin", "_ZSt4cout", "_ZSt4cerr", "_ZSt4clog"]
+
+def ll_is_host_stream(sym: Str) -> Bool:
+    for name in ll_host_streams():
+        if sym == "@" + name:
+            return true
+    return false
+
 def ll_emit_cpp_abi_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool, defined_syms: Map[Str, Int]):
     mut alloc_fn := "malloc"
     mut free_fn := "free"
@@ -783,35 +792,15 @@ def ll_emit_cpp_abi_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool, d
         fputs("def __cxa_atexit(fn_ptr: Int, arg: Int, dso: Int) -> Int:\n", fp)
         fputs("    return 0\n\n", fp)
     if !map_has(defined_syms, "@__dso_handle"):
-        fputs("def __c2lpp_ga___dso_handle() -> Int:\n", fp)
-        fputs("    return 0\n\n", fp)
-    if !map_has(defined_syms, "@stdin"):
-        fputs("def __c2lpp_ga_stdin() -> Int:\n", fp)
-        fputs("    unsafe:\n", fp)
-        fputs("        b := static_zero_buf(9017, 24)\n", fp)
-        fputs("        if _ld64(b) == 0:\n", fp)
-        fputs("            mr := static_zero_buf(9018, 4)\n", fp)
-        fputs("            _st8(mr, 114)\n", fp)
-        fputs("            _st64(b, fdopen(0, mr))\n", fp)
-        fputs("        return b\n\n", fp)
-    if !map_has(defined_syms, "@stdout"):
-        fputs("def __c2lpp_ga_stdout() -> Int:\n", fp)
-        fputs("    unsafe:\n", fp)
-        fputs("        b := static_zero_buf(9017, 24)\n", fp)
-        fputs("        if _ld64(b + 8) == 0:\n", fp)
-        fputs("            mw := static_zero_buf(9019, 4)\n", fp)
-        fputs("            _st8(mw, 119)\n", fp)
-        fputs("            _st64(b + 8, fdopen(1, mw))\n", fp)
-        fputs("        return b + 8\n\n", fp)
-    if !map_has(defined_syms, "@stderr"):
-        fputs("def __c2lpp_ga_stderr() -> Int:\n", fp)
-        fputs("    unsafe:\n", fp)
-        fputs("        b := static_zero_buf(9017, 24)\n", fp)
-        fputs("        if _ld64(b + 16) == 0:\n", fp)
-        fputs("            mw := static_zero_buf(9019, 4)\n", fp)
-        fputs("            _st8(mw, 119)\n", fp)
-        fputs("            _st64(b + 16, fdopen(2, mw))\n", fp)
-        fputs("        return b + 16\n\n", fp)
+        # A single stable, self-referencing identity for this translated image.
+        fputs("def __c2lpp_ga___dso_handle() -> Int:\n    unsafe:\n        return static_zero_buf(9020, 8)\n\n", fp)
+    # Resolve the actual data symbols so C and C++ share buffering and state.
+    if !freestanding:
+        fputs("extern \"C\":\n    def dlsym(handle: Int, name: Str) -> Int\n\n", fp)
+        for stream in ll_host_streams():
+            if !map_has(defined_syms, "@" + stream):
+                fputs("def __c2lpp_ga_" + stream + "() -> Int:\n", fp)
+                fputs("    return dlsym(0, \"" + stream + "\")\n\n", fp)
     if !map_has(defined_syms, "@_ZTVN10__cxxabiv117__class_type_infoE"):
         fputs("def __c2lpp_ga__ZTVN10__cxxabiv117__class_type_infoE() -> Int:\n", fp)
         fputs("    unsafe:\n", fp)
@@ -1775,6 +1764,8 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
     if safety_mode && freestanding:
         fputs("    if (_gbase() as U64) < (4096 as U64):\n        _safe_halt()\n", fp)
     fputs("    _st64(cb, 1)\n", fp)
+    if !freestanding && !map_has(defined_syms, "@__dso_handle"):
+        fputs("    dso := __c2lpp_ga___dso_handle()\n    _st64(dso, dso)\n", fp)
     if uses_pthreads && !freestanding:
         fputs("    _st64(cb + 24, lpp_atomic_new(0))\n", fp)
         fputs("    _st64(cb + 32, lpp_atomic_new(0))\n", fp)
@@ -2391,16 +2382,25 @@ def ll_emit_shared_runtime_file(out_path: Str, safety_mode: Bool, uses_pthreads:
         fputs("extern \"C\":\n", fp)
         mut ui := 0
         while ui < len(unit_names):
+            if !freestanding:
+                fputs("    def _c2lpp_ctors_" + unit_names[ui] + "(priority: Int) -> Int\n", fp)
             fputs(str_concat("    def c2lpp_init_", str_concat(unit_names[ui], "()\n")), fp)
             fputs(str_concat("    def _c2lpp_xcall_", str_concat(unit_names[ui], "(fid: Int, sig_h: Int, args_ptr: Int, ret_ptr: Int) -> Int\n")), fp)
             ui = ui + 1
         fputs("\n", fp)
         fputs("def c2lpp_init_all_units():\n", fp)
         fputs("    _c2lpp_alloc_runtime()\n", fp)
+        if !freestanding:
+            fputs("    unsafe:\n        done := static_zero_buf(9021, 8)\n        if _ld64(done) != 0:\n            return\n        _st64(done, 1)\n", fp)
         ui = 0
         while ui < len(unit_names):
             fputs(str_concat("    c2lpp_init_", str_concat(unit_names[ui], "()\n")), fp)
             ui = ui + 1
+        if !freestanding:
+            fputs("    mut priority := -1\n    while priority < 4294967296:\n        mut next_priority := 4294967296\n", fp)
+            for unit in unit_names:
+                fputs("        next_priority = min(next_priority, _c2lpp_ctors_" + unit + "(priority))\n", fp)
+            fputs("        priority = next_priority\n", fp)
         fputs("\n", fp)
         fputs("def _c2lpp_xcall_unit(u: Int, fid: Int, sig_h: Int, args_ptr: Int, ret_ptr: Int) -> Int:\n", fp)
         ll_emit_xcall_unit_tree(fp, unit_names, 0, len(unit_names), "    ")

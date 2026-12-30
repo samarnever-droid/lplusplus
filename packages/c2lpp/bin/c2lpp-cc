@@ -281,7 +281,8 @@ def compile_source_to_obj(
                 f.write("\n; c2lpp pure-rodata global accessors\n")
                 for sym, ga in exported_globals:
                     f.write(f"define dso_local ptr @{ga}() {{\n  ret ptr {sym}\n}}\n")
-            run_cmd([compiler, "-x", "ir", "-c", "-O2", "-fno-pic", str(ll_path), "-o", obj])
+            # Accessors take exported addresses, including in PIEs and shared libraries.
+            run_cmd([compiler, "-x", "ir", "-c", "-O2", "-fPIC", str(ll_path), "-o", obj])
             return
 
     safety_flag = "--safety=true" if safety == "1" else "--safety=false"
@@ -313,9 +314,22 @@ def compile_source_to_obj(
             if res.returncode != 0:
                 sys.exit(res.returncode)
 
+    # L++ emits strong exports. Restore LLVM weak_odr linkage on the object
+    # so explicit instantiations coalesce and extern-template callers resolve.
+    weak_odr = []
+    with lpp_path.open(encoding="utf-8") as translated:
+        for line in translated:
+            if not line.startswith("# c2lpp-weak-odr "):
+                break
+            weak_odr.append(line.split()[-1])
+    if weak_odr:
+        symbols = tmpdir / f"{uid}.weak"
+        symbols.write_text("\n".join(sorted(weak_odr)) + "\n")
+        run_cmd([shutil.which("llvm-objcopy") or "objcopy", f"--weaken-symbols={symbols}", obj])
+
 
 def scan_c2lpp_symbols(obj_and_archives: list[str]):
-    units = set()
+    units = {}  # Preserve link order for constructors with equal priority.
     has_c_main = False
     # Only bridge known platform data, never guess at unresolved program symbols.
     native = {"__c2lpp_ga_in6addr_any", "__c2lpp_ga_in6addr_loopback"}
@@ -347,8 +361,8 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
             elif sym.startswith("c2lpp_init_"):
                 uid = sym[len("c2lpp_init_"):]
                 if uid not in ("all_units", "globals"):
-                    units.add(uid)
-    return sorted(units), has_c_main, sorted(needed - defined)
+                    units[uid] = None
+    return list(units), has_c_main, sorted(needed - defined)
 
 
 def main():

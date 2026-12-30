@@ -9,6 +9,7 @@ import ll_types
 import stream_ast
 
 const LL_NEEDS_SCALARIZATION = 2
+const LL_THREAD_START = "@_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE"
 
 # Clang -O2 may introduce fixed vectors even into scalar C. Ignore packed
 # structs, vector-looking string data and comments. An unused intrinsic
@@ -118,6 +119,40 @@ def ll_parse_vec_ty(ty_in: Str) -> List[Str]:
 
 def ll_reduce_op_supported(op: Str) -> Bool:
     return op == "add" || op == "mul" || op == "and" || op == "or" || op == "xor" || op == "smin" || op == "smax" || op == "umin" || op == "umax"
+
+# LLVM's scalarizer leaves volatile loads intact. Keep one SSA snapshot
+# and let the integer bitcast path extract its lanes, even after later stores.
+def ll_lower_vector_memory(lines: List[Str]) -> List[Str]:
+    mut out := list_new()
+    for line in lines:
+        tr := str_trim(line)
+        load := str_find(tr, " = load volatile <")
+        is_data := str_starts_with(tr, "@") && (str_contains(tr, " global <") || str_contains(tr, " constant <"))
+        if load > 0 || is_data:
+            lp := str_find(tr, "<")
+            rp := str_find(tr, ">")
+            if rp > lp:
+                ty := str_substr(tr, lp, rp - lp + 1)
+                vt := ll_parse_vec_ty(ty)
+                if len(vt) == 2 && (vt[1] == "i8" || vt[1] == "i16" || vt[1] == "i32" || vt[1] == "i64"):
+                    width := str_to_int(vt[0]) * str_to_int(str_substr(vt[1], 1, str_len(vt[1]) - 1))
+                    if is_data:
+                        prefix := str_substr(tr, 0, lp) + "[" + vt[0] + " x " + vt[1] + "]"
+                        mut tail := str_substr(tr, rp + 1, str_len(tr) - rp - 1)
+                        if str_starts_with(tail, " <"):
+                            end := ll_find_matching(tail, 1, "<", ">")
+                            if end > 1:
+                                tail = " [" + str_substr(tail, 2, end - 2) + "]" + str_substr(tail, end + 1, str_len(tail) - end - 1)
+                        list_push(out, prefix + tail)
+                        continue
+                    if width == 32 || width == 64 || width == 128:
+                        lhs := str_substr(tr, 0, load)
+                        bits := "i" + int_to_str(width)
+                        list_push(out, "  " + lhs + ".bits = load volatile " + bits + str_substr(tr, rp + 1, str_len(tr) - rp - 1))
+                        list_push(out, "  " + lhs + " = bitcast " + bits + " " + lhs + ".bits to " + ty)
+                        continue
+        list_push(out, line)
+    return out
 
 # After `opt -passes=scalarizer -scalarize-load-store`, clang -O2 loops with
 # horizontal reductions still leave an insertelement chain feeding
@@ -587,7 +622,7 @@ def ll_expand_vector_reductions(in_path: Str, out_path: Str) -> Bool:
     lines := ll_read_all_lines(in_path)
     if len(lines) == 0:
         return false
-    rewritten := ll_expand_vector_reductions_lines(lines)
+    rewritten := ll_expand_vector_reductions_lines(ll_lower_vector_memory(lines))
     fp := fopen(out_path, "w")
     unsafe:
         if ptr_is_null(fp as Ptr[U8]):
@@ -942,6 +977,8 @@ struct LLModule:
     dbg_var_names: Map[Str, Int]
     dbg_var_list: List[Str]
     map_fn_json: List[Str]
+    tls_offsets: Map[Str, Int]
+    tls_size: Int
 
 def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     mut id_to_name := list_new()
@@ -958,7 +995,7 @@ def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     list_push(is_priv, 0)
     mut is_def := list_new()
     list_push(is_def, 0)
-    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new(), disp_ids, is_priv, is_def, map_new(), map_new(), list_new(), env_get("C2LPP_READABLE") == "1", env_get("C2LPP_EMIT_MAP"), map_new(), list_new(), list_new())
+    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new(), disp_ids, is_priv, is_def, map_new(), map_new(), list_new(), env_get("C2LPP_READABLE") == "1", env_get("C2LPP_EMIT_MAP"), map_new(), list_new(), list_new(), map_new(), 0)
 
 def ll_parse_di_local_var(m: LLModule, line: Str):
     if !str_starts_with(line, "!") || !str_contains(line, "!DILocalVariable("):
@@ -1030,7 +1067,9 @@ def ll_is_weak_linkage(rhs: Str) -> Bool:
     return str_starts_with(rhs, "linkonce_odr ") || str_starts_with(rhs, "weak_odr ") || str_starts_with(rhs, "linkonce ") || str_starts_with(rhs, "weak ") || str_starts_with(rhs, "common ") || str_contains(rhs, " linkonce_odr ") || str_contains(rhs, " weak_odr ") || str_contains(rhs, " linkonce ") || str_contains(rhs, " weak ") || str_contains(rhs, " common ")
 
 def ll_is_tu_local_linkage(line: Str) -> Bool:
-    return str_contains(line, " internal ") || str_contains(line, " private ") || str_contains(line, " linkonce_odr ") || str_contains(line, " weak_odr ") || str_contains(line, " linkonce ") || str_contains(line, " weak ") || str_contains(line, " available_externally ")
+    # Explicit weak_odr instantiations can have extern-template users.
+    # Keep their public name and let the object linker coalesce them.
+    return ll_is_strict_local_linkage(line) || str_contains(line, " linkonce_odr ") || str_contains(line, " linkonce ") || str_contains(line, " weak ") || str_contains(line, " available_externally ")
 
 def ll_parse_i128_pair(s_in: Str) -> List[Str]:
     mut s := str_trim(s_in)
@@ -1079,6 +1118,30 @@ def ll_parse_i128_pair(s_in: Str) -> List[Str]:
     list_push(out, ll_i64_str(lo as Int))
     list_push(out, ll_i64_str(hi as Int))
     return out
+
+def ll_field_name(base: Str, index: Int) -> Str:
+    if index == 0:
+        return base
+    return base + "_" + int_to_str(index)
+
+def ll_aggregate_arity(ty: Str) -> Int:
+    if str_starts_with(ty, "{") && str_ends_with(ty, "}"):
+        return len(ll_split_top_level(str_substr(ty, 1, str_len(ty) - 2)))
+    return 2
+
+# Floating aggregate fields travel as raw bits in integer temporaries.
+def ll_aggregate_field(m: LLModule, val: Str, index: Int) -> Str:
+    if str_starts_with(val, "%"):
+        return ll_field_name(ll_ssa_lookup(m, val), index)
+    if str_starts_with(val, "{") && str_ends_with(val, "}"):
+        fields := ll_split_top_level(str_substr(val, 1, str_len(val) - 2))
+        if index >= 0 && index < len(fields):
+            tv := ll_split_type_and_val(fields[index])
+            expr := ll_resolve_operand(m, tv[0], tv[1])
+            if ll_is_float_type(tv[0]):
+                return "_f64_to_i64(" + expr + ")"
+            return expr
+    return "0"
 
 def ll_resolve_pair_operand(m: LLModule, ty_in: Str, val_in: Str) -> List[Str]:
     ty := str_trim(ty_in)
@@ -1186,6 +1249,11 @@ def ll_sort_ctors(m: LLModule):
 def ll_global_accessor_name(sym: Str) -> Str:
     return str_concat("__c2lpp_ga_", ll_sanitize_name(str_substr(sym, 1, str_len(sym) - 1)))
 
+def ll_function_identifier(sym: Str) -> Str:
+    if str_starts_with(sym, "@\"") && str_ends_with(sym, "\""):
+        return ll_sanitize_name(str_substr(sym, 2, str_len(sym) - 3))
+    return ll_sanitize_name(str_substr(sym, 1, str_len(sym) - 1))
+
 def ll_get_func_lpp_name(m: LLModule, sym: Str) -> Str:
     if !map_has(m.func_ids, sym):
         return ""
@@ -1283,7 +1351,11 @@ def ll_eval_const_gep(m: LLModule, expr: Str) -> List[Str]:
         byte_off = str_to_int(sub[1])
     mut idx_i := 2
     while idx_i < len(parts):
-        iv := ll_split_type_and_val(parts[idx_i])
+        # LLVM 18 annotates the selected subobject in C++ vtable GEPs.
+        mut index := str_trim(parts[idx_i])
+        if str_starts_with(index, "inrange "):
+            index = str_trim(str_substr(index, 8, str_len(index) - 8))
+        iv := ll_split_type_and_val(index)
         idx_val := ll_parse_int_str(iv[1])
         if idx_i == 2:
             byte_off = byte_off + idx_val * ll_sizeof(m.tenv, cur_ty)
@@ -1508,6 +1580,8 @@ def ll_resolve_operand(m: LLModule, ty_in: Str, val_in: Str) -> Str:
         return ll_ssa_lookup(m, val)
     if str_starts_with(val, "@"):
         if map_has(m.global_offsets, val):
+            if map_has(m.tls_offsets, val):
+                return "(_tls_" + m.unit_id + "() + " + int_to_str(map_get(m.tls_offsets, val)) + ")"
             if map_has(m.weak_globals, val):
                 wgid := map_get(m.weak_global_ids, val)
                 return str_concat("_c2lpp_wglob_get(", str_concat(int_to_str(wgid), str_concat(", (_gb + ", str_concat(int_to_str(map_get(m.global_offsets, val)), "))"))))
@@ -1523,6 +1597,8 @@ def ll_resolve_operand(m: LLModule, ty_in: Str, val_in: Str) -> Str:
         bsym := gep[0]
         boff := str_to_int(gep[1])
         if map_has(m.global_offsets, bsym):
+            if map_has(m.tls_offsets, bsym):
+                return "(" + ll_resolve_operand(m, "ptr", bsym) + " + " + int_to_str(boff) + ")"
             if map_has(m.weak_globals, bsym):
                 wgid := map_get(m.weak_global_ids, bsym)
                 return str_concat("(_c2lpp_wglob_get(", str_concat(int_to_str(wgid), str_concat(", (_gb + ", str_concat(int_to_str(map_get(m.global_offsets, bsym)), str_concat(")) + ", str_concat(int_to_str(boff), ")"))))))
@@ -2425,7 +2501,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
         if str_starts_with(s, "ret "):
             ret_rest := str_trim(str_substr(s, 4, str_len(s) - 4))
             if frame_size > 0:
-                if m.uses_pthreads && !m.freestanding:
+                if (m.uses_pthreads || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
                     list_push(out, str_concat(ind, "_sp_free(_sp)\n"))
                 else:
                     list_push(out, str_concat(ind, "ptr_write[Int](_sp_slot, _sp_off)\n"))
@@ -2451,7 +2527,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
 
         if s == "unreachable":
             if frame_size > 0:
-                if m.uses_pthreads && !m.freestanding:
+                if (m.uses_pthreads || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
                     list_push(out, str_concat(ind, "_sp_free(_sp)\n"))
                 else:
                     list_push(out, str_concat(ind, "ptr_write[Int](_sp_slot, _sp_off)\n"))
@@ -3158,16 +3234,15 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     mut ve := ll_resolve_operand(m, val_tv[0], val_tv[1])
                     if ll_is_float_type(val_tv[0]):
                         ve = str_concat("_f64_to_i64(", str_concat(ve, ")"))
-                    idx_s := str_trim(iparts[2])
-                    agg_p := ll_resolve_pair_operand(m, agg_tv[0], agg_val)
-                    agg_e := agg_p[0]
-                    agg_e1 := agg_p[1]
-                    if idx_s == "0":
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(ve, "\n")))))
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat("_1 = ", str_concat(agg_e1, "\n")))))
-                    else:
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(agg_e, "\n")))))
-                        list_push(out, str_concat(ind, str_concat(lhs, str_concat("_1 = ", str_concat(ve, "\n")))))
+                    changed := str_to_int(str_trim(iparts[2]))
+                    arity := ll_aggregate_arity(agg_tv[0])
+                    mut field := 0
+                    while field < arity:
+                        mut value := ve
+                        if field != changed:
+                            value = ll_aggregate_field(m, agg_val, field)
+                        list_push(out, ind + ll_field_name(lhs, field) + " = " + value + "\n")
+                        field = field + 1
                 continue
 
             if str_starts_with(rhs, "extractvalue "):
@@ -3176,11 +3251,8 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                 if len(eparts) >= 2:
                     agg_tv := ll_split_type_and_val(eparts[0])
                     agg_ty := str_trim(agg_tv[0])
-                    agg_e := ll_ssa_lookup(m, str_trim(agg_tv[1]))
                     idx_s := str_trim(eparts[1])
-                    mut field_e := agg_e
-                    if idx_s == "1":
-                        field_e = str_concat(agg_e, "_1")
+                    field_e := ll_aggregate_field(m, str_trim(agg_tv[1]), str_to_int(idx_s))
                     # Check if extracted aggregate field is float/double
                     mut field_is_fp := false
                     if str_starts_with(agg_ty, "{") && str_ends_with(agg_ty, "}"):
@@ -3646,6 +3718,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     mut stack_derived := map_new()
     mut var_is_float := map_new()
     mut var_is_pair := map_new()
+    mut aggregate_arity := map_new()
     if str_len(params_raw) > 0:
         plist := ll_split_top_level(params_raw)
         mut pi := 0
@@ -3795,6 +3868,10 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                     if !str_starts_with(rhs, "atomicrmw "):
                         map_put(var_is_pair, lhs, 1)
                         map_put(cross_bb, lhs, 1)
+                        if str_starts_with(rhs, "insertvalue "):
+                            agg_parts := ll_split_top_level(str_trim(str_substr(rhs, 12, str_len(rhs) - 12)))
+                            agg_type := ll_split_type_and_val(agg_parts[0])
+                            map_put(aggregate_arity, lhs, ll_aggregate_arity(agg_type[0]))
                 elif (str_starts_with(rhs, "phi ") && (str_starts_with(str_trim(str_substr(rhs, 4, str_len(rhs) - 4)), "{") || str_starts_with(str_trim(str_substr(rhs, 4, str_len(rhs) - 4)), "i128 "))) || (str_starts_with(rhs, "freeze ") && (str_starts_with(str_trim(str_substr(rhs, 7, str_len(rhs) - 7)), "{") || str_starts_with(str_trim(str_substr(rhs, 7, str_len(rhs) - 7)), "i128 "))) || (str_starts_with(rhs, "select ") && (str_contains(rhs, ", {") || str_contains(rhs, ", i128 "))) || str_starts_with(rhs, "load i128,") || str_starts_with(rhs, "load atomic i128,") || str_starts_with(rhs, "load volatile i128,") || str_contains(rhs, " to i128") || ((str_starts_with(rhs, "add ") || str_starts_with(rhs, "sub ") || str_starts_with(rhs, "mul ") || str_starts_with(rhs, "udiv ") || str_starts_with(rhs, "sdiv ") || str_starts_with(rhs, "urem ") || str_starts_with(rhs, "srem ") || str_starts_with(rhs, "shl ") || str_starts_with(rhs, "lshr ") || str_starts_with(rhs, "ashr ") || str_starts_with(rhs, "and ") || str_starts_with(rhs, "or ") || str_starts_with(rhs, "xor ")) && str_contains(rhs, " i128 ")):
                     map_put(var_is_pair, lhs, 1)
                     map_put(cross_bb, lhs, 1)
@@ -4047,7 +4124,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     # Allocate shadow stack frame if needed (inline .bss offset when single-threaded/freestanding)
     frame_size = ll_align_up(frame_size, 16)
     if frame_size > 0:
-        if m.uses_pthreads && !m.freestanding:
+        if (m.uses_pthreads || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
             fputs(str_concat("        _sp := _sp_alloc(", str_concat(int_to_str(frame_size), ")\n")), fp)
         else:
             if m.freestanding:
@@ -4073,6 +4150,11 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
             fputs(str_concat("        mut ", str_concat(vn, ": Int = 0\n")), fp)
             if map_has(var_is_pair, vn):
                 fputs(str_concat("        mut ", str_concat(vn, "_1: Int = 0\n")), fp)
+            if map_has(aggregate_arity, vn):
+                mut field := 2
+                while field < map_get(aggregate_arity, vn):
+                    fputs("        mut " + ll_field_name(vn, field) + ": Int = 0\n", fp)
+                    field = field + 1
         vi = vi + 1
     cfg_started := time_ns()
     # CFG predecessor + dominator analysis for dominated check propagation
@@ -4849,7 +4931,18 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
     while ai < len(arg_tys):
         list_push(sig_chars, ll_type_sig_ch(arg_tys[ai]))
         ai = ai + 1
-    sig := str_concat(ll_ret_sig_ch(ret_ty), str_concat("_", str_join(sig_chars, "")))
+    mut sig := ll_ret_sig_ch(ret_ty) + "_" + str_join(sig_chars, "")
+    if rlp > 0 && str_contains(ret_part, "..."):
+        params := ll_split_top_level(str_substr(ret_part, rlp + 1, str_len(ret_part) - rlp - 2))
+        mut fixed := 0
+        for param in params:
+            if str_trim(param) != "...":
+                fixed = fixed + 1
+                if str_trim(param) == "i128":
+                    fixed = fixed + 1
+        cut := str_find(sig, "_") + 1 + fixed
+        if cut <= str_len(sig):
+            sig = str_substr(sig, 0, cut) + "V" + str_substr(sig, cut, str_len(sig) - cut)
     ll_register_ind_sig(m, sig)
     mut call_args := list_new()
     list_push(call_args, fp_var)
@@ -4960,6 +5053,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     # Pass 1: Collect struct types, globals, aliases, defined functions, and external declares
     mut cur_def_fn := ""
     mut def_fn_list := list_new()
+    mut weak_exports := list_new()
     mut def_fn_defined := map_new()
     mut may_free := map_new()
     mut cg_src := list_new()
@@ -4971,7 +5065,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     mut i := 0
     while i < n_lines:
         ln := lines[i]
-        if ll_vector_type(ln):
+        if ll_vector_type(ln) && !(str_starts_with(ln, "declare ") && str_contains(ln, "@llvm.")):
             return LL_NEEDS_SCALARIZATION
         if str_len(cur_def_fn) > 0:
             if str_trim(ln) == "}":
@@ -5111,6 +5205,11 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 if alloc_sz < 1:
                     alloc_sz = 1
                 m.global_total = off + alloc_sz
+                # Preserve the global initializer as a template for each new thread.
+                if !freestanding && str_contains(rhs, "thread_local"):
+                    tls_off := ll_align_up(m.tls_size, g_align)
+                    map_put(m.tls_offsets, gname, tls_off)
+                    m.tls_size = tls_off + alloc_sz
                 map_put(m.global_offsets, gname, off)
                 map_put(m.global_sizes, gname, gsz)
                 list_push(m.global_names, gname)
@@ -5136,13 +5235,15 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 else:
                     list_push(m.func_is_tu_private, 0)
                 list_push(m.func_is_defined, 1)
-                mut lpp_n := ll_sanitize_name(str_substr(sym, 1, str_len(sym) - 1))
+                mut lpp_n := ll_function_identifier(sym)
                 if sym == "@main":
                     lpp_n = "c_main"
                 elif str_len(unit_id) > 0 && ll_is_tu_local_linkage(ln):
                     lpp_n = str_concat("_u_", str_concat(unit_id, str_concat("_", lpp_n)))
                 elif str_len(unit_id) > 0 && ll_is_cpp_abi_fn(sym):
                     lpp_n = str_concat("_u_", str_concat(unit_id, str_concat("_", lpp_n)))
+                if no_runtime && str_contains(ln, " weak_odr "):
+                    list_push(weak_exports, str_concat(lpp_n, ""))
                 list_push(m.func_lpp_names, lpp_n)
                 list_push(m.func_sigs, info[2])
                 list_push(m.func_ret_tys, info[1])
@@ -5172,6 +5273,11 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             info := ll_parse_func_header(ln)
             if len(info) >= 5:
                 sym := info[0]
+                is_thread_start := sym == LL_THREAD_START && !freestanding
+                if is_thread_start:
+                    m.uses_pthreads = true
+                    ll_register_ind_sig(m, "v_i")
+                    ll_register_ind_sig(m, "i_i")
                 if sym == "@pthread_create":
                     m.uses_pthreads = true
                     ll_register_ind_sig(m, "i_i")
@@ -5182,7 +5288,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     m.uses_qsort = true
                     ll_register_ind_sig(m, "i_ii")
                 is_prelude_alloc := safety_mode && (sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free")
-                is_prelude_fn := sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free" || sym == "@memcpy" || sym == "@memmove" || sym == "@memset" || sym == "@memcmp" || sym == "@exp" || sym == "@exp2" || sym == "@log" || sym == "@log10" || sym == "@rint" || sym == "@round" || sym == "@trunc" || sym == "@lrint" || sym == "@llrint" || sym == "@fabs" || sym == "@fdopen" || sym == "@vprintf" || sym == "@vfprintf" || sym == "@vsnprintf" || sym == "@vsprintf" || sym == "@__isoc99_vsscanf" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@__isoc99_sscanf" || sym == "@pthread_create" || sym == "@pthread_once" || sym == "@qsort" || sym == "@sigaction" || sym == "@__sysv_signal" || sym == "@exit" || sym == "@floor" || sym == "@ceil" || sym == "@pow" || sym == "@sqrt" || sym == "@abs" || sym == "@min" || sym == "@max" || sym == "@cos" || sym == "@sin" || sym == "@tan" || sym == "@fmod" || ll_is_cpp_abi_fn(sym) || ll_is_f32_libm_fn(sym)
+                is_prelude_fn := is_thread_start || sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free" || sym == "@memcpy" || sym == "@memmove" || sym == "@memset" || sym == "@memcmp" || sym == "@exp" || sym == "@exp2" || sym == "@log" || sym == "@log10" || sym == "@rint" || sym == "@round" || sym == "@trunc" || sym == "@lrint" || sym == "@llrint" || sym == "@fabs" || sym == "@fdopen" || sym == "@vprintf" || sym == "@vfprintf" || sym == "@vsnprintf" || sym == "@vsprintf" || sym == "@__isoc99_vsscanf" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@__isoc99_sscanf" || sym == "@pthread_create" || sym == "@pthread_once" || sym == "@qsort" || sym == "@sigaction" || sym == "@__sysv_signal" || sym == "@exit" || sym == "@floor" || sym == "@ceil" || sym == "@pow" || sym == "@sqrt" || sym == "@abs" || sym == "@min" || sym == "@max" || sym == "@cos" || sym == "@sin" || sym == "@tan" || sym == "@fmod" || ll_is_cpp_abi_fn(sym) || ll_is_f32_libm_fn(sym)
                 if !str_starts_with(sym, "@llvm."):
                     if !map_has(m.extern_defined, sym):
                         map_put(m.extern_defined, sym, 1)
@@ -5201,7 +5307,14 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                         list_push(m.func_is_tu_private, 0)
                         list_push(m.func_is_defined, 0)
                         mut raw_c := str_substr(sym, 1, str_len(sym) - 1)
-                        if sym == "@pthread_create":
+                        if str_starts_with(raw_c, "\""):
+                            raw_c = ll_function_identifier(sym)
+                        mut shim_u_pfx := "_c2lpp_"
+                        if str_len(unit_id) > 0:
+                            shim_u_pfx = str_concat("_c2lpp_", str_concat(unit_id, "_"))
+                        if is_thread_start:
+                            raw_c = shim_u_pfx + "thread_start"
+                        elif sym == "@pthread_create":
                             raw_c = "_c2lpp_pthread_create"
                         elif sym == "@pthread_once":
                             raw_c = "_c2lpp_pthread_once"
@@ -5307,11 +5420,15 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         if ptr_is_null(fp as Ptr[U8]):
             return 1
 
+    # c2lpp-cc restores weak binding after the L++ object writer.
+    for name in weak_exports:
+        fputs("# c2lpp-weak-odr " + name + "\n", fp)
+
     # Emit runtime prelude or shared-runtime imports for separate-compilation units
     if no_runtime:
-        ll_emit_unit_runtime_imports(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding, str_concat(unit_id, ""))
+        ll_emit_unit_runtime_imports(fp, m.global_total, safety_mode, m.uses_pthreads || m.tls_size > 0, freestanding, str_concat(unit_id, ""))
     else:
-        ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads, freestanding, def_fn_defined)
+        ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads || m.tls_size > 0, freestanding, def_fn_defined)
 
     # Also record float32 libm calls in declare lines so extern "C" emits wrappers
     mut fi_chk := 0
@@ -5344,12 +5461,14 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         mut egi := 0
         while egi < len(m.extern_global_list):
             eg_sym := m.extern_global_list[egi]
-            fputs(str_concat("    def ", str_concat(ll_global_accessor_name(eg_sym), "() -> Int\n")), fp)
+            is_rt_ga := !no_runtime && (eg_sym == "@__dso_handle" || ll_is_host_stream(eg_sym) || eg_sym == "@_ZTVN10__cxxabiv117__class_type_infoE" || eg_sym == "@_ZTVN10__cxxabiv120__si_class_type_infoE" || eg_sym == "@_ZTVN10__cxxabiv121__vmi_class_type_infoE")
+            if !is_rt_ga:
+                fputs(str_concat("    def ", str_concat(ll_global_accessor_name(eg_sym), "() -> Int\n")), fp)
             egi = egi + 1
         mut ei := 0
         while ei < len(m.extern_names):
             esym := m.extern_names[ei]
-            raw_c := str_substr(esym, 1, str_len(esym) - 1)
+            raw_c := ll_get_func_lpp_name(m, esym)
             sig := m.extern_sigs[ei]
             us := str_find(sig, "_")
             ret_ch := str_substr(sig, 0, us)
@@ -5397,7 +5516,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 acc_n := ll_global_accessor_name(xgn)
                 fputs(str_concat("@export_name(\"", str_concat(acc_n, "\")\n")), fp)
                 fputs(str_concat("def ", str_concat(acc_n, "() -> Int:\n")), fp)
-                fputs(str_concat("    return _gbase_", str_concat(unit_id, str_concat("() + ", str_concat(int_to_str(xgoff), "\n\n")))), fp)
+                if map_has(m.tls_offsets, xgn):
+                    fputs("    return " + ll_resolve_operand(m, "ptr", xgn) + "\n\n", fp)
+                else:
+                    fputs("    return _gbase_" + unit_id + "() + " + int_to_str(xgoff) + "\n\n", fp)
             xgi = xgi + 1
 
     # Emit chunked global initializers (strong locals/exports) + weak/linkonce_odr globals (initialized once globally)
@@ -5460,6 +5582,19 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
 
     ll_sort_ctors(m)
 
+    if m.tls_size > 0:
+        fputs("def _tls_free_" + unit_id + "(p: Int):\n    free(p)\n\n", fp)
+        fputs("def _tls_" + unit_id + "() -> Int:\n    g := " + gbase_fn + "\n", fp)
+        fputs("    key := _ld32(g + 8)\n    old := pthread_getspecific(key)\n    if old != 0:\n        return old\n", fp)
+        fputs("    p := calloc(1, " + int_to_str(m.tls_size) + ")\n", fp)
+        for name in m.global_names:
+            if map_has(m.tls_offsets, name):
+                dst := int_to_str(map_get(m.tls_offsets, name))
+                src := int_to_str(map_get(m.global_offsets, name))
+                size := int_to_str(map_get(m.global_sizes, name))
+                fputs("    memcpy(p + " + dst + ", g + " + src + ", " + size + ")\n", fp)
+        fputs("    if pthread_setspecific(key, p) != 0:\n        exit(1)\n    return p\n\n", fp)
+
     fputs(str_concat("def ", str_concat(init_fn, "():\n")), fp)
     if str_len(unit_id) > 0:
         fputs("    _c2lpp_alloc_runtime()\n", fp)
@@ -5472,6 +5607,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("        return\n", fp)
         fputs("    _c2lpp_alloc_runtime()\n", fp)
         fputs(str_concat("    g := ", str_concat(gbase_fn, "\n")), fp)
+    if m.tls_size > 0:
+        # The first 16 bytes of each unit are reserved for runtime metadata.
+        fputs("    unsafe:\n        dtor := _tls_free_" + unit_id + "\n", fp)
+        fputs("        if pthread_key_create(g + 8, ptr_read[Int](dtor as Ptr[Int])) != 0:\n            exit(1)\n", fp)
     mut wci := 0
     while wci < wg_chunk_id:
         fputs(str_concat("    ", str_concat(init_pfx, str_concat("wg_", str_concat(int_to_str(wci), "(g)\n")))), fp)
@@ -5490,12 +5629,25 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             fputs(str_concat("    _st64(g + ", str_concat(int_to_str(map_get(m.global_offsets, "@stdout")), ", fdopen(1, _std_m + 4))\n")), fp)
         if map_has(m.global_offsets, "@stderr"):
             fputs(str_concat("    _st64(g + ", str_concat(int_to_str(map_get(m.global_offsets, "@stderr")), ", fdopen(2, _std_m + 4))\n")), fp)
+    # Hosted units report their next priority after running the current batch.
+    # The shared runtime merges these sorted lists after all data is initialized.
+    shared_ctors := str_len(unit_id) > 0 && no_runtime && !freestanding
+    if shared_ctors:
+        fputs("\ndef _c2lpp_ctors_" + unit_id + "(priority: Int) -> Int:\n", fp)
     mut cti := 0
     while cti < len(m.ctor_fns):
         cfn := m.ctor_fns[cti]
         if map_has(m.func_ids, cfn):
-            fputs(str_concat("    ", str_concat(ll_get_func_lpp_name(m, cfn), "()\n")), fp)
+            mut indent := "    "
+            if shared_ctors:
+                priority := int_to_str(m.ctor_prios[cti])
+                fputs("    if priority < " + priority + ":\n        return " + priority + "\n", fp)
+                fputs("    if priority == " + priority + ":\n", fp)
+                indent = "        "
+            fputs(indent + ll_get_func_lpp_name(m, cfn) + "()\n", fp)
         cti = cti + 1
+    if shared_ctors:
+        fputs("    return 4294967296\n", fp)
     fputs("\n", fp)
 
     # Pass 2: Emit all defined functions
@@ -5562,7 +5714,11 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         sig := m.needed_ind_list[di]
         us := str_find(sig, "_")
         ret_ch := str_substr(sig, 0, us)
-        pchars := str_substr(sig, us + 1, str_len(sig) - us - 1)
+        va_pos := str_find(sig, "V")
+        pchars := str_replace(str_substr(sig, us + 1, str_len(sig) - us - 1), "V", "")
+        mut dispatch_sig := sig
+        if va_pos >= 0:
+            dispatch_sig = str_substr(sig, 0, va_pos + 1)
         mut pdecls := list_new()
         mut pargs := list_new()
         list_push(pdecls, "_fp: Int")
@@ -5594,8 +5750,11 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             if map_has(m.addr_taken, fsym):
                 fsig := m.func_sigs[fid]
                 is_ext_va := map_has(m.extern_varargs, fsym) && map_get(m.extern_varargs, fsym) == 1
+                user_va := map_has(m.func_varargs, fsym) || (is_ext_va && no_runtime && !ll_is_libc_varargs_fn(fsym))
                 mut matches := fsig == sig
-                if !matches && is_ext_va:
+                if user_va:
+                    matches = dispatch_sig == fsig + "V"
+                elif !matches && is_ext_va:
                     # Allow indirect calls to variadic externs (open64/fcntl64/mremap/printf/...) with fixed+extra args
                     fus := str_find(fsig, "_")
                     mut max_n := 6
@@ -5612,10 +5771,15 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     fname := m.func_lpp_names[fid]
                     mut call_pargs := list_new()
                     mut ci2 := 0
-                    while ci2 < len(pargs):
+                    mut fixed_count := len(pargs)
+                    if user_va:
+                        fixed_count = va_pos - us - 1
+                    while ci2 < fixed_count:
                         list_push(call_pargs, pargs[ci2])
                         ci2 = ci2 + 1
-                    if is_ext_va:
+                    if user_va:
+                        list_push(call_pargs, "_va_args")
+                    elif is_ext_va:
                         mut want_n := 6
                         if map_has(m.extern_max_args, fsym):
                             obs := map_get(m.extern_max_args, fsym)
@@ -5633,14 +5797,26 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     else:
                         fputs(str_concat("    elif _fp == ", str_concat(int_to_str(disp_id), ":\n")), fp)
                     call_e := str_concat(fname, str_concat("(", str_concat(str_join(call_pargs, ", "), ")")))
-                    if ret_ch == "v":
+                    if user_va:
+                        fputs("        _va_args := _sp_alloc(" + int_to_str((len(pargs) - fixed_count) * 8) + ")\n", fp)
+                        while ci2 < len(pargs):
+                            mut store := "_st64"
+                            if str_substr(pchars, ci2, 1) == "f":
+                                store = "_stf64"
+                            fputs("        " + store + "(_va_args + " + int_to_str((ci2 - fixed_count) * 8) + ", " + pargs[ci2] + ")\n", fp)
+                            ci2 = ci2 + 1
+                        if ret_ch == "v":
+                            fputs("        " + call_e + "\n        _sp_free(_va_args)\n        return\n", fp)
+                        else:
+                            fputs("        _result := " + call_e + "\n        _sp_free(_va_args)\n        return _result\n", fp)
+                    elif ret_ch == "v":
                         fputs(str_concat("        ", str_concat(call_e, "\n")), fp)
                         fputs("        return\n", fp)
                     else:
                         fputs(str_concat("        return ", str_concat(call_e, "\n")), fp)
             fid = fid + 1
         if str_len(unit_id) > 0 && no_runtime && !freestanding:
-            sig_h := ll_fn_id_hash(sig)
+            sig_h := ll_fn_id_hash(dispatch_sig)
             n_pa := len(pargs)
             mut alloc_pa := n_pa * 8
             if alloc_pa < 8:
@@ -5698,7 +5874,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 if m.func_is_tu_private[xfid] == 0 || map_has(m.addr_taken, xsym):
                     xdisp := m.func_dispatch_ids[xfid]
                     xsig := m.func_sigs[xfid]
-                    xsig_h := ll_fn_id_hash(xsig)
+                    mut xsig_h := ll_fn_id_hash(xsig)
                     xus := str_find(xsig, "_")
                     xret_ch := str_substr(xsig, 0, xus)
                     xpchars := str_substr(xsig, xus + 1, str_len(xsig) - xus - 1)
@@ -5716,7 +5892,8 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                             list_push(xcall_args, str_concat("_ld64(args_ptr + ", str_concat(xoff, ")")))
                         xpi = xpi + 1
                     if map_has(m.func_varargs, xsym) && map_get(m.func_varargs, xsym) == 1:
-                        list_push(xcall_args, "0")
+                        xsig_h = ll_fn_id_hash(xsig + "V")
+                        list_push(xcall_args, "args_ptr + " + int_to_str(xpi * 8))
                     if xfirst:
                         fputs(str_concat("    if fid == ", str_concat(int_to_str(xdisp), str_concat(" && sig_h == ", str_concat(int_to_str(xsig_h), ":\n")))), fp)
                         xfirst = false
@@ -5780,8 +5957,21 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
         fputs("    return 0\n\n", fp)
 
     mut shim_ind_pfx := "_call_ind_"
+    mut shim_fn_pfx := "_c2lpp_"
     if str_len(unit_id) > 0:
         shim_ind_pfx = str_concat("_call_ind_", str_concat(unit_id, "_"))
+        shim_fn_pfx = str_concat("_c2lpp_", str_concat(unit_id, "_"))
+
+    if !freestanding && map_has(m.func_ids, LL_THREAD_START):
+        # libstdc++ stores translated IDs in the state vtable, not native addresses.
+        fputs("def " + shim_fn_pfx + "thread_run(state: Int) -> Int:\n", fp)
+        fputs("    stk := calloc(2097152, 1)\n    _sp_set(stk)\n", fp)
+        fputs("    " + shim_ind_pfx + "v_i(_ld64(_ld64(state) + 16), state)\n", fp)
+        fputs("    " + shim_ind_pfx + "v_i(_ld64(_ld64(state) + 8), state)\n", fp)
+        fputs("    _sp_set(0)\n    free(stk)\n    return 0\n\n", fp)
+        fputs("def " + shim_fn_pfx + "thread_start(tid: Int, owner: Int, dep: Int):\n    unsafe:\n", fp)
+        fputs("        cap := " + shim_fn_pfx + "thread_run\n        state := _ld64(owner)\n        _st64(owner, 0)\n", fp)
+        fputs("        if pthread_create(tid, 0, ptr_read[Int](cap as Ptr[Int]), state) != 0:\n            exit(1)\n\n", fp)
 
     if m.uses_pthreads:
         fputs("def _c2lpp_pthread_trampoline(wrap: Int) -> Int:\n", fp)

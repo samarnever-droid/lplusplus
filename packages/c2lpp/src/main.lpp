@@ -377,7 +377,7 @@ def run_selftest() -> Int:
         print_str("FAIL: multi-unit symbol isolation / extern global accessor")
         return 1
     rt_tmp := "/tmp/c2lpp_selftest_rt_" + int_to_str(getpid() as Int) + ".lpp"
-    ll_emit_shared_runtime_file(rt_tmp, true, false, false, ["tuA"])
+    ll_emit_shared_runtime_file(rt_tmp, true, true, false, ["tuA", "tuB"])
     rt_txt := read_file(rt_tmp)
     remove(rt_tmp)
     if !str_contains(rt_txt, "def _Znwm(") || !str_contains(rt_txt, "_safe_malloc(") || !str_contains(rt_txt, "def __cxa_guard_acquire(") || !str_contains(rt_txt, "def c2lpp_init_all_units():"):
@@ -445,6 +445,82 @@ def run_selftest() -> Int:
     if !str_contains(rt_txt, "def _c2lpp_xcall_all(") || !str_contains(rt_txt, "def _c2lpp_wglob_get(") || !str_contains(rt_txt, "def _i128_udivmod(") || !str_contains(rt_txt, "def __c2lpp_ga___dso_handle("):
         print_str("FAIL: Stage 2 shared runtime helpers")
         return 1
+
+    # Hosted runtime and multi-unit ABI regressions.
+    if !str_contains(rt_txt, "pthread_setspecific(k10, _stk_base())") || !str_contains(rt_txt, "_c2lpp_ctors_tuB(priority)") || !str_contains(cpp_txt, "if priority == 101:"):
+        print_str("FAIL: per-thread shadow stack or cross-unit constructor priorities")
+        return 1
+    if !str_contains(rt_txt, "dlsym(0, \"stdout\")") || !str_contains(rt_txt, "dlsym(0, \"_ZSt4cout\")") || !str_contains(rt_txt, "_st64(dso, dso)"):
+        print_str("FAIL: hosted stdio, iostream or DSO identity")
+        return 1
+    probe := ll_module_new(false, false)
+    gep := ll_eval_const_gep(probe, "getelementptr ({ [5 x ptr], [3 x ptr] }, ptr @vt, i64 0, inrange i32 1, i64 2)")
+    if gep[0] != "@vt" || gep[1] != "56":
+        print_str("FAIL: secondary vtable address point")
+        return 1
+    lanes := ll_lower_vector_memory(["@a = global <4 x i32> <i32 1, i32 2, i32 3, i32 4>", "  %x = load volatile <4 x i32>, ptr @a"])
+    if !str_contains(lanes[0], "[4 x i32] [i32 1") || !str_contains(lanes[1], "load volatile i128") || !str_contains(lanes[2], "bitcast i128"):
+        print_str("FAIL: vector initializer or volatile lane snapshot")
+        return 1
+
+    edge_ir := str_join([
+        "@slot = global ptr @fmt",
+        "@tlsvar = thread_local global i32 19",
+        "declare i32 @\"rust$call\"(i32)",
+        "declare void " + LL_THREAD_START + "(ptr, ptr, ptr)",
+        "define weak_odr i32 @fmt(i32 %x, ...) {",
+        "  ret i32 %x",
+        "}",
+        "define i32 @exercise() {",
+        "  %a = insertvalue { i32, i32, i32, i32 } poison, i32 41, 3",
+        "  %b = insertvalue { i32, i32, i32, i32 } %a, i32 32, 2",
+        "  %c = extractvalue { i32, i32, i32, i32 } %b, 3",
+        "  %f = load ptr, ptr @slot",
+        "  %r = call i32 (i32, ...) %f(i32 %c, double 1.5)",
+        "  ret i32 %r",
+        "}"
+    ], "\n")
+    write_file(s2_ll, edge_ir)
+    edge_rc := ll_translate_file_unit(s2_ll, s2_out, true, false, "edge", true)
+    edge_txt := read_file(s2_out)
+    remove(s2_ll)
+    remove(s2_out)
+    if edge_rc != 0 || !str_contains(edge_txt, "_vb_3 = _va_3") || !str_contains(edge_txt, "_vb_2 = 32") || !str_contains(edge_txt, "def rust_call("):
+        print_str("FAIL: aggregate insert/extract or quoted extern")
+        return 1
+    if !str_contains(edge_txt, "# c2lpp-weak-odr fmt") || !str_contains(edge_txt, "def fmt(") || !str_contains(edge_txt, "_stf64(_va_args + 0") || !str_contains(edge_txt, "args_ptr + 8)"):
+        print_str("FAIL: weak_odr exports or indirect variadic argument packing")
+        return 1
+    if !str_contains(edge_txt, "def _tls_edge()") || !str_contains(edge_txt, "pthread_getspecific(key)") || !str_contains(edge_txt, "_call_ind_edge_v_i(_ld64(_ld64(state) + 16)"):
+        print_str("FAIL: per-unit TLS or std::thread state dispatch")
+        return 1
+
+    # Set C2LPP_CC to the wrapper path to include the native object/link check.
+    wrapper := env_get("C2LPP_CC")
+    if str_len(wrapper) > 0:
+        test_dir := "/tmp/c2lpp-pie-" + int_to_str(getpid() as Int) + "-" + int_to_str(time_ns())
+        if mkdir(test_dir, 448 as I32) != (0 as I32):
+            print_str("FAIL: cannot create temporary directory for PIE check")
+            return 1
+        data_c := test_dir + "/data.c"
+        data_o := test_dir + "/data.o"
+        use_c := test_dir + "/use.c"
+        pie := test_dir + "/pie"
+        mut payload := "abcdefgh"
+        for round_idx in 0..15:
+            payload = payload + payload
+        write_file(data_c, "const char blob[] = \"" + payload + "\";\n")
+        write_file(use_c, "extern const char blob[]; extern const char *__c2lpp_ga_blob(void);\nint main(void){return __c2lpp_ga_blob()!=blob || blob[262143]!='h';}\n")
+        mut check := exec_argv(["env", "C2LPP_BIN=" + args_get(0), wrapper, "-c", str_concat(data_c, ""), "-o", str_concat(data_o, "")])
+        if check == 0:
+            check = exec_argv(["clang", "-fPIE", "-pie", str_concat(use_c, ""), str_concat(data_o, ""), "-o", str_concat(pie, "")])
+        if check == 0:
+            check = exec_argv([str_concat(pie, "")])
+        cleanup_paths([data_c, data_o, use_c, pie])
+        rmdir(test_dir)
+        if check != 0:
+            print_str("FAIL: large read-only data accessor in a PIE")
+            return 1
 
     print_str("c2lpp v" + C2LPP_VERSION + " selftest OK (CSpan=16B+f64+align, FastHandle=8B, Pure-L++ Safe execvp + Multi-File C++/Rust/LLVM-IR + Cross-TU Vtables + Weak-Globals + i128 + ABI-Vec + Freestanding + L1 Bloom Safety)")
     return 0
@@ -749,7 +825,7 @@ def main():
                 continue
             ri = ri + 1
         unit_list := split_csv_units(units_csv)
-        rc := ll_emit_shared_runtime_file(rt_out, safety, false, freestanding, unit_list)
+        rc := ll_emit_shared_runtime_file(rt_out, safety, !freestanding, freestanding, unit_list)
         if rc != 0:
             exit(rc)
         return
@@ -944,7 +1020,7 @@ def main():
                 exit(mrc)
             mi = mi + 1
         rt_out := str_concat(out_dir, "/c2lpp_rt.lpp")
-        ll_emit_shared_runtime_file(rt_out, safety, false, freestanding, units)
+        ll_emit_shared_runtime_file(rt_out, safety, !freestanding, freestanding, units)
         emit_f32_libm_shim(str_concat(out_dir, "/c2lpp_f32_shim.c"))
         emit_entry_main_file(str_concat(out_dir, "/c2lpp_entry.lpp"), false)
         print_str(str_concat("c2lpp multi-file: emitted ", str_concat(int_to_str(len(units)), str_concat(" separate units + runtime + f32 shim + entry into ", out_dir))))
