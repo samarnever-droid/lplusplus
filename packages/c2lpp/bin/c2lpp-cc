@@ -267,9 +267,21 @@ def compile_source_to_obj(
     lpp_cmd = [lpp_bin, str(lpp_path), "--emit-object", "-o", obj]
     if backend == "llvm":
         lpp_cmd += ["--backend", "llvm", lpp_opt]
+        run_cmd(lpp_cmd)
     else:
         lpp_cmd += [lpp_opt]
-    run_cmd(lpp_cmd)
+        log(" ".join(lpp_cmd))
+        res = subprocess.run(lpp_cmd, capture_output=True, text=True)
+        if res.returncode != 0 and "CodeTooLarge" in (res.stderr + res.stdout):
+            sys.stderr.write(f"[c2lpp-cc] Cranelift CodeTooLarge on {src}; retrying with --backend llvm\n")
+            run_cmd([lpp_bin, str(lpp_path), "--emit-object", "-o", obj, "--backend", "llvm", lpp_opt])
+        else:
+            if res.stdout:
+                sys.stdout.write(res.stdout)
+            if res.stderr:
+                sys.stderr.write(res.stderr)
+            if res.returncode != 0:
+                sys.exit(res.returncode)
 
 
 def scan_c2lpp_symbols(obj_and_archives: list[str]):

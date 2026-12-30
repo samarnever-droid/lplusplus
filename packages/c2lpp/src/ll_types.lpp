@@ -454,29 +454,40 @@ def ll_split_type_and_val(s_in: Str) -> List[Str]:
     return res
 
 # Decode LLVM c"...\00\FF" byte string into a list of byte values (0..255)
+def ll_hex_byte(c: Int) -> Int:
+    if c >= 48 && c <= 57:
+        return c - 48
+    if c >= 65 && c <= 70:
+        return c - 55
+    if c >= 97 && c <= 102:
+        return c - 87
+    return 0
+
 def ll_decode_c_bytes(lit: Str) -> List[Int]:
-    # lit starts with c" and ends with "
+    # lit starts with c" and ends with " — O(n) flat-buffer byte scan (avoids O(n^2) char_at on MB blobs)
     mut bytes := list_new()
     n := str_len(lit)
     if n < 3:
         return bytes
+    buf := buf_alloc(n + 1)
+    buf_write_str(buf, 0, lit)
     mut i := 2
     limit := n - 1
     while i < limit:
-        ch := str_substr(lit, i, 1)
-        if ch == "\\" && i + 2 < limit:
-            c1 := str_substr(lit, i + 1, 1)
-            if c1 == "\\":
+        b0 := buf_get8(buf, i)
+        if b0 == 92 && i + 2 < limit:
+            b1 := buf_get8(buf, i + 1)
+            if b1 == 92:
                 list_push(bytes, 92)
                 i = i + 2
                 continue
-            c2 := str_substr(lit, i + 2, 1)
-            b := ll_hex_val(c1) * 16 + ll_hex_val(c2)
-            list_push(bytes, b)
+            b2 := buf_get8(buf, i + 2)
+            list_push(bytes, ll_hex_byte(b1) * 16 + ll_hex_byte(b2))
             i = i + 3
         else:
-            list_push(bytes, ord(char_at(lit, i)))
+            list_push(bytes, b0)
             i = i + 1
+    buf_free(buf)
     return bytes
 
 # Emit pure-L++ flat-memory runtime prelude into output file
