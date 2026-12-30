@@ -254,6 +254,36 @@ def compile_source_to_obj(
     ir_cmd += clang_flags + [src, "-o", str(ll_path)]
     run_cmd(ir_cmd)
 
+    # Fast path for pure-data (0-function) large .rodata TUs (e.g. multi-MB localization/font blobs):
+    # emit native .rodata + __c2lpp_ga_<sym>() accessors so c2lpp TUs read them directly without
+    # generating millions of _st64() init instructions.
+    if ll_path.stat().st_size > 262144:
+        has_define = False
+        exported_globals = []
+        with open(ll_path, "r", errors="replace") as f:
+            for line in f:
+                if line.startswith("define "):
+                    has_define = True
+                    break
+                if line.startswith("@") and (" global " in line or " constant " in line):
+                    if " private " in line or " internal " in line:
+                        continue
+                    eq = line.find(" = ")
+                    if eq > 1:
+                        sym = line[:eq].strip()
+                        raw_name = sym[1:]
+                        if raw_name.startswith('"') and raw_name.endswith('"'):
+                            raw_name = raw_name[1:-1]
+                        san = re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+                        exported_globals.append((sym, f"__c2lpp_ga_{san}"))
+        if not has_define:
+            with open(ll_path, "a") as f:
+                f.write("\n; c2lpp pure-rodata global accessors\n")
+                for sym, ga in exported_globals:
+                    f.write(f"define dso_local ptr @{ga}() {{\n  ret ptr {sym}\n}}\n")
+            run_cmd([compiler, "-x", "ir", "-c", "-O2", "-fno-pic", str(ll_path), "-o", obj])
+            return
+
     safety_flag = "--safety=true" if safety == "1" else "--safety=false"
     run_cmd([
         c2lpp_bin,
