@@ -97,6 +97,14 @@ jobs:
           '
           cp runtime/lpp-net/README.md package/lpp-linux-x86_64/lib/lpp_net_runtime.README.md
           cc -O2 -fPIC -c lpp_runtime.c -o package/lpp-linux-x86_64/lib/lpp_runtime.o -pthread
+          python3 -c '
+          import subprocess, sys
+          out = subprocess.check_output(["nm", "-u", "package/lpp-linux-x86_64/lib/lpp_runtime.o"], text=True)
+          bad = [line.strip() for line in out.splitlines() if "__isoc23_" in line]
+          if bad:
+              sys.exit("FAIL: lpp_runtime.o requires glibc 2.38+ C23 symbols: " + ", ".join(bad))
+          print("lpp_runtime.o C23 symbol check OK")
+          '
           cc -Os -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone \
             -fno-reorder-blocks-and-partition \
             -c runtime/linux_x86_64_min.c -o package/lpp-linux-x86_64/lib/lpp_runtime_min.o

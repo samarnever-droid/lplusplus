@@ -52,14 +52,19 @@ static uint64_t lpp_hash_int(int64_t key) {
 static void lpp_map_destroy(void *payload) {
     LppMap *m = (LppMap *)payload;
     if (!m) return;
-    if (m->arc_values && m->entries) {
+    if (m->entries) {
         for (int64_t i = 0; i < m->cap; i++) {
             if (m->entries[i].occupied == 1) {
-                lpp_arc_release((void *)(uintptr_t)m->entries[i].val);
+                if (m->entries[i].is_str_key && m->entries[i].key) {
+                    free((void *)(uintptr_t)m->entries[i].key);
+                }
+                if (m->arc_values) {
+                    lpp_arc_release((void *)(uintptr_t)m->entries[i].val);
+                }
             }
         }
+        free(m->entries);
     }
-    if (m->entries) free(m->entries);
     m->entries = NULL;
     m->cap = 0;
     m->len = 0;
@@ -160,7 +165,17 @@ static void lpp_map_put_internal(LppMap *m, int64_t key, int64_t val, int is_str
     }
 
     if (m->arc_values) lpp_arc_retain((void *)(uintptr_t)val);
-    m->entries[idx].key = key;
+    if (is_str) {
+        const char *ks = (const char *)(uintptr_t)key;
+        size_t klen = ks ? strlen(ks) : 0;
+        char *kcopy = (char *)malloc(klen + 1);
+        if (!kcopy) lpp_panic("out of memory while duplicating map key");
+        if (klen > 0) memcpy(kcopy, ks, klen);
+        kcopy[klen] = '\0';
+        m->entries[idx].key = (int64_t)(uintptr_t)kcopy;
+    } else {
+        m->entries[idx].key = key;
+    }
     m->entries[idx].val = val;
     m->entries[idx].is_str_key = is_str;
     m->entries[idx].occupied = 1;
@@ -288,6 +303,8 @@ void lpp_map_remove_str(void *map, const char *key) {
     while (m->entries[idx].occupied != 0) {
         if (m->entries[idx].occupied == 1 && m->entries[idx].is_str_key == 1) {
             if (strcmp((const char *)(uintptr_t)m->entries[idx].key, key) == 0) {
+                if (m->entries[idx].key) free((void *)(uintptr_t)m->entries[idx].key);
+                m->entries[idx].key = 0;
                 if (m->arc_values) lpp_arc_release((void *)(uintptr_t)m->entries[idx].val);
                 m->entries[idx].occupied = 2;
                 m->len--;
