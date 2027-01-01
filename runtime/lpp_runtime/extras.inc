@@ -316,6 +316,231 @@ int64_t lpp_fd_size(int64_t fd) {
 #endif
 }
 
+/* ── CLI Arguments, CWD, Time (ns), JSON Escape & String List Parity ─────── */
+
+static char *lpp_arc_str_from_bytes(const char *src, size_t len) {
+    char *out = (char *)lpp_arc_alloc((int64_t)(len + 1));
+    if (!out) return lpp_empty_str();
+    if (len > 0 && src) memcpy(out, src, len);
+    out[len] = '\0';
+    return out;
+}
+
+#if defined(__APPLE__)
+#  include <crt_externs.h>
+#endif
+
+static int g_lpp_c_args_loaded = 0;
+static int g_lpp_c_argc = 0;
+static char **g_lpp_c_argv = NULL;
+
+static void lpp_c_ensure_args(void) {
+    if (g_lpp_c_args_loaded) return;
+    g_lpp_c_args_loaded = 1;
+#if defined(__linux__)
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return;
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { fclose(f); return; }
+    for (;;) {
+        if (len + 1024 > cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); fclose(f); return; }
+            buf = nb;
+        }
+        size_t n = fread(buf + len, 1, 1024, f);
+        len += n;
+        if (n < 1024) break;
+    }
+    fclose(f);
+    if (len == 0) { free(buf); return; }
+    if (buf[len - 1] != '\0') buf[len++] = '\0';
+    int count = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\0') count++;
+    }
+    g_lpp_c_argv = (char **)malloc((size_t)(count + 1) * sizeof(char *));
+    if (!g_lpp_c_argv) { free(buf); return; }
+    int idx = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\0') {
+            g_lpp_c_argv[idx++] = buf + start;
+            start = i + 1;
+        }
+    }
+    g_lpp_c_argv[idx] = NULL;
+    g_lpp_c_argc = idx;
+#elif defined(__APPLE__)
+    int *acp = _NSGetArgc();
+    char ***avp = _NSGetArgv();
+    if (acp && avp) {
+        g_lpp_c_argc = *acp;
+        g_lpp_c_argv = *avp;
+    }
+#elif defined(_WIN32)
+    g_lpp_c_argc = __argc;
+    g_lpp_c_argv = __argv;
+#endif
+}
+
+int64_t lpp_args_count(void) {
+    lpp_c_ensure_args();
+    return (int64_t)g_lpp_c_argc;
+}
+
+char *lpp_args_get(int64_t index) {
+    lpp_c_ensure_args();
+    if (index < 0 || index >= (int64_t)g_lpp_c_argc || !g_lpp_c_argv || !g_lpp_c_argv[index]) {
+        return lpp_arc_str_from_bytes("", 0);
+    }
+    const char *s = g_lpp_c_argv[index];
+    return lpp_arc_str_from_bytes(s, strlen(s));
+}
+
+void *lpp_args(void) {
+    lpp_c_ensure_args();
+    void *list = lpp_list_new_arc();
+    if (!list) return NULL;
+    for (int i = 0; i < g_lpp_c_argc; i++) {
+        const char *s = (g_lpp_c_argv && g_lpp_c_argv[i]) ? g_lpp_c_argv[i] : "";
+        char *item = lpp_arc_str_from_bytes(s, strlen(s));
+        lpp_list_push_arc(list, item);
+        lpp_arc_release(item);
+    }
+    return list;
+}
+
+char *lpp_cwd(void) {
+    char buf[4096];
+#if defined(_WIN32)
+    if (_getcwd(buf, (int)sizeof(buf))) {
+        return lpp_arc_str_from_bytes(buf, strlen(buf));
+    }
+#else
+    if (getcwd(buf, sizeof(buf))) {
+        return lpp_arc_str_from_bytes(buf, strlen(buf));
+    }
+#endif
+    return lpp_arc_str_from_bytes("", 0);
+}
+
+int64_t lpp_time_ns(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t EPOCH_DIFF_100NS = 116444736000000000ULL;
+    if (t < EPOCH_DIFF_100NS) return 0;
+    return (int64_t)((t - EPOCH_DIFF_100NS) * 100ULL);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
+}
+
+char *lpp_json_escape(const char *s) {
+    if (!s) return lpp_arc_str_from_bytes("", 0);
+    size_t slen = strlen(s);
+    size_t cap = slen + 16;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return lpp_arc_str_from_bytes("", 0);
+    size_t out = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (out + 8 >= cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); return lpp_arc_str_from_bytes("", 0); }
+            buf = nb;
+        }
+        switch (c) {
+            case '"':  buf[out++] = '\\'; buf[out++] = '"';  break;
+            case '\\': buf[out++] = '\\'; buf[out++] = '\\'; break;
+            case '\n': buf[out++] = '\\'; buf[out++] = 'n';  break;
+            case '\r': buf[out++] = '\\'; buf[out++] = 'r';  break;
+            case '\t': buf[out++] = '\\'; buf[out++] = 't';  break;
+            case '\b': buf[out++] = '\\'; buf[out++] = 'b';  break;
+            case '\f': buf[out++] = '\\'; buf[out++] = 'f';  break;
+            default:
+                if (c < 0x20) {
+                    static const char hex[] = "0123456789abcdef";
+                    buf[out++] = '\\'; buf[out++] = 'u';
+                    buf[out++] = '0';  buf[out++] = '0';
+                    buf[out++] = hex[(c >> 4) & 0xF];
+                    buf[out++] = hex[c & 0xF];
+                } else {
+                    buf[out++] = (char)c;
+                }
+                break;
+        }
+    }
+    char *res = lpp_arc_str_from_bytes(buf, out);
+    free(buf);
+    return res;
+}
+
+char *lpp_str_join(void *list, const char *sep) {
+    if (!list) return lpp_arc_str_from_bytes("", 0);
+    int64_t n = lpp_list_len(list);
+    if (n <= 0) return lpp_arc_str_from_bytes("", 0);
+    const char *sp = sep ? sep : "";
+    size_t sp_len = strlen(sp);
+    size_t total = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const char *item = (const char *)lpp_list_get_arc(list, i);
+        if (i > 0) total += sp_len;
+        if (item) total += strlen(item);
+    }
+    char *res = (char *)lpp_arc_alloc((int64_t)(total + 1));
+    if (!res) return lpp_empty_str();
+    size_t pos = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (i > 0 && sp_len > 0) {
+            memcpy(res + pos, sp, sp_len);
+            pos += sp_len;
+        }
+        const char *item = (const char *)lpp_list_get_arc(list, i);
+        if (item) {
+            size_t ilen = strlen(item);
+            if (ilen > 0) {
+                memcpy(res + pos, item, ilen);
+                pos += ilen;
+            }
+        }
+    }
+    res[pos] = '\0';
+    return res;
+}
+
+void *lpp_str_lines(const char *s) {
+    void *list = lpp_list_new_arc();
+    if (!list || !s || s[0] == '\0') return list;
+    size_t slen = strlen(s);
+    size_t start = 0;
+    for (size_t i = 0; i < slen; i++) {
+        if (s[i] == '\n') {
+            size_t end = i;
+            if (end > start && s[end - 1] == '\r') end--;
+            char *line = lpp_arc_str_from_bytes(s + start, end - start);
+            lpp_list_push_arc(list, line);
+            lpp_arc_release(line);
+            start = i + 1;
+        }
+    }
+    if (start < slen) {
+        size_t end = slen;
+        if (end > start && s[end - 1] == '\r') end--;
+        char *line = lpp_arc_str_from_bytes(s + start, end - start);
+        lpp_list_push_arc(list, line);
+        lpp_arc_release(line);
+    }
+    return list;
+}
+
 
 
 
