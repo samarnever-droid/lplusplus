@@ -529,6 +529,28 @@ def run_selftest() -> Int:
             print_str("FAIL: missing callback or overflow lowering " + expected)
             return 1
 
+    # Reductions preserve lane order and the initial accumulator. Residual
+    # vector parameters and element reads must agree on the packed width.
+    mut lanes := list_new()
+    if !ll_expand_lane_call("  %r = call float @llvm.vector.reduce.fadd.v4f32(float %init, <4 x float> %v)", lanes) || !str_contains(str_join(lanes, "\n"), "fadd float %init,") || !str_contains(lanes[len(lanes) - 1], "%r = fadd float"):
+        print_str("FAIL: vector floating-point reduction")
+        return 1
+    if !ll_expand_lane_call("  %shuf = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> %a, <16 x i8> %b)", lanes) || !ll_expand_lane_call("  %mask = call i32 @llvm.x86.sse2.pmovmskb.128(<16 x i8> %shuf)", lanes) || !str_contains(str_join(lanes, "\n"), "%shuf = insertelement") || !str_contains(lanes[len(lanes) - 1], "%mask = or i32"):
+        print_str("FAIL: SIMD byte shuffle or sign mask")
+        return 1
+    packed := ll_pack_vector_edges(["define float @pick(<4 x float> %v) {", "  %x = extractelement <4 x float> %v, i64 3", "  ret float %x", "}"])
+    if !str_contains(packed[0], "@pick(i128 %v)") || !str_contains(str_join(packed, "\n"), "getelementptr float, ptr %x.packed, i64 3"):
+        print_str("FAIL: residual vector ABI")
+        return 1
+    view_ir := "%view = type { i64, ptr }\ndefine void @view_init(ptr %p) {\n  store %view { i64 8, ptr null }, ptr %p\n  store [2 x i8] c\"\\0A\\00\", ptr %p\n  ret void\n}\n"
+    write_file(s2_ll, view_ir)
+    view_rc := ll_translate_file_unit(s2_ll, s2_out, true, false, "view", true)
+    view_text := read_file(s2_out)
+    cleanup_paths([str_concat(s2_ll, ""), str_concat(s2_out, "")])
+    if view_rc != 0 || !str_contains(view_text, "_st64((_vp) + 0, 8)") || !str_contains(view_text, "_st64((_vp) + 8, 0)") || !str_contains(view_text, "_st8((_vp) + 0, 10)") || !str_contains(view_text, "_st8((_vp) + 1, 0)"):
+        print_str("FAIL: named aggregate constant store")
+        return 1
+
     # Set C2LPP_CC to the wrapper path to include the native object/link check.
     wrapper := env_get("C2LPP_CC")
     if str_len(wrapper) > 0:
@@ -553,7 +575,7 @@ def run_selftest() -> Int:
         cleanup_paths([data_c, data_o, str_concat(use_c, ""), str_concat(pie, "")])
         if check == 0 && str_len(env_get("LPP_BIN")) > 0:
             # Exercise the real SysV pair return and callback boundaries.
-            write_file(use_c, "#include <stdlib.h>\n#include <signal.h>\nstatic volatile sig_atomic_t seen;\nstatic void handler(int n){seen=n;}\nint main(void){ldiv_t r=ldiv(17,5); signal(SIGUSR1,handler); raise(SIGUSR1); return r.quot!=3 || r.rem!=2 || seen!=SIGUSR1;}\n")
+            write_file(use_c, "#include <stdlib.h>\n#include <signal.h>\nstatic volatile sig_atomic_t seen;\nstatic void handler(int n){seen=n;}\ntypedef struct {float a,b,c;} Triple;\nTriple triple(float a){return (Triple){a,a+1,a+2};}\nint main(void){Triple t=triple(3); ldiv_t r=ldiv(17,5); signal(SIGUSR1,handler); raise(SIGUSR1); return r.quot!=3 || r.rem!=2 || seen!=SIGUSR1 || t.a!=3 || t.b!=4 || t.c!=5;}\n")
             check = exec_argv(["env", "C2LPP_BIN=" + args_get(0), str_concat(wrapper, ""), "-O0", str_concat(use_c, ""), "-o", str_concat(pie, "")])
             if check == 0:
                 check = exec_argv(["timeout", "10", str_concat(pie, "")])
@@ -562,6 +584,19 @@ def run_selftest() -> Int:
                 rmdir(test_dir)
                 print_str("FAIL: native aggregate return or signal callback")
                 return 1
+            cxx := env_get("C2LPP_CXX")
+            if str_len(cxx) > 0:
+                cpp := test_dir + "/catch.cpp"
+                exe := test_dir + "/catch"
+                write_file(cpp, "#include <stdexcept>\n#include <typeinfo>\nstruct A {virtual ~A()=default;}; struct B:A {};\nint main(){B b; A *a=&b; if(dynamic_cast<B*>(a)!=&b || typeid(*a)!=typeid(B)) return 1; try {throw std::runtime_error(\"test\");} catch(const std::exception &e){return e.what()[0]!='t';}}\n")
+                check = exec_argv(["env", "C2LPP_BIN=" + args_get(0), cxx, "-O0", "-fexceptions", str_concat(cpp, ""), "-o", str_concat(exe, "")])
+                if check == 0:
+                    check = exec_argv(["timeout", "10", str_concat(exe, "")])
+                cleanup_paths([cpp, exe])
+                if check != 0:
+                    rmdir(test_dir)
+                    print_str("FAIL: C++ RTTI or exception handling")
+                    return 1
         rmdir(test_dir)
         if check != 0:
             print_str("FAIL: large read-only data accessor in a PIE")

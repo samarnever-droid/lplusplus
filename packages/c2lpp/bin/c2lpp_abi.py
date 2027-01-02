@@ -9,6 +9,7 @@ import re
 _TYPES = {"ptr": "void *", "i1": "_Bool", "i8": "unsigned char",
           "i16": "unsigned short", "i32": "unsigned", "i64": "unsigned long",
           "float": "float", "double": "double"}
+_PARAMS = {**_TYPES, "x86_fp80": "long double", "fp128": "__float128"}
 
 
 def _bits(value, kind):
@@ -21,11 +22,20 @@ def _bits(value, kind):
 
 def _pair_bridge(name, result, params, adapter):
     fields = [_TYPES[t] for t in result]
-    native = ", ".join(_TYPES[t] for t in params) or "void"
-    args = ", ".join(f"{'double' if t in ('double', 'float') else 'long'} a{i}"
-                     for i, t in enumerate(params)) or "void"
-    call = ", ".join(f"({_TYPES[t]})a{i}" for i, t in enumerate(params))
-    forwarded = ", ".join(f"a{i}" for i in range(len(params)))
+    native = ", ".join(_PARAMS[t] for t in params) or "void"
+    formals, values, actuals = [], [], []
+    for i, t in enumerate(params):
+        if t in ("x86_fp80", "fp128"):
+            formals.extend([f"long a{i}", f"long h{i}"])
+            values.extend([f"a{i}", f"h{i}"])
+            actuals.append(f"((union {{ long w[2]; {_PARAMS[t]} f; }}){{.w={{a{i},h{i}}}}}).f")
+        else:
+            formals.append(f"{'double' if t in ('double', 'float') else 'long'} a{i}")
+            values.append(f"a{i}")
+            actuals.append(f"({_TYPES[t]})a{i}")
+    args = ", ".join(formals) or "void"
+    forwarded = ", ".join(values)
+    call = ", ".join(actuals)
     return f"""
 extern long c2lpp_pair_{name}({args}) __attribute__((weak));
 typedef struct {{ {fields[0]} lo; {fields[1]} hi; }} {adapter}_pair;
@@ -74,7 +84,7 @@ def adapt_ir(source, uid):
     for decl in re.finditer(r"^declare [^{\n]*\{ (\w+), (\w+) \} @([\w]+)\((.*)\)(?: [^()]*)?$", source, re.M):
         lo, hi, name, args = decl.groups()
         params = [arg.split()[0] for arg in args.split(",") if arg.strip()]
-        if all(t in _TYPES for t in [lo, hi, *params]):
+        if lo in _TYPES and hi in _TYPES and all(t in _PARAMS for t in params):
             adapter = f"c2abi_{uid}_{name}"
             pairs[name] = adapter
             adapters[adapter] = _pair_bridge(name, (lo, hi), params, adapter)
@@ -85,10 +95,38 @@ def adapt_ir(source, uid):
         source = source.replace("@llvm.readcyclecounter(", f"@{counter}(")
         adapters[counter] = f"long {counter}(void) {{ return __builtin_readcyclecounter(); }}\n"
     if "x86_fp80" in source or "fp128" in source:
+        if "@llvm.frexp.f80.i32(" in source:
+            frexp = f"c2abi_{uid}_frexp80"
+            source = source.replace("@llvm.frexp.f80.i32(", f"@{frexp}(")
+            adapters[frexp] = f"""
+extern void _ret2_set(long);
+long {frexp}(long lo, long hi) {{
+    union {{ long w[2]; long double f; }} x = {{.w={{lo,hi}}}}, r = {{0}};
+    int exp = 0;
+    r.f = __builtin_frexpl(x.f, &exp);
+    _ret1_set(r.w[1]);
+    _ret2_set(exp);
+    return r.w[0];
+}}
+"""
         def lower(line):
             if not re.search(r"\b(x86_fp80|fp128)\b", line) or line.startswith((";", "!", "source_filename")) or 'c"' in line:
                 return line
             line = re.sub(r"0x(K[\dA-Fa-f]{20}|L[\dA-Fa-f]{32})", _wide_constant, line)
+            # Clang requires a constant classification mask.
+            classify = re.search(r"@llvm.is.fpclass.f80\(x86_fp80 ([^,]+), i32 (\d+)\)", line)
+            if classify:
+                value, mask = classify.groups()
+                adapter = f"c2abi_{uid}_class80_{mask}"
+                if adapter not in adapters:
+                    adapters[adapter] = f"""
+long {adapter}(long lo, long hi) {{
+    union {{ long w[2]; long double f; }} x = {{.w={{lo,hi}}}};
+    return __builtin_isfpclass(x.f, {mask});
+}}
+"""
+                    declarations.append(f"declare i1 @{adapter}(i128)")
+                return line.replace(classify[0], f"@{adapter}(i128 {value})")
             operation = re.match(r"(\s*%[^ ]+ = )(?:fcmp )?(\w+) (x86_fp80|fp128) ([^,]+), ([^, ]+)", line)
             if operation and operation[2] in ("fadd", "fsub", "fmul", "fdiv", "ogt", "olt", "oge", "ole", "oeq", "une"):
                 prefix, op, ty, a, b = operation.groups()

@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from c2lpp_abi import adapt_ir
+from c2lpp_eh import lower_exceptions
 
 C_EXTS = {".c", ".i"}
 CXX_EXTS = {".cpp", ".cc", ".cxx", ".C", ".ii", ".c++"}
@@ -289,7 +290,11 @@ def compile_source_to_obj(
             return
 
     source = ll_path.read_text()
-    rewritten, bridge = adapt_ir(source, uid)
+    try:
+        normalized, eh = lower_exceptions(source, uid)
+    except ValueError as error:
+        sys.exit(f"c2lpp-cc: {error}")
+    rewritten, bridge = adapt_ir(normalized, uid)
     if rewritten != source:
         ll_path.write_text(rewritten)
 
@@ -340,10 +345,12 @@ def compile_source_to_obj(
         run_cmd([shutil.which("llvm-objcopy") or "objcopy", "--wildcard",
                  "--localize-symbol=lpp_str_*", obj])
 
-    if bridge:
-        helper = tmpdir / f"{uid}.abi.o"
-        run_cmd(["clang", "-x", "c", "-O2", "-fPIC", "-c", "-", "-o", str(helper)],
-                input=bridge, text=True)
+    for language, adapter in [("c", bridge), ("ir", eh)]:
+        if not adapter:
+            continue
+        helper = tmpdir / f"{uid}.{language}.o"
+        run_cmd(["clang", "-x", language, "-O2", "-fPIC", "-c", "-", "-o", str(helper)],
+                input=adapter, text=True)
         combined = tmpdir / f"{uid}.combined.o"
         run_cmd(["ld", "-r", obj, str(helper), "-o", str(combined)])
         shutil.move(combined, obj)
@@ -393,7 +400,7 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
         if not sym.startswith("__c2lpp_ga_"):
             return False
         raw = sym[len("__c2lpp_ga_"):]
-        return raw.startswith(("_ZSt", "_ZTVSt", "_ZTVNSt", "_ZTI", "_ZNSt"))
+        return raw.startswith(("_ZSt", "_ZTVSt", "_ZTVNSt", "_ZTVN10__cxxabiv1", "_ZTI", "_ZNSt"))
 
     for first in range(0, len(paths), 64):
         res = subprocess.run(

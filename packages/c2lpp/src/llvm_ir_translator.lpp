@@ -282,11 +282,145 @@ def ll_expand_splat_line(line: Str) -> Str:
         cur = str_substr(cur, 0, sp) + expanded + str_substr(cur, rp + 1, str_len(cur) - rp - 1)
     return cur
 
+# Expose lane arithmetic before scalarization. The LLVM scalarizer does not
+# expand target intrinsics or horizontal floating-point reductions itself.
+def ll_expand_lane_call(line: Str, out: List[Str]) -> Bool:
+    eq := str_find(line, " = ")
+    at := str_find(line, "@llvm.")
+    if eq < 0 || at < eq || !str_contains(line, "call "):
+        return false
+    lhs := str_trim(str_substr(line, 0, eq))
+    stem := "%c2lane." + int_to_str(ll_fn_id_hash(lhs))
+    call := str_substr(line, at, str_len(line) - at)
+    lp := str_find(call, "(")
+    if lp < 0:
+        return false
+    name := str_substr(call, 0, lp)
+    rp := ll_find_matching(call, lp, "(", ")")
+    if rp < lp:
+        return false
+    args := ll_split_top_level(str_substr(call, lp + 1, rp - lp - 1))
+    if len(args) < 1:
+        return false
+    last := ll_split_type_and_val(args[len(args) - 1])
+    vt := ll_parse_vec_ty(last[0])
+    if len(vt) != 2:
+        return false
+    n := str_to_int(vt[0])
+    ty := vt[1]
+    if name == "@llvm.x86.sse2.pmovmskb.128" || name == "@llvm.x86.avx2.pmovmskb":
+        mut mask := "0"
+        for i in 0..n:
+            p := stem + ".byte" + int_to_str(i)
+            list_push(out, "  " + p + " = extractelement " + args[0] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "hi = lshr i8 " + p + ", 7")
+            list_push(out, "  " + p + "bit = zext i8 " + p + "hi to i32")
+            list_push(out, "  " + p + "pos = shl i32 " + p + "bit, " + int_to_str(i))
+            mut dst := p + "mask"
+            if i == n - 1:
+                dst = str_concat(lhs, "")
+            list_push(out, "  " + dst + " = or i32 " + mask + ", " + p + "pos")
+            mask = str_concat(dst, "")
+        return true
+    if name == "@llvm.x86.ssse3.pshuf.b.128" || name == "@llvm.x86.avx2.pshuf.b":
+        # Each control byte indexes its own 128-bit lane. Bit 7 forces zero.
+        list_push(out, "  " + stem + " = alloca " + last[0] + ", align 16")
+        list_push(out, "  store " + args[0] + ", ptr " + stem + ", align 16")
+        mut vec := "poison"
+        for i in 0..n:
+            p := stem + ".byte" + int_to_str(i)
+            list_push(out, "  " + p + " = extractelement " + args[1] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "zero = icmp slt i8 " + p + ", 0")
+            list_push(out, "  " + p + "idx = and i8 " + p + ", 15")
+            list_push(out, "  " + p + "off = or i8 " + p + "idx, " + int_to_str(i & 16))
+            list_push(out, "  " + p + "ptr = getelementptr i8, ptr " + stem + ", i8 " + p + "off")
+            list_push(out, "  " + p + "src = load i8, ptr " + p + "ptr")
+            list_push(out, "  " + p + "val = select i1 " + p + "zero, i8 0, i8 " + p + "src")
+            mut dst := p + "vec"
+            if i == n - 1:
+                dst = str_concat(lhs, "")
+            list_push(out, "  " + dst + " = insertelement " + last[0] + " " + vec + ", i8 " + p + "val, i64 " + int_to_str(i))
+            vec = str_concat(dst, "")
+        return true
+    if str_starts_with(name, "@llvm.vector.reduce.f"):
+        op := str_substr(name, 20, str_find(str_substr(name, 20, str_len(name) - 20), "."))
+        if op != "fadd" && op != "fmul" && op != "fmin" && op != "fmax":
+            return false
+        mut acc := ""
+        if len(args) == 2:
+            acc = ll_split_type_and_val(args[0])[1]
+        for i in 0..n:
+            lane := stem + ".lane" + int_to_str(i)
+            list_push(out, "  " + lane + " = extractelement " + args[len(args) - 1] + ", i64 " + int_to_str(i))
+            mut dst := stem + ".sum" + int_to_str(i)
+            if i == n - 1:
+                dst = str_concat(lhs, "")
+            if str_len(acc) == 0:
+                acc = str_concat(lane, "")
+                if n > 1:
+                    continue
+            if op == "fmin" || op == "fmax":
+                mut intrinsic := "minnum"
+                if op == "fmax":
+                    intrinsic = "maxnum"
+                mut bits := "32"
+                if ty == "double":
+                    bits = "64"
+                list_push(out, "  " + dst + " = call " + ty + " @llvm." + intrinsic + ".f" + bits + "(" + ty + " " + acc + ", " + ty + " " + lane + ")")
+            else:
+                list_push(out, "  " + dst + " = " + op + " " + ty + " " + acc + ", " + lane)
+            acc = str_concat(dst, "")
+        return true
+    mulhi := name == "@llvm.x86.sse2.pmulhu.w" || name == "@llvm.x86.avx2.pmulhu.w"
+    sad := name == "@llvm.x86.sse2.psad.bw" || name == "@llvm.x86.avx2.psad.bw"
+    if !mulhi && !sad:
+        return false
+    mut groups := n
+    mut result_ty := last[0]
+    if sad:
+        groups = n / 8
+        result_ty = "<" + int_to_str(groups) + " x i64>"
+    mut vec := "poison"
+    mut acc := "0"
+    for i in 0..n:
+        p := stem + ".lane" + int_to_str(i)
+        list_push(out, "  " + p + "a = extractelement " + args[0] + ", i64 " + int_to_str(i))
+        list_push(out, "  " + p + "b = extractelement " + args[1] + ", i64 " + int_to_str(i))
+        list_push(out, "  " + p + "x = zext " + ty + " " + p + "a to i32")
+        list_push(out, "  " + p + "y = zext " + ty + " " + p + "b to i32")
+        mut lane := i
+        mut elem := "i16"
+        if mulhi:
+            list_push(out, "  " + p + "m = mul i32 " + p + "x, " + p + "y")
+            list_push(out, "  " + p + "h = lshr i32 " + p + "m, 16")
+            list_push(out, "  " + p + "r = trunc i32 " + p + "h to i16")
+        else:
+            list_push(out, "  " + p + "d = sub i32 " + p + "x, " + p + "y")
+            list_push(out, "  " + p + "neg = sub i32 0, " + p + "d")
+            list_push(out, "  " + p + "lt = icmp slt i32 " + p + "d, 0")
+            list_push(out, "  " + p + "abs = select i1 " + p + "lt, i32 " + p + "neg, i32 " + p + "d")
+            list_push(out, "  " + p + "sum = add i32 " + acc + ", " + p + "abs")
+            acc = p + "sum"
+            if i % 8 != 7:
+                continue
+            list_push(out, "  " + p + "r = zext i32 " + acc + " to i64")
+            lane = i / 8
+            acc = "0"
+            elem = "i64"
+        mut dst := p + "vec"
+        if lane == groups - 1:
+            dst = str_concat(lhs, "")
+        list_push(out, "  " + dst + " = insertelement " + result_ty + " " + vec + ", " + elem + " " + p + "r, i64 " + int_to_str(lane))
+        vec = str_concat(dst, "")
+    return true
+
 def ll_ir_has_modern_syntax(lines: List[Str]) -> Bool:
     mut i := 0
     n := len(lines)
     while i < n:
         ln := lines[i]
+        if str_contains(ln, " optnone ") || str_contains(ln, "@llvm.vector.reduce.f") || str_contains(ln, ".pmulhu.w(") || str_contains(ln, ".psad.bw(") || str_contains(ln, ".pmovmskb") || str_contains(ln, ".pshuf.b"):
+            return true
         if str_contains(ln, "icmp samesign ") || str_contains(ln, "!\"branch_weights\", !\"expected\"") || str_contains(ln, "captures(") || str_contains(ln, "splat (") || str_contains(ln, "range(") || str_contains(ln, "initializes(") || str_contains(ln, "nocreateundeforpoison") || str_contains(ln, "getelementptr inbounds nuw ") || str_contains(ln, "getelementptr nuw ") || str_contains(ln, "getelementptr nusw ") || str_contains(ln, "trunc nuw ") || str_contains(ln, "trunc nsw ") || str_contains(ln, "@llvm.lifetime.start.p0(ptr") || str_contains(ln, "@llvm.lifetime.end.p0(ptr"):
             return true
         i = i + 1
@@ -298,6 +432,11 @@ def ll_normalize_llvm_compat_lines(lines: List[Str]) -> List[Str]:
     n := len(lines)
     while i < n:
         mut ln := lines[i]
+        if str_starts_with(ln, "attributes "):
+            ln = str_replace(ln, " optnone ", " ")
+        if str_contains(ln, "@llvm.") && ll_expand_lane_call(ln, out):
+            i = i + 1
+            continue
         if str_starts_with(ln, "!") && str_contains(ln, "!\"branch_weights\", !\"expected\""):
             ln = str_replace(ln, ", !\"expected\"", "")
         if str_contains(ln, " = icmp samesign "):
@@ -894,11 +1033,67 @@ def ll_expand_vector_reductions_lines(lines: List[Str]) -> List[Str]:
             i = i + 1
     return out
 
+# Residual fixed-vector arguments/results cross translated call boundaries as
+# packed integers. Spill only SSA values, never widen an input memory access.
+def ll_pack_vector_edges(lines: List[Str]) -> List[Str]:
+    mut out := list_new()
+    for line in lines:
+        if !ll_vector_type(line):
+            list_push(out, line)
+            continue
+        tr := str_trim(line)
+        start := str_find(tr, "<")
+        end := str_find(tr, ">")
+        ty := str_substr(tr, start, end - start + 1)
+        vt := ll_parse_vec_ty(ty)
+        if len(vt) != 2 || vt[1] == "i1":
+            list_push(out, line)
+            continue
+        array := "[" + vt[0] + " x " + vt[1] + "]"
+        if str_contains(tr, "alloca " + ty) || str_contains(tr, "byval(" + ty + ")"):
+            list_push(out, str_replace(line, ty, array))
+            continue
+        mut width := ll_int_bit_width(vt[1])
+        if vt[1] == "float":
+            width = 32
+        elif vt[1] == "double":
+            width = 64
+        mut bits := width * str_to_int(vt[0])
+        if bits == 96:
+            bits = 128
+        if bits != 64 && bits != 128 && bits != 256:
+            list_push(out, line)
+            continue
+        packed := "i" + int_to_str(bits)
+        insert := str_contains(tr, " = insertelement ")
+        if insert || str_contains(tr, " = extractelement "):
+            args := ll_split_top_level(str_substr(tr, end + 1, str_len(tr) - end - 1))
+            idx := ll_split_type_and_val(args[len(args) - 1])[1]
+            if !ll_is_digit(str_substr(idx, 0, 1)) || str_to_int(idx) >= str_to_int(vt[0]):
+                list_push(out, line)
+                continue
+            lhs := str_substr(tr, 0, str_find(tr, " = "))
+            slot := lhs + ".packed"
+            ptr := lhs + ".element"
+            list_push(out, "  " + slot + " = alloca " + packed + ", align 16")
+            list_push(out, "  store " + packed + " " + args[0] + ", ptr " + slot)
+            list_push(out, "  " + ptr + " = getelementptr " + vt[1] + ", ptr " + slot + ", i64 " + idx)
+            if insert:
+                list_push(out, "  store " + args[1] + ", ptr " + ptr)
+                list_push(out, "  " + lhs + " = load " + packed + ", ptr " + slot)
+            else:
+                list_push(out, "  " + lhs + " = load " + vt[1] + ", ptr " + ptr)
+        elif str_starts_with(tr, "define ") || str_starts_with(tr, "ret ") || (str_contains(tr, "call ") && !str_contains(tr, "@llvm.")):
+            list_push(out, str_replace(line, ty, packed))
+        else:
+            list_push(out, line)
+    return out
+
 def ll_expand_vector_reductions(in_path: Str, out_path: Str) -> Bool:
     lines := ll_read_all_lines(in_path)
     if len(lines) == 0:
         return false
-    rewritten := ll_expand_vector_reductions_lines(ll_lower_vector_memory(lines))
+    rewritten := ll_pack_vector_edges(ll_expand_vector_reductions_lines(ll_lower_vector_memory(lines)))
     fp := fopen(out_path, "w")
     unsafe:
         if ptr_is_null(fp as Ptr[U8]):
@@ -1788,6 +1983,8 @@ def ll_emit_global_init_val(m: LLModule, ty_in: Str, val_in: Str, off: Int, stmt
                     list_push(stmts, str_concat("    _st64(g + ", str_concat(int_to_str(off), str_concat(", _c2lpp_wglob_get(", str_concat(int_to_str(wgid), str_concat(", g + ", str_concat(int_to_str(goff), "))")))))))
                 else:
                     list_push(stmts, str_concat("    _st64(g + ", str_concat(int_to_str(off), str_concat(", g + ", str_concat(int_to_str(goff), ")")))))
+            elif map_has(m.extern_globals, val):
+                list_push(stmts, "    _st64(g + " + int_to_str(off) + ", " + ll_global_accessor_name(val) + "())")
             elif map_has(m.func_ids, val):
                 fid := map_get(m.func_ids, val)
                 if !m.freestanding && str_starts_with(val, "@_R") && str_contains(val, "4core3fmt5Write") && m.func_is_defined[fid] == 1:
@@ -1803,7 +2000,9 @@ def ll_emit_global_init_val(m: LLModule, ty_in: Str, val_in: Str, off: Int, stmt
             gep := ll_eval_const_gep(m, val)
             bsym := gep[0]
             boff := str_to_int(gep[1])
-            if map_has(m.global_offsets, bsym):
+            if map_has(m.extern_globals, bsym):
+                list_push(stmts, "    _st64(g + " + int_to_str(off) + ", " + ll_global_accessor_name(bsym) + "() + " + int_to_str(boff) + ")")
+            elif map_has(m.global_offsets, bsym):
                 if map_has(m.weak_globals, bsym):
                     wgid := map_get(m.weak_global_ids, bsym)
                     bgoff := map_get(m.global_offsets, bsym)
@@ -2089,7 +2288,7 @@ def ll_line_uses_global(m: LLModule, s: Str) -> Bool:
     return false
 
 def ll_access_size(m: LLModule, ty: Str) -> Int:
-    if str_starts_with(ty, "{") || ty == "i256":
+    if str_starts_with(ty, "{") || str_starts_with(ty, "%") || str_starts_with(ty, "[") || ty == "i256":
         return ll_sizeof(m.tenv, ty)
     if ty == "i1" || ty == "i8":
         return 1
@@ -2920,7 +3119,12 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     ll_emit_coalesced_chk(m, facts, num_bbs, sptr, p_raw, st_sz, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, record_entry, entry_checked, entry_checked_keys, out)
                 if str_starts_with(s, "store atomic "):
                     list_push(out, ind + "_atomic_lock()\n")
-                if str_starts_with(sty, "{") || sty == "i256":
+                if str_starts_with(sty, "[") && str_starts_with(vv[1], "c\""):
+                    # Local array stores must overwrite zero bytes too.
+                    bytes := ll_decode_c_bytes(vv[1])
+                    for bi in 0..min(len(bytes), st_sz):
+                        list_push(out, ind + "_st8((" + sptr + ") + " + int_to_str(bi) + ", " + int_to_str(bytes[bi]) + ")\n")
+                elif str_starts_with(sty, "{") || sty == "i256" || (str_starts_with(sty, "%") && str_starts_with(vv[1], "{")):
                     mut fields := ll_struct_fields(m.tenv, sty)
                     mut values := list_new()
                     if sty == "i256":
@@ -5635,6 +5839,8 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(call_s, "\n")))))
             if str_starts_with(ret_ty, "{") || ret_ty == "i128":
                 list_push(out, str_concat(ind, str_concat(lhs, "_1 = _ret1_get()\n")))
+                if str_starts_with(ret_ty, "{ i128,"):
+                    list_push(out, ind + lhs + "_2 = _ret2_get()\n")
         else:
             list_push(out, str_concat(ind, str_concat(call_s, "\n")))
         return
@@ -5728,6 +5934,8 @@ def ll_translate_file_opts(ll_path: Str, out_path: Str, safety_mode: Bool, frees
 def ll_is_abi_only_vec_line(line: Str) -> Bool:
     tr := str_trim(line)
     if str_starts_with(tr, "declare "):
+        return true
+    if str_contains(tr, " = alloca { <2 x ") || str_contains(tr, " = load { <2 x ") || str_starts_with(tr, "store { <2 x "):
         return true
     if str_contains(tr, " = alloca <"):
         return true
@@ -5828,6 +6036,9 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     mut vi_chk := 0
     while vi_chk < len(raw_lines):
         rln := raw_lines[vi_chk]
+        if str_contains(rln, " invoke ") && (str_starts_with(str_trim(rln), "invoke ") || str_contains(rln, " = invoke ")):
+            print_str("FAIL: unsupported raw LLVM invoke, use c2lpp-cxx -fexceptions for host exception adapters")
+            return 1
         # Let LLVM canonicalize compact function bodies before the line parser.
         if str_starts_with(rln, "define ") && str_ends_with(str_trim(rln), "}"):
             return LL_NEEDS_SCALARIZATION
@@ -6262,9 +6473,15 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             rust_fmt = true
         if str_starts_with(sym, "@_ZSt9use_facetISt5ctypeIcE"):
             uses_facet = true
-    if !freestanding && (uses_facet || rust_fmt || map_has(m.extern_defined, "@dlsym")):
+    uses_catch := map_has(m.extern_defined, "@__cxa_begin_catch")
+    if !freestanding && (uses_catch || uses_facet || rust_fmt || map_has(m.extern_defined, "@dlsym")):
         if no_runtime && !map_has(m.extern_defined, "@dlsym"):
             fputs("extern \"C\":\n    def dlsym(handle: Int, name: Int) -> Int\n\n", fp)
+        if uses_catch:
+            fputs("extern \"C\":\n", fp)
+            for meth in ["_ZNKSt13runtime_error4whatEv", "_ZNKSt11logic_error4whatEv", "_ZNKSt9exception4whatEv"]:
+                if !map_has(m.func_ids, "@" + meth):
+                    fputs("    def " + meth + "(obj: Int) -> Int\n", fp)
         if uses_facet:
             fputs("extern \"C\":\n    def _ZNKSt5ctypeIcE10do_toupperEc(obj: Int, ch: Int) -> Int\n    def _ZNKSt5ctypeIcE10do_tolowerEc(obj: Int, ch: Int) -> Int\n\n", fp)
         fputs("def _host_symbol_" + unit_id + "(name: Str) -> Int:\n", fp)
@@ -6749,6 +6966,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             for name in ["sqrt", "sin", "cos", "tan", "floor", "ceil", "fabs", "exp", "log", "log10"]:
                 fputs("    if _fp != 0 && _fp == _host_symbol_" + unit_id + "(\"" + name + "\"):\n", fp)
                 fputs("        return " + name + "(_a0)\n", fp)
+        if !freestanding && sig == "i_i" && uses_catch:
+            for meth in ["_ZNKSt13runtime_error4whatEv", "_ZNKSt11logic_error4whatEv", "_ZNKSt9exception4whatEv"]:
+                fputs("    if _fp != 0 && _fp == _host_symbol_" + unit_id + "(\"" + meth + "\"):\n", fp)
+                fputs("        return " + meth + "(_a0)\n", fp)
         if !freestanding && sig == "i_ii" && uses_facet:
             for name in ["_ZNKSt5ctypeIcE10do_toupperEc", "_ZNKSt5ctypeIcE10do_tolowerEc"]:
                 fputs("    if _fp != 0 && _fp == _host_symbol_" + unit_id + "(\"" + name + "\"):\n", fp)

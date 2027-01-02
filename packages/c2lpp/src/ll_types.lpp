@@ -931,18 +931,14 @@ def ll_emit_cpp_abi_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool, d
                     fputs("    r := dlsym(0, b)\n", fp)
                     fputs("    buf_free(b)\n", fp)
                     fputs("    return r\n\n", fp)
-    if !map_has(defined_syms, "@_ZTVN10__cxxabiv117__class_type_infoE"):
-        fputs("def __c2lpp_ga__ZTVN10__cxxabiv117__class_type_infoE() -> Int:\n", fp)
-        fputs("    unsafe:\n", fp)
-        fputs("        return static_zero_buf(9014, 128)\n\n", fp)
-    if !map_has(defined_syms, "@_ZTVN10__cxxabiv120__si_class_type_infoE"):
-        fputs("def __c2lpp_ga__ZTVN10__cxxabiv120__si_class_type_infoE() -> Int:\n", fp)
-        fputs("    unsafe:\n", fp)
-        fputs("        return static_zero_buf(9015, 128)\n\n", fp)
-    if !map_has(defined_syms, "@_ZTVN10__cxxabiv121__vmi_class_type_infoE"):
-        fputs("def __c2lpp_ga__ZTVN10__cxxabiv121__vmi_class_type_infoE() -> Int:\n", fp)
-        fputs("    unsafe:\n", fp)
-        fputs("        return static_zero_buf(9016, 128)\n\n", fp)
+        # Itanium RTTI objects need native address points for __dynamic_cast.
+        if need_stream_dlsym:
+            for vt in ["_ZTVN10__cxxabiv117__class_type_infoE", "_ZTVN10__cxxabiv120__si_class_type_infoE", "_ZTVN10__cxxabiv121__vmi_class_type_infoE"]:
+                if !map_has(defined_syms, "@" + vt):
+                    fputs("def __c2lpp_ga_" + vt + "() -> Int:\n", fp)
+                    fputs("    p := calloc(1, " + int_to_str(str_len(vt) + 1) + ")\n", fp)
+                    fputs("    _copy_str(p, \"" + vt + "\", " + int_to_str(str_len(vt)) + ")\n", fp)
+                    fputs("    addr := dlsym(0, p)\n    free(p)\n    return addr\n\n", fp)
     if !map_has(defined_syms, "@__cxa_guard_acquire"):
         fputs("def __cxa_guard_acquire(guard_ptr: Int) -> Int:\n", fp)
         fputs("    if _ld8(guard_ptr) != 0:\n", fp)
