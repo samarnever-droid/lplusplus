@@ -302,12 +302,123 @@ def ll_expand_lane_call(line: Str, out: List[Str]) -> Bool:
     args := ll_split_top_level(str_substr(call, lp + 1, rp - lp - 1))
     if len(args) < 1:
         return false
-    last := ll_split_type_and_val(args[len(args) - 1])
-    vt := ll_parse_vec_ty(last[0])
+    mut varg := ll_split_type_and_val(args[len(args) - 1])
+    mut vt := ll_parse_vec_ty(varg[0])
+    if len(vt) != 2:
+        varg = ll_split_type_and_val(args[0])
+        vt = ll_parse_vec_ty(varg[0])
     if len(vt) != 2:
         return false
     n := str_to_int(vt[0])
     ty := vt[1]
+    if name == "@llvm.x86.sse41.dpps" || name == "@llvm.x86.sse41.dppd" || name == "@llvm.x86.avx.dp.ps.256":
+        if len(args) < 3:
+            return false
+        imm_tv := ll_split_type_and_val(args[2])
+        imm := ll_parse_int_str(imm_tv[1])
+        mut half_n := n
+        if name == "@llvm.x86.avx.dp.ps.256":
+            half_n = 4
+        mut vec := "poison"
+        mut out_idx := 0
+        mut base := 0
+        while base < n:
+            mut acc := "0.0"
+            mut has_term := false
+            for j in 0..half_n:
+                if ((imm >> (4 + j)) & 1) != 0:
+                    p := stem + ".dp" + int_to_str(base + j)
+                    list_push(out, "  " + p + "a = extractelement " + args[0] + ", i64 " + int_to_str(base + j))
+                    list_push(out, "  " + p + "b = extractelement " + args[1] + ", i64 " + int_to_str(base + j))
+                    list_push(out, "  " + p + "m = fmul " + ty + " " + p + "a, " + p + "b")
+                    if !has_term:
+                        acc = p + "m"
+                        has_term = true
+                    else:
+                        list_push(out, "  " + p + "s = fadd " + ty + " " + acc + ", " + p + "m")
+                        acc = p + "s"
+            for j in 0..half_n:
+                mut lane_val := "0.0"
+                if ((imm >> j) & 1) != 0:
+                    lane_val = acc
+                mut dst := stem + ".dv" + int_to_str(out_idx)
+                if out_idx == n - 1:
+                    dst = str_concat(lhs, "")
+                list_push(out, "  " + dst + " = insertelement " + varg[0] + " " + vec + ", " + ty + " " + lane_val + ", i64 " + int_to_str(out_idx))
+                vec = str_concat(dst, "")
+                out_idx = out_idx + 1
+            base = base + half_n
+        return true
+    if name == "@llvm.x86.sse41.pblendvb" || name == "@llvm.x86.avx2.pblendvb":
+        if len(args) < 3:
+            return false
+        mut vec := "poison"
+        for i in 0..n:
+            p := stem + ".bl" + int_to_str(i)
+            list_push(out, "  " + p + "a = extractelement " + args[0] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "b = extractelement " + args[1] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "m = extractelement " + args[2] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "c = icmp slt " + ty + " " + p + "m, 0")
+            list_push(out, "  " + p + "r = select i1 " + p + "c, " + ty + " " + p + "b, " + ty + " " + p + "a")
+            mut dst := p + "vec"
+            if i == n - 1:
+                dst = str_concat(lhs, "")
+            list_push(out, "  " + dst + " = insertelement " + varg[0] + " " + vec + ", " + ty + " " + p + "r, i64 " + int_to_str(i))
+            vec = str_concat(dst, "")
+        return true
+    if str_starts_with(name, "@llvm.smin.v") || str_starts_with(name, "@llvm.smax.v") || str_starts_with(name, "@llvm.umin.v") || str_starts_with(name, "@llvm.umax.v"):
+        if len(args) < 2:
+            return false
+        mut cmp := "slt"
+        if str_starts_with(name, "@llvm.smax.v"):
+            cmp = "sgt"
+        elif str_starts_with(name, "@llvm.umin.v"):
+            cmp = "ult"
+        elif str_starts_with(name, "@llvm.umax.v"):
+            cmp = "ugt"
+        mut vec := "poison"
+        for i in 0..n:
+            p := stem + ".mm" + int_to_str(i)
+            list_push(out, "  " + p + "a = extractelement " + args[0] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "b = extractelement " + args[1] + ", i64 " + int_to_str(i))
+            list_push(out, "  " + p + "c = icmp " + cmp + " " + ty + " " + p + "a, " + p + "b")
+            list_push(out, "  " + p + "r = select i1 " + p + "c, " + ty + " " + p + "a, " + ty + " " + p + "b")
+            mut dst := p + "vec"
+            if i == n - 1:
+                dst = str_concat(lhs, "")
+            list_push(out, "  " + dst + " = insertelement " + varg[0] + " " + vec + ", " + ty + " " + p + "r, i64 " + int_to_str(i))
+            vec = str_concat(dst, "")
+        return true
+    if name == "@llvm.x86.ssse3.phadd.d.128" || name == "@llvm.x86.avx2.phadd.d" || name == "@llvm.x86.ssse3.phadd.w.128" || name == "@llvm.x86.avx2.phadd.w" || name == "@llvm.x86.ssse3.phsub.d.128" || name == "@llvm.x86.avx2.phsub.d" || name == "@llvm.x86.ssse3.phsub.w.128" || name == "@llvm.x86.avx2.phsub.w":
+        if len(args) < 2:
+            return false
+        mut op := "add"
+        if str_contains(name, "phsub"):
+            op = "sub"
+        mut lane_half := n
+        if str_contains(name, "avx2."):
+            lane_half = n / 2
+        q := lane_half / 2
+        mut vec := "poison"
+        mut out_idx := 0
+        mut base := 0
+        while base < n:
+            for src_i in 0..2:
+                src_arg := args[src_i]
+                for k in 0..q:
+                    p := stem + ".ph" + int_to_str(out_idx)
+                    list_push(out, "  " + p + "a = extractelement " + src_arg + ", i64 " + int_to_str(base + 2 * k))
+                    list_push(out, "  " + p + "b = extractelement " + src_arg + ", i64 " + int_to_str(base + 2 * k + 1))
+                    list_push(out, "  " + p + "r = " + op + " " + ty + " " + p + "a, " + p + "b")
+                    mut dst := p + "vec"
+                    if out_idx == n - 1:
+                        dst = str_concat(lhs, "")
+                    list_push(out, "  " + dst + " = insertelement " + varg[0] + " " + vec + ", " + ty + " " + p + "r, i64 " + int_to_str(out_idx))
+                    vec = str_concat(dst, "")
+                    out_idx = out_idx + 1
+            base = base + lane_half
+        return true
+    last := varg
     if name == "@llvm.x86.sse2.pmovmskb.128" || name == "@llvm.x86.avx2.pmovmskb":
         mut mask := "0"
         for i in 0..n:
@@ -414,12 +525,69 @@ def ll_expand_lane_call(line: Str, out: List[Str]) -> Bool:
         vec = str_concat(dst, "")
     return true
 
+def ll_expand_shufflevector(line: Str, out: List[Str]) -> Bool:
+    eq := str_find(line, " = shufflevector ")
+    if eq < 0:
+        return false
+    lhs := str_trim(str_substr(line, 0, eq))
+    rest := str_trim(str_substr(line, eq + 17, str_len(line) - eq - 17))
+    parts := ll_split_top_level(rest)
+    if len(parts) != 3:
+        return false
+    v0 := ll_split_type_and_val(parts[0])
+    v1 := ll_split_type_and_val(parts[1])
+    mask_tv := ll_split_type_and_val(parts[2])
+    in_vt := ll_parse_vec_ty(v0[0])
+    m_vt := ll_parse_vec_ty(mask_tv[0])
+    if len(in_vt) != 2 || len(m_vt) != 2:
+        return false
+    in_n := str_to_int(in_vt[0])
+    out_n := str_to_int(m_vt[0])
+    if in_n == out_n:
+        return false
+    elem_ty := in_vt[1]
+    out_ty := "<" + int_to_str(out_n) + " x " + elem_ty + ">"
+    mval := str_trim(mask_tv[1])
+    mut idxs := list_new()
+    if mval == "zeroinitializer":
+        for i in 0..out_n:
+            list_push(idxs, "0")
+    elif str_starts_with(mval, "<") && str_ends_with(mval, ">"):
+        inner := str_trim(str_substr(mval, 1, str_len(mval) - 2))
+        for tok in ll_split_top_level(inner):
+            tv := ll_split_type_and_val(tok)
+            list_push(idxs, str_trim(tv[1]))
+    else:
+        return false
+    if len(idxs) != out_n:
+        return false
+    stem := "%c2shuf." + int_to_str(ll_fn_id_hash(lhs))
+    mut vec := "poison"
+    for i in 0..out_n:
+        idx_s := idxs[i]
+        mut elem_v := "poison"
+        if idx_s != "poison" && idx_s != "undef":
+            idx_v := str_to_int(idx_s)
+            p := stem + ".e" + int_to_str(i)
+            if idx_v >= 0 && idx_v < in_n:
+                list_push(out, "  " + p + " = extractelement " + parts[0] + ", i64 " + int_to_str(idx_v))
+                elem_v = p
+            elif idx_v >= in_n && idx_v < 2 * in_n:
+                list_push(out, "  " + p + " = extractelement " + parts[1] + ", i64 " + int_to_str(idx_v - in_n))
+                elem_v = p
+        mut dst := stem + ".v" + int_to_str(i)
+        if i == out_n - 1:
+            dst = str_concat(lhs, "")
+        list_push(out, "  " + dst + " = insertelement " + out_ty + " " + vec + ", " + elem_ty + " " + elem_v + ", i64 " + int_to_str(i))
+        vec = str_concat(dst, "")
+    return true
+
 def ll_ir_has_modern_syntax(lines: List[Str]) -> Bool:
     mut i := 0
     n := len(lines)
     while i < n:
         ln := lines[i]
-        if str_contains(ln, " optnone ") || str_contains(ln, "@llvm.vector.reduce.f") || str_contains(ln, ".pmulhu.w(") || str_contains(ln, ".psad.bw(") || str_contains(ln, ".pmovmskb") || str_contains(ln, ".pshuf.b"):
+        if str_contains(ln, " optnone ") || str_contains(ln, "@llvm.vector.reduce.f") || str_contains(ln, ".pmulhu.w(") || str_contains(ln, ".psad.bw(") || str_contains(ln, ".pmovmskb") || str_contains(ln, ".pshuf.b") || str_contains(ln, ".dpps(") || str_contains(ln, ".dppd(") || str_contains(ln, ".dp.ps.256(") || str_contains(ln, ".pblendvb(") || str_contains(ln, ".phadd.") || str_contains(ln, ".phsub.") || str_contains(ln, "@llvm.smin.v") || str_contains(ln, "@llvm.smax.v") || str_contains(ln, "@llvm.umin.v") || str_contains(ln, "@llvm.umax.v") || str_contains(ln, " = shufflevector "):
             return true
         if str_contains(ln, "icmp samesign ") || str_contains(ln, "!\"branch_weights\", !\"expected\"") || str_contains(ln, "captures(") || str_contains(ln, "splat (") || str_contains(ln, "range(") || str_contains(ln, "initializes(") || str_contains(ln, "nocreateundeforpoison") || str_contains(ln, "getelementptr inbounds nuw ") || str_contains(ln, "getelementptr nuw ") || str_contains(ln, "getelementptr nusw ") || str_contains(ln, "trunc nuw ") || str_contains(ln, "trunc nsw ") || str_contains(ln, "@llvm.lifetime.start.p0(ptr") || str_contains(ln, "@llvm.lifetime.end.p0(ptr"):
             return true
@@ -435,6 +603,9 @@ def ll_normalize_llvm_compat_lines(lines: List[Str]) -> List[Str]:
         if str_starts_with(ln, "attributes "):
             ln = str_replace(ln, " optnone ", " ")
         if str_contains(ln, "@llvm.") && ll_expand_lane_call(ln, out):
+            i = i + 1
+            continue
+        if str_contains(ln, " = shufflevector ") && ll_expand_shufflevector(ln, out):
             i = i + 1
             continue
         if str_starts_with(ln, "!") && str_contains(ln, "!\"branch_weights\", !\"expected\""):
