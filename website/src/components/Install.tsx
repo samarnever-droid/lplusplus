@@ -15,7 +15,7 @@ const TABS = [
       { p: "", t: "  [3/3] adding ~/.lpp/bin to user PATH ....... ok", c: "text-white/45" },
       { p: "", t: "", c: "" },
       { p: "PS>", t: "lpp -v && keel --version", c: "text-white" },
-      { p: "", t: "L++ Compiler v0.3.2 | keel 0.3.2", c: "text-acid" },
+      { p: "", t: "L++ Compiler v0.4.2 | keel 0.4.2", c: "text-acid" },
     ],
   },
   {
@@ -29,7 +29,7 @@ const TABS = [
       { p: "", t: "  [3/3] staged in ~/.lpp/bin ................. ok", c: "text-white/45" },
       { p: "", t: "", c: "" },
       { p: "$", t: "lpp -v && keel --version", c: "text-white" },
-      { p: "", t: "L++ Compiler v0.3.2 | keel 0.3.2", c: "text-acid" },
+      { p: "", t: "L++ Compiler v0.4.2 | keel 0.4.2", c: "text-acid" },
     ],
   },
   {

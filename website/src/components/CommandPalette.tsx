@@ -16,7 +16,7 @@ interface PaletteItem {
   id: string;
   title: string;
   subtitle: string;
-  category: "Pages" | "Keel CLI" | "Language v0.3.2" | "Stdlib";
+  category: "Pages" | "Keel CLI" | "Language v0.4.2" | "Stdlib";
   href?: string;
   copy?: string;
 }
@@ -37,12 +37,12 @@ const ITEMS: PaletteItem[] = [
   { id: "k-publish", title: "keel publish", subtitle: "Pack SHA-256 tarball, commit, and push release", category: "Keel CLI", copy: "keel publish" },
   { id: "k-verify", title: "keel verify", subtitle: "Audit SHA-256 checksums of all locked artifacts", category: "Keel CLI", copy: "keel verify" },
 
-  { id: "l-pure", title: "@pure & @deny(fs, net, exec, ffi, unsafe)", subtitle: "Compile-time transitive capability sandboxing (zero runtime cost)", category: "Language v0.3.2", href: "/#playground" },
-  { id: "l-slice", title: "String Slicing: s[a..b], s[a..=b], s[..b], s[a..]", subtitle: "Desugared to str_substr across MIR, Cranelift, LLVM, WASM", category: "Language v0.3.2", href: "/#playground" },
-  { id: "l-fn", title: "Function Types: fn(Int, Int) -> Int", subtitle: "First-class function & closure type annotations", category: "Language v0.3.2", href: "/#syntax" },
-  { id: "l-ternary", title: "Ternary: a if cond else b", subtitle: "Short-circuiting conditional expressions", category: "Language v0.3.2", href: "/#playground" },
-  { id: "l-power", title: "Power & Bitwise: **, **=, ~, &=, |=, ^=, <<=, >>=", subtitle: "Integer & float exponentiation plus MIR algebraic simplification", category: "Language v0.3.2", href: "/#playground" },
-  { id: "l-kernel", title: "Bare-Metal Kernels (--target x86_64-unknown-none)", subtitle: "Ptr[T], volatile MMIO, port I/O, @export_name, --multiboot2", category: "Language v0.3.2", href: "/#playground" },
+  { id: "l-pure", title: "@pure & @deny(fs, net, exec, ffi, unsafe)", subtitle: "Compile-time transitive capability sandboxing (zero runtime cost)", category: "Language v0.4.2", href: "/#playground" },
+  { id: "l-slice", title: "String Slicing: s[a..b], s[a..=b], s[..b], s[a..]", subtitle: "Desugared to str_substr across MIR, Cranelift, LLVM, WASM", category: "Language v0.4.2", href: "/#playground" },
+  { id: "l-fn", title: "Function Types: fn(Int, Int) -> Int", subtitle: "First-class function & closure type annotations", category: "Language v0.4.2", href: "/#syntax" },
+  { id: "l-ternary", title: "Ternary: a if cond else b", subtitle: "Short-circuiting conditional expressions", category: "Language v0.4.2", href: "/#playground" },
+  { id: "l-power", title: "Power & Bitwise: **, **=, ~, &=, |=, ^=, <<=, >>=", subtitle: "Integer & float exponentiation plus MIR algebraic simplification", category: "Language v0.4.2", href: "/#playground" },
+  { id: "l-kernel", title: "Bare-Metal Kernels (--target x86_64-unknown-none)", subtitle: "Ptr[T], volatile MMIO, port I/O, @export_name, --multiboot2", category: "Language v0.4.2", href: "/#playground" },
 
   { id: "s-webview", title: "webview_window_create(title, w, h, flags)", subtitle: "Native OS WebView2 / WKWebView / WebKitGTK desktop GUI", category: "Stdlib", href: "/#stdlib" },
   { id: "s-file", title: "file_open(path, flags)", subtitle: "Bitflags: 1=O_SYNC, 2=O_EXCL, 4=truncate, 8=read-only", category: "Stdlib", href: "/#stdlib" },
@@ -115,7 +115,7 @@ export default function CommandPalette({
         return <Sparkles className="h-4 w-4 text-[#a78bfa]" />;
       case "Keel CLI":
         return <Terminal className="h-4 w-4 text-emerald-400" />;
-      case "Language v0.3.2":
+      case "Language v0.4.2":
         return <Shield className="h-4 w-4 text-sky-400" />;
       case "Stdlib":
         return <BookOpen className="h-4 w-4 text-amber-400" />;
@@ -198,7 +198,7 @@ export default function CommandPalette({
             <div className="flex items-center justify-between border-t border-white/10 bg-[#09090b]/80 px-4 py-2 font-mono text-[11px] text-zinc-500">
               <span className="inline-flex items-center gap-2">
                 <Code2 className="h-3.5 w-3.5 text-[#a78bfa]" />
-                L++ v0.3.2 Quick Jump
+                L++ v0.4.2 Quick Jump
               </span>
               <span className="hidden sm:inline">↑↓ navigate · ↵ select · esc close</span>
             </div>

@@ -47,7 +47,7 @@ def main():
   {
     id: "slicing",
     label: "String Slicing & Ternary",
-    tag: "v0.3.2 ergonomics",
+    tag: "v0.4.2 ergonomics",
     code: `def main():
     s := "hello_world"
     print_str(s[0..5])
@@ -270,7 +270,7 @@ export default function Playground() {
           kicker="Interactive Playground"
           title={
             <>
-              Try L++ v0.3.2 <span className="text-[#a78bfa]">right here</span>
+              Try L++ v0.4.2 <span className="text-[#a78bfa]">right here</span>
             </>
           }
           desc="Edit live snippets, test @pure/@deny capability rules, generate instant short share links, and save full programs to your account."
@@ -362,7 +362,7 @@ export default function Playground() {
                   )}
                   <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400">
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    v0.3.2
+                    v0.4.2
                   </span>
                 </div>
               </div>

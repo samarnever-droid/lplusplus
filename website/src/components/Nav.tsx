@@ -79,7 +79,7 @@ export default function Nav({ onOpenRegistry, onOpenAuth }: NavProps) {
             L++
           </span>
           <span className="hidden rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-zinc-400 sm:inline-block">
-            v0.3.2
+            v0.4.2
           </span>
         </a>
 

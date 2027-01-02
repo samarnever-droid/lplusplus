@@ -142,7 +142,7 @@ export default function Hero() {
               className="group inline-flex items-center gap-2 rounded-full border border-[#6c47ff]/35 bg-[#6c47ff]/10 px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-[#6c47ff]/60 hover:bg-[#6c47ff]/15"
             >
               <span className="h-2 w-2 rounded-full bg-[#8b6bff] animate-pulse-dot" />
-              <span className="font-mono text-[#a78bfa]">v0.3.2</span>
+              <span className="font-mono text-[#a78bfa]">v0.4.2</span>
               <span className="text-zinc-500">·</span>
               <span>@pure/@deny Security, Algebraic MIR &amp; Keel</span>
               <ArrowRight className="h-3.5 w-3.5 text-[#a78bfa] transition-transform group-hover:translate-x-0.5" />
