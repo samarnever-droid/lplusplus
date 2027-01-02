@@ -641,12 +641,21 @@ def translate_ir_module_unit(path: Str, output: Str, safety: Bool, freestanding:
         return 1
     scalar := dir + "/scalar.ll"
     scalar_red := dir + "/scalar_red.ll"
+    compat := dir + "/compat.ll"
     mut source := path
     if !str_starts_with(path, "/"):
         source = cwd() + "/" + path
-    cmd := ["opt", "-S", "-passes=scalarizer", "-scalarize-load-store", "-o", str_concat(scalar, ""), source]
+    mut opt_in := str_concat(source, "")
+    used_compat := ll_normalize_llvm_compat_file(source, compat)
+    if used_compat:
+        opt_in = str_concat(compat, "")
+    cmd := ["opt", "-S", "-passes=scalarizer", "-scalarize-load-store", "-o", str_concat(scalar, ""), str_concat(opt_in, "")]
+    mut opt_rc := exec_argv(cmd)
+    if opt_rc != 0 && used_compat:
+        # Newer opt (LLVM 21+) may prefer original IR syntax over normalized LLVM 18 compat IR.
+        opt_rc = exec_argv(["opt", "-S", "-passes=scalarizer", "-scalarize-load-store", "-o", str_concat(scalar, ""), str_concat(source, "")])
     mut result := 1
-    if exec_argv(cmd) == 0:
+    if opt_rc == 0:
         result = ll_translate_file_unit(scalar, output, safety, freestanding, unit_id, no_runtime)
         if result == LL_NEEDS_SCALARIZATION:
             if ll_expand_vector_reductions(scalar, scalar_red):
@@ -657,6 +666,8 @@ def translate_ir_module_unit(path: Str, output: Str, safety: Bool, freestanding:
                 result = 1
     else:
         print_str("FAIL: vector IR requires compatible LLVM opt on PATH or scalar IR compiled with -fno-vectorize -fno-slp-vectorize")
+    if used_compat:
+        remove(compat)
     remove(scalar)
     rmdir(dir)
     return result
