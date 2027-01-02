@@ -6839,7 +6839,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             rust_fmt = true
         if str_starts_with(sym, "@_ZSt9use_facetISt5ctypeIcE"):
             uses_facet = true
-    uses_catch := map_has(m.extern_defined, "@__cxa_begin_catch")
+    uses_catch := map_has(m.extern_defined, "@__cxa_begin_catch") || map_has(m.extern_defined, "@_c2lpp_eh_begin_catch")
     if !freestanding && (uses_catch || uses_facet || rust_fmt || map_has(m.extern_defined, "@dlsym")):
         if no_runtime && !map_has(m.extern_defined, "@dlsym"):
             fputs("extern \"C\":\n    def dlsym(handle: Int, name: Int) -> Int\n\n", fp)
@@ -7142,6 +7142,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             af_i = af_i + 1
 
     if str_len(unit_id) > 0 && no_runtime && !freestanding:
+        for rfid in 1..len(m.func_id_to_name):
+            rfsym := m.func_id_to_name[rfid]
+            if map_has(m.addr_taken, rfsym) && m.func_is_defined[rfid] == 0 && map_has(m.extern_defined, rfsym) && m.func_sigs[rfid] == "v_i":
+                fputs("def _ext_dtor_" + unit_id + "_" + int_to_str(rfid) + "(arg: Int):\n    " + m.func_lpp_names[rfid] + "(arg)\n\n", fp)
         fputs("def _c2lpp_reg_fns_" + unit_id + "():\n", fp)
         mut reg_cnt := 0
         for rfid in 1..len(m.func_id_to_name):
@@ -7156,6 +7160,10 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                         fputs("    unsafe:\n        _fn_cap := " + m.func_lpp_names[rfid] + "\n", fp)
                         fputs("        _c2lpp_fn_reg(" + int_to_str(m.func_dispatch_ids[rfid]) + ", ptr_read[Int](_fn_cap as Ptr[Int]))\n", fp)
                         reg_cnt = reg_cnt + 1
+            elif map_has(m.addr_taken, rfsym) && m.func_is_defined[rfid] == 0 && map_has(m.extern_defined, rfsym) && m.func_sigs[rfid] == "v_i":
+                fputs("    unsafe:\n        _fn_cap := _ext_dtor_" + unit_id + "_" + int_to_str(rfid) + "\n", fp)
+                fputs("        _c2lpp_fn_reg(" + int_to_str(m.func_dispatch_ids[rfid]) + ", ptr_read[Int](_fn_cap as Ptr[Int]))\n", fp)
+                reg_cnt = reg_cnt + 1
         if reg_cnt == 0:
             fputs("    return\n", fp)
         fputs("\n", fp)

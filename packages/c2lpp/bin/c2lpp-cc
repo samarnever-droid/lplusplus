@@ -401,6 +401,13 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
         "__c2lpp_ga__ZSt4cerr",
         "__c2lpp_ga__ZSt4clog",
         "_c2lpp_cpuid",
+        "_c2lpp_eh_push",
+        "_c2lpp_eh_pop",
+        "_c2lpp_eh_throw",
+        "_c2lpp_eh_rethrow",
+        "_c2lpp_eh_resume",
+        "_c2lpp_eh_begin_catch",
+        "_c2lpp_eh_trigger_pad",
         "_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE",
     }
     needed = set()
@@ -526,7 +533,7 @@ def main():
                     "        }\n"
                     "    }\n"
                     "}\n"
-                    "static long _c2lpp_fn_lookup(long fid) {\n"
+                    "long _c2lpp_fn_lookup(long fid) {\n"
                     "    if (fid <= 4096) return 0;\n"
                     "    unsigned long s = ((unsigned long)fid) & 8191UL;\n"
                     "    for (int i = 0; i < 8192; i++) {\n"
@@ -640,8 +647,13 @@ def main():
                     "}\n"
                 )
             bridge += "#include <unistd.h>\n#include <sys/single_threaded.h>\n"
+            eh_syms = {
+                "_c2lpp_eh_push", "_c2lpp_eh_pop", "_c2lpp_eh_throw",
+                "_c2lpp_eh_rethrow", "_c2lpp_eh_resume", "_c2lpp_eh_begin_catch",
+                "_c2lpp_eh_trigger_pad",
+            }
             for accessor in native_globals:
-                if accessor in ("_c2lpp_cpuid", std_thread_sym):
+                if accessor in ("_c2lpp_cpuid", std_thread_sym) or accessor in eh_syms:
                     continue
                 symbol = accessor[len("__c2lpp_ga_"):]
                 if symbol.startswith("_Z"):
@@ -661,6 +673,178 @@ def main():
                 input=bridge, text=True,
             )
             extra_objs.append(str(bridge_obj))
+
+            if any(s in native_globals for s in eh_syms):
+                raw_compiler = "clang++"
+                eh_cap_ll = (
+                    "declare i32 @__gxx_personality_v0(...)\n"
+                    "declare void @__cxa_throw(ptr, ptr, ptr)\n"
+                    "declare void @__cxa_rethrow()\n"
+                    "define ptr @_c2lpp_eh_cap_throw(ptr %obj, ptr %tinfo, ptr %dtor) personality ptr @__gxx_personality_v0 {\n"
+                    "  invoke void @__cxa_throw(ptr %obj, ptr %tinfo, ptr %dtor) to label %ok unwind label %caught\n"
+                    "ok:\n  ret ptr null\n"
+                    "caught:\n  %pair = landingpad { ptr, i32 }\n    catch ptr null\n"
+                    "  %exc = extractvalue { ptr, i32 } %pair, 0\n  ret ptr %exc\n}\n"
+                    "define ptr @_c2lpp_eh_cap_rethrow() personality ptr @__gxx_personality_v0 {\n"
+                    "  invoke void @__cxa_rethrow() to label %ok unwind label %caught\n"
+                    "ok:\n  ret ptr null\n"
+                    "caught:\n  %pair = landingpad { ptr, i32 }\n    catch ptr null\n"
+                    "  %exc = extractvalue { ptr, i32 } %pair, 0\n  ret ptr %exc\n}\n"
+                )
+                eh_cap_obj = tmpdir / "c2lpp_eh_cap.o"
+                run_cmd(
+                    ["clang", "-x", "ir", "-Wno-override-module", "-fPIC", "-c", "-", "-o", str(eh_cap_obj)],
+                    input=eh_cap_ll, text=True,
+                )
+                extra_objs.append(str(eh_cap_obj))
+
+                eh_rt_cpp = (
+                    "#include <cxxabi.h>\n"
+                    "#include <typeinfo>\n"
+                    "#include <exception>\n"
+                    "#include <unwind.h>\n"
+                    "#include <setjmp.h>\n"
+                    "#include <stdint.h>\n"
+                    "#include <stddef.h>\n"
+                    "extern \"C\" {\n"
+                    "long _sp_get(void);\n"
+                    "void _sp_set(long);\n"
+                    "long _c2lpp_fn_lookup(long fid);\n"
+                    "void *_c2lpp_eh_cap_throw(void *obj, void *tinfo, void (*dtor)(void *));\n"
+                    "void *_c2lpp_eh_cap_rethrow(void);\n"
+                    "}\n"
+                    "struct _c2_eh_pad { void *exc; int sel; int _pad; };\n"
+                    "struct _c2_eh_frame {\n"
+                    "    _c2_eh_frame *prev;\n"
+                    "    jmp_buf jb;\n"
+                    "    long saved_sp;\n"
+                    "    _c2_eh_pad *pad_out;\n"
+                    "    int n_catches;\n"
+                    "    int has_cleanup;\n"
+                    "    void *catch_tis[16];\n"
+                    "    int catch_sels[16];\n"
+                    "};\n"
+                    "static thread_local _c2_eh_frame *_c2_eh_top = nullptr;\n"
+                    "static thread_local void *_c2_cur_exc = nullptr;\n"
+                    "static thread_local void *_c2_cur_obj = nullptr;\n"
+                    "static thread_local const std::type_info *_c2_cur_ti = nullptr;\n"
+                    "static thread_local void *_c2_cur_adj = nullptr;\n"
+                    "static thread_local int _c2_has_adj = 0;\n"
+                    "static bool _c2_try_match(_c2_eh_frame *f, const std::type_info *thr_ti, void *obj, int *out_sel, void **out_adj) {\n"
+                    "    for (int i = 0; i < f->n_catches; i++) {\n"
+                    "        const std::type_info *cti = (const std::type_info *)f->catch_tis[i];\n"
+                    "        if (!cti) { *out_sel = f->catch_sels[i]; *out_adj = obj; return true; }\n"
+                    "        void *adj = obj;\n"
+                    "        if (thr_ti && thr_ti->__is_pointer_p()) adj = *(void **)obj;\n"
+                    "        if (thr_ti && cti->__do_catch(thr_ti, &adj, 1)) {\n"
+                    "            *out_sel = f->catch_sels[i]; *out_adj = adj; return true;\n"
+                    "        }\n"
+                    "    }\n"
+                    "    return false;\n"
+                    "}\n"
+                    "static bool _c2_has_handler(const std::type_info *thr_ti, void *obj) {\n"
+                    "    for (_c2_eh_frame *f = _c2_eh_top; f; f = f->prev) {\n"
+                    "        int sel = 0; void *adj = nullptr;\n"
+                    "        if (_c2_try_match(f, thr_ti, obj, &sel, &adj)) return true;\n"
+                    "    }\n"
+                    "    return false;\n"
+                    "}\n"
+                    "static void _c2_dispatch(void *exc, const std::type_info *thr_ti, void *obj) {\n"
+                    "    while (_c2_eh_top) {\n"
+                    "        _c2_eh_frame *f = _c2_eh_top;\n"
+                    "        _c2_eh_top = f->prev;\n"
+                    "        int sel = 0; void *adj = obj;\n"
+                    "        bool matched = _c2_try_match(f, thr_ti, obj, &sel, &adj);\n"
+                    "        if (matched || f->has_cleanup) {\n"
+                    "            f->pad_out->exc = exc;\n"
+                    "            f->pad_out->sel = matched ? sel : 0;\n"
+                    "            _c2_cur_exc = exc;\n"
+                    "            _c2_cur_obj = obj;\n"
+                    "            _c2_cur_ti = thr_ti;\n"
+                    "            _c2_cur_adj = adj;\n"
+                    "            _c2_has_adj = matched ? 1 : 0;\n"
+                    "            _sp_set(f->saved_sp);\n"
+                    "            _longjmp(f->jb, 1);\n"
+                    "        }\n"
+                    "    }\n"
+                    "    std::terminate();\n"
+                    "}\n"
+                    "extern \"C\" {\n"
+                    "void *_c2lpp_eh_push(_c2_eh_frame *f, _c2_eh_pad *pad_out, int has_cleanup, int n_catches, void **tis, int *sels) {\n"
+                    "    f->prev = _c2_eh_top;\n"
+                    "    f->saved_sp = _sp_get();\n"
+                    "    f->pad_out = pad_out;\n"
+                    "    f->has_cleanup = has_cleanup;\n"
+                    "    f->n_catches = n_catches > 16 ? 16 : n_catches;\n"
+                    "    for (int i = 0; i < f->n_catches; i++) {\n"
+                    "        f->catch_tis[i] = tis[i];\n"
+                    "        f->catch_sels[i] = sels[i];\n"
+                    "    }\n"
+                    "    _c2_eh_top = f;\n"
+                    "    return (void *)&f->jb;\n"
+                    "}\n"
+                    "void _c2lpp_eh_pop(_c2_eh_frame *f) {\n"
+                    "    if (_c2_eh_top == f) _c2_eh_top = f->prev;\n"
+                    "}\n"
+                    "void _c2lpp_eh_trigger_pad(_c2_eh_frame *f, void *exc, int sel) {\n"
+                    "    while (_c2_eh_top && _c2_eh_top != f) _c2_eh_top = _c2_eh_top->prev;\n"
+                    "    if (_c2_eh_top == f) _c2_eh_top = f->prev;\n"
+                    "    f->pad_out->exc = exc;\n"
+                    "    f->pad_out->sel = sel;\n"
+                    "    _c2_cur_exc = exc;\n"
+                    "    _c2_has_adj = 0;\n"
+                    "    _sp_set(f->saved_sp);\n"
+                    "    _longjmp(f->jb, 1);\n"
+                    "}\n"
+                    "void _c2lpp_eh_throw(void *obj, void *tinfo, void *dtor_raw) {\n"
+                    "    void (*dtor)(void *) = nullptr;\n"
+                    "    if (dtor_raw) {\n"
+                    "        long nat = _c2lpp_fn_lookup((long)dtor_raw);\n"
+                    "        dtor = (void (*)(void *))(uintptr_t)(nat ? nat : (long)dtor_raw);\n"
+                    "    }\n"
+                    "    const std::type_info *ti = (const std::type_info *)tinfo;\n"
+                    "    if (!_c2_has_handler(ti, obj)) {\n"
+                    "        __cxxabiv1::__cxa_throw(obj, (std::type_info *)tinfo, dtor);\n"
+                    "    }\n"
+                    "    void *exc = _c2lpp_eh_cap_throw(obj, tinfo, dtor);\n"
+                    "    _c2_dispatch(exc, ti, obj);\n"
+                    "}\n"
+                    "void _c2lpp_eh_rethrow(void) {\n"
+                    "    const std::type_info *ti = __cxxabiv1::__cxa_current_exception_type();\n"
+                    "    void *obj = _c2_cur_obj;\n"
+                    "    if (!_c2_eh_top) __cxxabiv1::__cxa_rethrow();\n"
+                    "    void *exc = _c2lpp_eh_cap_rethrow();\n"
+                    "    if (!obj) obj = (void *)((char *)exc + 32);\n"
+                    "    _c2_dispatch(exc, ti, obj);\n"
+                    "}\n"
+                    "void _c2lpp_eh_resume(void *exc) {\n"
+                    "    if (_c2_eh_top && exc == _c2_cur_exc && _c2_cur_ti) {\n"
+                    "        _c2_dispatch(exc, _c2_cur_ti, _c2_cur_obj);\n"
+                    "    }\n"
+                    "    if (_c2_eh_top) {\n"
+                    "        const std::type_info *ti = __cxxabiv1::__cxa_current_exception_type();\n"
+                    "        void *obj = (void *)((char *)exc + 32);\n"
+                    "        _c2_dispatch(exc, ti, obj);\n"
+                    "    }\n"
+                    "    _Unwind_Resume((struct _Unwind_Exception *)exc);\n"
+                    "}\n"
+                    "void *_c2lpp_eh_begin_catch(void *exc) {\n"
+                    "    void *p = __cxxabiv1::__cxa_begin_catch(exc);\n"
+                    "    if (exc == _c2_cur_exc && _c2_has_adj) {\n"
+                    "        void *r = _c2_cur_adj;\n"
+                    "        _c2_has_adj = 0;\n"
+                    "        return r;\n"
+                    "    }\n"
+                    "    return p;\n"
+                    "}\n"
+                    "}\n"
+                )
+                eh_rt_obj = tmpdir / "c2lpp_eh_rt.o"
+                run_cmd(
+                    ["clang++", "-std=c++17", "-x", "c++", "-fPIC", "-c", "-", "-o", str(eh_rt_obj)],
+                    input=eh_rt_cpp, text=True,
+                )
+                extra_objs.append(str(eh_rt_obj))
 
         if units:
             rt_lpp = tmpdir / "c2lpp_rt.lpp"
