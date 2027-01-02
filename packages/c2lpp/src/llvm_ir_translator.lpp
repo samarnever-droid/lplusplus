@@ -5813,7 +5813,7 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         if !m.freestanding:
             mut cb := -1
             mut sig := "v_i"
-            if callee == "@atexit":
+            if callee == "@atexit" || callee == "@_ZSt13set_terminatePFvvE" || callee == "@_ZSt14set_unexpectedPFvvE" || callee == "@_ZSt15set_new_handlerPFvvE":
                 sig = "v_"
                 cb = 0
             elif callee == "@__cxa_atexit" || callee == "@__cxa_thread_atexit" || callee == "@__cxa_thread_atexit_impl":
@@ -5948,6 +5948,38 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
                     want_n = obs
             while len(arg_exprs) < want_n:
                 list_push(arg_exprs, "0")
+
+        # Lower Rust core::slice::memchr::{memchr_aligned,memrchr_aligned} directly so
+        # { i64, i64 } Option<usize> returns match without needing libstd.so RDX bridging.
+        if str_starts_with(callee, "@_R") && str_contains(callee, "4core5slice6memchr14memchr_aligned") && len(arg_exprs) >= 3 && str_len(lhs) > 0:
+            list_push(out, ind + lhs + " = 0\n")
+            list_push(out, ind + lhs + "_1 = 0\n")
+            list_push(out, ind + "if true:\n")
+            list_push(out, ind + "    mut _mc_i := 0\n")
+            list_push(out, ind + "    _mc_n := " + arg_exprs[2] + "\n")
+            list_push(out, ind + "    _mc_b := (" + arg_exprs[0] + ") & 255\n")
+            list_push(out, ind + "    _mc_p := " + arg_exprs[1] + "\n")
+            list_push(out, ind + "    while _mc_i < _mc_n:\n")
+            list_push(out, ind + "        if _ld8(_mc_p + _mc_i) == _mc_b:\n")
+            list_push(out, ind + "            " + lhs + " = 1\n")
+            list_push(out, ind + "            " + lhs + "_1 = _mc_i\n")
+            list_push(out, ind + "            break\n")
+            list_push(out, ind + "        _mc_i = _mc_i + 1\n")
+            return
+        if str_starts_with(callee, "@_R") && str_contains(callee, "4core5slice6memchr15memrchr_aligned") && len(arg_exprs) >= 3 && str_len(lhs) > 0:
+            list_push(out, ind + lhs + " = 0\n")
+            list_push(out, ind + lhs + "_1 = 0\n")
+            list_push(out, ind + "if true:\n")
+            list_push(out, ind + "    mut _mc_i := (" + arg_exprs[2] + ") - 1\n")
+            list_push(out, ind + "    _mc_b := (" + arg_exprs[0] + ") & 255\n")
+            list_push(out, ind + "    _mc_p := " + arg_exprs[1] + "\n")
+            list_push(out, ind + "    while _mc_i >= 0:\n")
+            list_push(out, ind + "        if _ld8(_mc_p + _mc_i) == _mc_b:\n")
+            list_push(out, ind + "            " + lhs + " = 1\n")
+            list_push(out, ind + "            " + lhs + "_1 = _mc_i\n")
+            list_push(out, ind + "            break\n")
+            list_push(out, ind + "        _mc_i = _mc_i - 1\n")
+            return
 
         # Route float32 libm calls to bit-exact C wrappers (avoids f64 ABI mismatch)
         if !m.freestanding && ll_is_f32_libm_fn(callee):
@@ -6152,7 +6184,7 @@ def ll_needs_callbacks(m: LLModule) -> Bool:
     for sym in ll_stream_callbacks():
         if map_has(m.extern_defined, sym):
             return true
-    for sym in ["@signal", "@__sysv_signal", "@sigaction", "@qsort_r", "@pthread_key_create", "@atexit", "@__cxa_atexit", "@__cxa_thread_atexit", "@__cxa_thread_atexit_impl"]:
+    for sym in ["@signal", "@__sysv_signal", "@sigaction", "@qsort_r", "@pthread_key_create", "@atexit", "@__cxa_atexit", "@__cxa_thread_atexit", "@__cxa_thread_atexit_impl", "@_ZSt13set_terminatePFvvE", "@_ZSt14set_unexpectedPFvvE", "@_ZSt15set_new_handlerPFvvE"]:
         if map_has(m.extern_defined, sym):
             return true
     return false
@@ -6756,6 +6788,8 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     list_push(wg_init_stmts, str_concat("    ", single_wg[wi]))
                     wi = wi + 1
         else:
+            if str_len(unit_id) > 0 && !freestanding && map_has(m.global_is_export, gn) && !map_has(m.tls_offsets, gn):
+                list_push(init_stmts, "    _c2lpp_wglob_set_strong(" + int_to_str(ll_fn_id_hash(gn)) + ", g + " + int_to_str(goff) + ")")
             ll_emit_global_init_val(m, gty, ginit, goff, init_stmts)
         gi = gi + 1
 
