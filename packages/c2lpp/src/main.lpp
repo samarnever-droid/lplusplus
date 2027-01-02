@@ -236,7 +236,7 @@ def run_selftest() -> Int:
 
     # A second GEP still belongs to the original array even if its
     # byte offset is negative and the upper bound alone is insufficient.
-    bounds := LLGuardFacts(map_new(), map_new(), map_new(), list_new(), false)
+    bounds := LLGuardFacts(map_new(), map_new(), map_new(), map_new(), map_new(), map_new(), map_new(), list_new(), false)
     map_put(bounds.starts, "%p", 16)
     map_put(bounds.sizes, "%p", 8)
     ll_inherit_object(bounds, "%q", "%p")

@@ -225,7 +225,7 @@ def ll_alignof(env: LLTypeEnv, ty_in: Str) -> Int:
         return map_get(env.align_cache, ty)
     if ty == "i1" || ty == "i8":
         return 1
-    if ty == "i16":
+    if ty == "i16" || ty == "half" || ty == "bfloat":
         return 2
     if ty == "i32" || ty == "float":
         return 4
@@ -299,7 +299,7 @@ def ll_sizeof(env: LLTypeEnv, ty_in: Str) -> Int:
         return map_get(env.size_cache, ty)
     if ty == "i1" || ty == "i8":
         return 1
-    if ty == "i16":
+    if ty == "i16" || ty == "half" || ty == "bfloat":
         return 2
     if ty == "i32" || ty == "float":
         return 4
@@ -311,6 +311,9 @@ def ll_sizeof(env: LLTypeEnv, ty_in: Str) -> Int:
         return 0
     ibits := ll_int_bit_width(ty)
     if ibits > 0:
+        # The allocation stride includes padding, unlike the access width.
+        if ibits <= 64:
+            return ll_alignof(env, ty)
         mut ibytes := (ibits + 7) / 8
         if ibytes < 1:
             ibytes = 1
@@ -420,7 +423,7 @@ def ll_array_elem_type(ty_in: Str) -> Str:
 
 def ll_is_float_type(ty_in: Str) -> Bool:
     ty := str_trim(ty_in)
-    return ty == "double" || ty == "float" || ty == "x86_fp80"
+    return ty == "double" || ty == "float" || ty == "half" || ty == "bfloat" || ty == "x86_fp80"
 
 # Split "<type> <value>" from an LLVM typed operand/initializer (e.g. "[7 x i8] c\"3.49.1\\00\"" or "%struct.Foo { ... }")
 def ll_split_type_and_val(s_in: Str) -> List[Str]:
@@ -448,7 +451,12 @@ def ll_split_type_and_val(s_in: Str) -> List[Str]:
         list_push(res, "")
         return res
     ty := str_trim(str_substr(s, 0, end_ty))
-    val := str_trim(str_substr(s, end_ty, n - end_ty))
+    mut val := str_trim(str_substr(s, end_ty, n - end_ty))
+    # All pointer address spaces share the same flat address representation.
+    if ty == "ptr" && str_starts_with(val, "addrspace("):
+        end := str_find(val, ")")
+        if end >= 0:
+            val = str_trim(str_substr(val, end + 1, str_len(val) - end - 1))
     list_push(res, ty)
     list_push(res, val)
     return res
@@ -518,6 +526,35 @@ def ll_fn_id_hash(key: Str) -> Int:
     return pos
 
 def ll_emit_i128_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool):
+    fputs("def _i128_float(low: Int, high: Int, signed_value: Int) -> Float:\n", fp)
+    fputs("    mut lo := low\n", fp)
+    fputs("    mut hi := high\n", fp)
+    fputs("    mut scale := 1.0\n", fp)
+    fputs("    if signed_value != 0 && high < 0:\n", fp)
+    fputs("        lo = _i128_sub(0, 0, low, high)\n", fp)
+    fputs("        hi = _ret1_get()\n", fp)
+    fputs("        scale = -1.0\n", fp)
+    fputs("    # Reduce to 63 bits, preserving a sticky bit below the rounding bit.\n", fp)
+    fputs("    # Only the final conversion rounds. Scaling by a power of two is exact.\n", fp)
+    fputs("    while hi != 0 || lo < 0:\n", fp)
+    fputs("        lo = (((lo as U64) >> (1 as U64)) as Int) | (hi << 63) | (lo & 1)\n", fp)
+    fputs("        hi = ((hi as U64) >> (1 as U64)) as Int\n", fp)
+    fputs("        scale = scale * 2.0\n", fp)
+    fputs("    return (lo as Float) * scale\n", fp)
+    fputs("\n", fp)
+    fputs("def _float_i128(v: Float) -> Int:\n", fp)
+    fputs("    bits := _f64_to_i64(v)\n", fp)
+    fputs("    shift := ((bits >> 52) & 2047) - 1075\n", fp)
+    fputs("    if shift < 0:\n", fp)
+    fputs("        val := v as Int\n", fp)
+    fputs("        _ret1_set(val >> 63)\n", fp)
+    fputs("        return val\n", fp)
+    fputs("    mantissa := (bits & 4503599627370495) | 4503599627370496\n", fp)
+    fputs("    lo := _i128_shl(mantissa, 0, shift)\n", fp)
+    fputs("    if bits < 0:\n", fp)
+    fputs("        return _i128_sub(0, 0, lo, _ret1_get())\n", fp)
+    fputs("    return lo\n", fp)
+    fputs("\n", fp)
     fputs("def _i128_add(al: Int, ah: Int, bl: Int, bh: Int) -> Int:\n", fp)
     fputs("    ua := al as U64\n", fp)
     fputs("    ub := bl as U64\n", fp)
@@ -1030,6 +1067,10 @@ def ll_emit_unit_runtime_imports(fp: RawPtr, total_global_bytes: Int, safety_mod
         fputs("    def _i64_to_f64(bits: Int) -> Float\n", fp)
         fputs("    def _f64_to_i64(v: Float) -> Int\n", fp)
         fputs("    def _sext32(v: Int) -> Int\n", fp)
+        fputs("    def _encode16(value: Float, frac: Int) -> Int\n", fp)
+        fputs("    def _decode16(bits: Int, frac: Int) -> Float\n", fp)
+        fputs("    def _i128_float(low: Int, high: Int, signed_value: Int) -> Float\n", fp)
+        fputs("    def _float_i128(v: Float) -> Int\n", fp)
         fputs("    def _fptoui64(v: Float) -> Int\n", fp)
         fputs("    def _uitofp64(v: Int) -> Float\n", fp)
         fputs("    def _fabs(v: Float) -> Float\n", fp)
@@ -1164,10 +1205,9 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
 
     if !freestanding:
         fputs("extern \"C\":\n", fp)
-        if uses_pthreads:
-            fputs("    def lpp_atomic_new(init_val: Int) -> Int\n", fp)
-            fputs("    def lpp_atomic_cas(handle: Int, expected: Int, desired: Int) -> Int\n", fp)
-            fputs("    def lpp_atomic_store(handle: Int, val: Int)\n", fp)
+        fputs("    def lpp_atomic_new(init_val: Int) -> Int\n", fp)
+        fputs("    def lpp_atomic_cas(handle: Int, expected: Int, desired: Int) -> Int\n", fp)
+        fputs("    def lpp_atomic_store(handle: Int, val: Int)\n", fp)
         fputs("    def malloc(size: Int) -> Int\n", fp)
         fputs("    def calloc(nmemb: Int, size: Int) -> Int\n", fp)
         fputs("    def realloc(p: Int, size: Int) -> Int\n", fp)
@@ -1331,6 +1371,8 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
         fputs("            return p\n", fp)
         fputs("    return _stk_base() + _ld64(_cb() + 8)\n\n", fp)
         fputs("def _sp_set(v: Int):\n", fp)
+        fputs("    if ((v - _stk_base()) as U64) < (16777216 as U64):\n", fp)
+        fputs("        _st64(_cb() + 8, v - _stk_base())\n", fp)
         fputs("    k := _ld64(_cb() + 56)\n", fp)
         fputs("    if k > 0:\n", fp)
         fputs("        cur := pthread_getspecific(k - 1)\n", fp)
@@ -1451,6 +1493,43 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
     fputs("        return d - 4294967296\n", fp)
     fputs("    return d\n\n", fp)
 
+    fputs("# IEEE binary16 (10 fraction bits) and bfloat16 (7 fraction bits).\n", fp)
+    fputs("def _decode16(bits: Int, frac: Int) -> Float:\n", fp)
+    fputs("    sign := (bits & 32768) << 48\n", fp)
+    fputs("    bias := (1 << (14 - frac)) - 1\n", fp)
+    fputs("    exponent := (bits & 32767) >> frac\n", fp)
+    fputs("    mantissa := bits & ((1 << frac) - 1)\n", fp)
+    fputs("    if exponent == 0:\n", fp)
+    fputs("        scale := _i64_to_f64(sign | ((1024 - bias - frac) << 52))\n", fp)
+    fputs("        return (mantissa as Float) * scale\n", fp)
+    fputs("    mut e := exponent + 1023 - bias\n", fp)
+    fputs("    if exponent == 2 * bias + 1:\n", fp)
+    fputs("        e = 2047\n", fp)
+    fputs("    return _i64_to_f64(sign | (e << 52) | (mantissa << (52 - frac)))\n", fp)
+    fputs("\n", fp)
+    fputs("def _encode16(value: Float, frac: Int) -> Int:\n", fp)
+    fputs("    bits := _f64_to_i64(value)\n", fp)
+    fputs("    sign := (bits >> 48) & 32768\n", fp)
+    fputs("    bias := (1 << (14 - frac)) - 1\n", fp)
+    fputs("    inf := (2 * bias + 1) << frac\n", fp)
+    fputs("    exponent := (bits >> 52) & 2047\n", fp)
+    fputs("    mut mantissa := bits & 4503599627370495\n", fp)
+    fputs("    if exponent == 2047 && mantissa != 0:\n", fp)
+    fputs("        return sign | inf | (mantissa >> (52 - frac)) | (1 << (frac - 1))\n", fp)
+    fputs("    mut e := exponent - 1023 + bias\n", fp)
+    fputs("    if e > 2 * bias:\n", fp)
+    fputs("        return sign | inf\n", fp)
+    fputs("    if e < -frac:\n", fp)
+    fputs("        return sign\n", fp)
+    fputs("    mut shift := 52 - frac\n", fp)
+    fputs("    if e <= 0:\n", fp)
+    fputs("        mantissa = mantissa | 4503599627370496\n", fp)
+    fputs("        shift = shift + 1 - e\n", fp)
+    fputs("        e = 0\n", fp)
+    fputs("    # Round once, ties to even, allowing carry into the exponent.\n", fp)
+    fputs("    rounded := (mantissa + (1 << (shift - 1)) - 1 + ((mantissa >> shift) & 1)) >> shift\n", fp)
+    fputs("    return sign | ((e << frac) + rounded)\n", fp)
+    fputs("\n", fp)
     fputs("def _fptoui64(v: Float) -> Int:\n", fp)
     fputs("    if v >= 9223372036854775808.0:\n", fp)
     fputs("        return (((v - 9223372036854775808.0) as Int) | (-9223372036854775807 - 1))\n", fp)
@@ -1785,7 +1864,7 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
     fputs("        return minv & mask\n", fp)
     fputs("    return s & mask\n\n", fp)
 
-    if uses_pthreads && !freestanding:
+    if !freestanding:
         fputs("def _atomic_lock():\n", fp)
         fputs("    lk := _ld64(_cb() + 32)\n", fp)
         fputs("    if lk != 0:\n", fp)
@@ -1936,9 +2015,10 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
     fputs("    _st64(cb, 1)\n", fp)
     if !freestanding && !map_has(defined_syms, "@__dso_handle"):
         fputs("    dso := __c2lpp_ga___dso_handle()\n    _st64(dso, dso)\n", fp)
+    if !freestanding:
+        fputs("    _st64(cb + 32, lpp_atomic_new(0))\n", fp)
     if uses_pthreads && !freestanding:
         fputs("    _st64(cb + 24, lpp_atomic_new(0))\n", fp)
-        fputs("    _st64(cb + 32, lpp_atomic_new(0))\n", fp)
         fputs("    kb := calloc(24, 1)\n", fp)
         fputs("    pthread_key_create(kb, 0)\n", fp)
         fputs("    k10 := _ld32(kb)\n", fp)
@@ -2008,10 +2088,7 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
             fputs("def _chk_stk_slow(addr: Int, sz: Int):\n", fp)
             fputs("    sb := _stk_base()\n", fp)
             fputs(str_concat("    if ((addr - sb) as U64) < (", str_concat(int_to_str(stk_sz), " as U64):\n")), fp)
-            if uses_pthreads:
-                fputs("        if addr + sz > _sp_get():\n", fp)
-            else:
-                fputs("        if (addr - sb) + sz > _ld64(_cb() + 8):\n", fp)
+            fputs("        if (addr - sb) + sz > _ld64(_cb() + 8):\n", fp)
             fputs("            _safe_trap_code(2)\n\n", fp)
 
             fputs("@inline\n", fp)

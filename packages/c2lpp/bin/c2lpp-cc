@@ -136,6 +136,7 @@ def parse_args(args: list[str]):
     is_shared = False
     out_file = None
     sources = []
+    language = None
     objects = []
     clang_compile_flags = []
     link_flags = []
@@ -144,7 +145,7 @@ def parse_args(args: list[str]):
 
     flags_with_arg_compile = {
         "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
-        "-D", "-U", "-x", "-target", "--target", "-mcpu", "-march", "-mtune",
+        "-D", "-U", "-target", "--target", "-mcpu", "-march", "-mtune",
     }
     flags_with_arg_dep = {"-MF", "-MT", "-MQ"}
     flags_with_arg_link = {"-L", "-l", "-rpath", "-soname", "-T", "-u", "-e", "-z", "-Xlinker"}
@@ -167,6 +168,14 @@ def parse_args(args: list[str]):
         elif a in flags_with_arg_dep and i + 1 < len(args):
             dep_flags.extend([a, args[i + 1]])
             i += 1
+        elif (a == "-x" and i + 1 < len(args)) or (a.startswith("-x") and len(a) > 2):
+            if a == "-x":
+                i += 1
+                language = args[i]
+            else:
+                language = a[2:]
+            if language == "none":
+                language = None
         elif a in flags_with_arg_compile and i + 1 < len(args):
             clang_compile_flags.extend([a, args[i + 1]])
             i += 1
@@ -190,8 +199,8 @@ def parse_args(args: list[str]):
                 clang_compile_flags.append(a)
         elif not a.startswith("-"):
             ext = Path(a).suffix
-            if ext in C_EXTS or ext in CXX_EXTS or ext in ASM_EXTS:
-                sources.append(a)
+            if language or ext in C_EXTS or ext in CXX_EXTS or ext in ASM_EXTS:
+                sources.append((a, language))
             else:
                 objects.append(a)
         else:
@@ -217,6 +226,7 @@ def compile_source_to_obj(
     src: str,
     obj: str,
     cxx_default: bool,
+    language: str | None,
     clang_flags: list[str],
     dep_flags: list[str],
     lpp_bin: str,
@@ -227,11 +237,13 @@ def compile_source_to_obj(
     tmpdir: Path,
 ):
     ext = Path(src).suffix
-    is_cxx = cxx_default or (ext in CXX_EXTS)
+    is_cxx = ("c++" in language) if language else (cxx_default or ext in CXX_EXTS)
+    if language:
+        clang_flags = clang_flags + ["-x", language]
     compiler = "clang++" if is_cxx else "clang"
 
-    if ext in ASM_EXTS:
-        run_cmd([compiler, "-c", src, "-o", obj] + clang_flags)
+    if language in ("assembler", "assembler-with-cpp") or (not language and ext in ASM_EXTS):
+        run_cmd([compiler, "-c"] + clang_flags + [src, "-o", obj])
         return
 
     # If -MD / -MMD was requested, generate the depfile cleanly via clang
@@ -466,20 +478,22 @@ def main():
         if parsed["compile_only"]:
             if not parsed["sources"]:
                 os.execvp(raw_compiler, [raw_compiler] + args)
-            for src in parsed["sources"]:
+            for src, language in parsed["sources"]:
                 obj = parsed["out_file"] or (Path(src).stem + ".o")
                 compile_source_to_obj(
-                    src, obj, cxx_mode, parsed["clang_compile_flags"],
+                    src, obj, cxx_mode, language, parsed["clang_compile_flags"],
                     parsed["dep_flags"], lpp_bin, c2lpp_bin, safety, backend, lpp_opt, tmpdir,
                 )
             return
 
         # Compile any direct source files first
         compiled_objs = []
-        for idx, src in enumerate(parsed["sources"]):
+        for idx, (src, language) in enumerate(parsed["sources"]):
+            if (language and "c++" in language) or (not language and Path(src).suffix in CXX_EXTS):
+                raw_compiler = "clang++"
             obj = str(tmpdir / f"src_{idx}_{Path(src).stem}.o")
             compile_source_to_obj(
-                src, obj, cxx_mode, parsed["clang_compile_flags"],
+                src, obj, cxx_mode, language, parsed["clang_compile_flags"],
                 parsed["dep_flags"], lpp_bin, c2lpp_bin, safety, backend, lpp_opt, tmpdir,
             )
             compiled_objs.append(obj)
