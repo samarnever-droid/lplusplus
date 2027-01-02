@@ -7060,6 +7060,8 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             if map_has(m.func_ids, dtor):
                 fputs("    unsafe:\n        callback := " + ll_get_func_lpp_name(m, dtor) + "\n", fp)
                 fputs("        atexit(ptr_read[Int](callback as Ptr[Int]))\n", fp)
+    if str_len(unit_id) > 0 && no_runtime && !freestanding:
+        fputs("    _c2lpp_reg_fns_" + unit_id + "()\n", fp)
     # Hosted units report their next priority after running the current batch.
     # The shared runtime merges these sorted lists after all data is initialized.
     shared_ctors := str_len(unit_id) > 0 && no_runtime && !freestanding
@@ -7138,6 +7140,25 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     else:
                         fputs(str_concat("    return ", str_concat(acall, "\n\n")), fp)
             af_i = af_i + 1
+
+    if str_len(unit_id) > 0 && no_runtime && !freestanding:
+        fputs("def _c2lpp_reg_fns_" + unit_id + "():\n", fp)
+        mut reg_cnt := 0
+        for rfid in 1..len(m.func_id_to_name):
+            rfsym := m.func_id_to_name[rfid]
+            if map_has(m.addr_taken, rfsym) && m.func_is_defined[rfid] == 1 && !map_has(m.func_varargs, rfsym):
+                rret := m.func_ret_tys[rfid]
+                if !str_starts_with(rret, "{") && rret != "i128":
+                    rfsig := m.func_sigs[rfid]
+                    rus := str_find(rfsig, "_")
+                    rpchars := str_substr(rfsig, rus + 1, str_len(rfsig) - rus - 1)
+                    if str_len(rpchars) <= 6:
+                        fputs("    unsafe:\n        _fn_cap := " + m.func_lpp_names[rfid] + "\n", fp)
+                        fputs("        _c2lpp_fn_reg(" + int_to_str(m.func_dispatch_ids[rfid]) + ", ptr_read[Int](_fn_cap as Ptr[Int]))\n", fp)
+                        reg_cnt = reg_cnt + 1
+        if reg_cnt == 0:
+            fputs("    return\n", fp)
+        fputs("\n", fp)
 
     if !freestanding && ll_needs_callbacks(m):
         for sig in ["v_", "v_i", "v_iii", "i_iii", "i_i", "thread_dtor"]:
@@ -7341,6 +7362,29 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
             else:
                 fputs("        _sp_free(_xa)\n", fp)
                 fputs("        return\n", fp)
+            if va_pos < 0 && n_pa <= 6:
+                mut n_ret_kind := 0
+                if ret_ch == "i":
+                    n_ret_kind = 1
+                elif ret_ch == "f":
+                    n_ret_kind = 2
+                mut n_fmask := 0
+                for fmi in 0..n_pa:
+                    if str_substr(pchars, fmi, 1) == "f":
+                        n_fmask = n_fmask | (1 << fmi)
+                fputs("    _nok := _c2lpp_native_call(_fp, " + int_to_str(n_ret_kind) + ", " + int_to_str(n_pa) + ", " + int_to_str(n_fmask) + ", _xa, _xr)\n", fp)
+                fputs("    if _nok != 0:\n", fp)
+                if ret_ch == "i":
+                    fputs("        _nr0 := _ld64(_xr)\n", fp)
+                    fputs("        _sp_free(_xa)\n", fp)
+                    fputs("        return _nr0\n", fp)
+                elif ret_ch == "f":
+                    fputs("        _nr0 := _ldf64(_xr)\n", fp)
+                    fputs("        _sp_free(_xa)\n", fp)
+                    fputs("        return _nr0\n", fp)
+                else:
+                    fputs("        _sp_free(_xa)\n", fp)
+                    fputs("        return\n", fp)
             fputs("    _sp_free(_xa)\n", fp)
         # Admit only known, signature-matched host entry points. Never turn an
         # unrecognized integer into an arbitrary executable address.

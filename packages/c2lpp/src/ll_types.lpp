@@ -1166,6 +1166,8 @@ def ll_emit_unit_runtime_imports(fp: RawPtr, total_global_bytes: Int, safety_mod
         fputs("    def _c2lpp_wglob_get(gid: Int, fallback_addr: Int) -> Int\n", fp)
         fputs("    def _c2lpp_wglob_reg_init(gid: Int, fallback_addr: Int) -> Int\n", fp)
         fputs("    def _c2lpp_wglob_set_strong(gid: Int, addr: Int)\n", fp)
+        fputs("    def _c2lpp_fn_reg(fid: Int, addr: Int)\n", fp)
+        fputs("    def _c2lpp_native_call(fp: Int, ret_kind: Int, nargs: Int, fmask: Int, args_ptr: Int, ret_ptr: Int) -> Int\n", fp)
         fputs("    def _i128_add(al: Int, ah: Int, bl: Int, bh: Int) -> Int\n", fp)
         fputs("    def _i128_sub(al: Int, ah: Int, bl: Int, bh: Int) -> Int\n", fp)
         fputs("    def _i128_mul(al: Int, ah: Int, bl: Int, bh: Int) -> Int\n", fp)
