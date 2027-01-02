@@ -918,11 +918,20 @@ def ll_emit_cpp_abi_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool, d
         fputs("def __c2lpp_ga___dso_handle() -> Int:\n    unsafe:\n        return static_zero_buf(9020, 8)\n\n", fp)
     # Resolve the actual data symbols so C and C++ share buffering and state.
     if !freestanding:
-        fputs("extern \"C\":\n    def dlsym(handle: Int, name: Str) -> Int\n\n", fp)
+        mut need_stream_dlsym := false
         for stream in ll_host_streams():
             if !map_has(defined_syms, "@" + stream):
-                fputs("def __c2lpp_ga_" + stream + "() -> Int:\n", fp)
-                fputs("    return dlsym(0, \"" + stream + "\")\n\n", fp)
+                need_stream_dlsym = true
+        if need_stream_dlsym:
+            fputs("extern \"C\":\n    def dlsym(handle: Int, name: Int) -> Int\n\n", fp)
+            for stream in ll_host_streams():
+                if !map_has(defined_syms, "@" + stream):
+                    fputs("def __c2lpp_ga_" + stream + "() -> Int:\n", fp)
+                    fputs("    b := buf_alloc(" + int_to_str(str_len(stream) + 1) + ")\n", fp)
+                    fputs("    buf_write_str(b, 0, \"" + stream + "\")\n", fp)
+                    fputs("    r := dlsym(0, b)\n", fp)
+                    fputs("    buf_free(b)\n", fp)
+                    fputs("    return r\n\n", fp)
     if !map_has(defined_syms, "@_ZTVN10__cxxabiv117__class_type_infoE"):
         fputs("def __c2lpp_ga__ZTVN10__cxxabiv117__class_type_infoE() -> Int:\n", fp)
         fputs("    unsafe:\n", fp)
@@ -2537,12 +2546,18 @@ def ll_emit_xcall_unit_tree(fp: RawPtr, unit_names: List[Str], lo: Int, hi: Int,
     ll_emit_xcall_unit_tree(fp, unit_names, mid, hi, str_concat(ind, "    "))
 
 def ll_emit_shared_runtime_file(out_path: Str, safety_mode: Bool, uses_pthreads: Bool, freestanding: Bool, unit_names: List[Str]) -> Int:
+    return ll_emit_shared_runtime_file_ex(out_path, safety_mode, uses_pthreads, freestanding, unit_names, false)
+
+def ll_emit_shared_runtime_file_ex(out_path: Str, safety_mode: Bool, uses_pthreads: Bool, freestanding: Bool, unit_names: List[Str], host_streams: Bool) -> Int:
     tmp_path := str_concat(out_path, ".tmp")
     fp := fopen(tmp_path, "w")
     unsafe:
         if ptr_is_null(fp as Ptr[U8]):
             return 1
-    empty_defs := map_new()
+    mut empty_defs := map_new()
+    if host_streams:
+        for stream in ll_host_streams():
+            map_put(empty_defs, "@" + stream, 1)
     ll_emit_runtime_prelude_ex(fp, 64, safety_mode, uses_pthreads, freestanding, empty_defs)
     if !freestanding:
         ll_emit_native_f32_libm_wrappers(fp)

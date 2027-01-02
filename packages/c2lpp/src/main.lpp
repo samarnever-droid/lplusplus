@@ -450,7 +450,7 @@ def run_selftest() -> Int:
     if !str_contains(rt_txt, "pthread_setspecific(k10, _stk_base())") || !str_contains(rt_txt, "_c2lpp_ctors_tuB(priority)") || !str_contains(cpp_txt, "if priority == 101:"):
         print_str("FAIL: per-thread shadow stack or cross-unit constructor priorities")
         return 1
-    if !str_contains(rt_txt, "dlsym(0, \"stdout\")") || !str_contains(rt_txt, "dlsym(0, \"_ZSt4cout\")") || !str_contains(rt_txt, "_st64(dso, dso)"):
+    if !str_contains(rt_txt, "buf_write_str(b, 0, \"stdout\")") || !str_contains(rt_txt, "buf_write_str(b, 0, \"_ZSt4cout\")") || !str_contains(rt_txt, "dlsym(0, b)") || !str_contains(rt_txt, "_st64(dso, dso)"):
         print_str("FAIL: hosted stdio, iostream or DSO identity")
         return 1
     probe := ll_module_new(false, false)
@@ -811,6 +811,7 @@ def main():
         mut safety := false
         mut freestanding := false
         mut units_csv := ""
+        mut host_streams := false
         mut ri := 3
         while ri < argc:
             ra := args_get(ri)
@@ -825,6 +826,10 @@ def main():
                 freestanding = true
                 ri = ri + 1
                 continue
+            if ra == "--host-streams":
+                host_streams = true
+                ri = ri + 1
+                continue
             sf := parse_safety_flag(ra, nxt)
             if sf > 0:
                 safety = true
@@ -836,7 +841,7 @@ def main():
                 continue
             ri = ri + 1
         unit_list := split_csv_units(units_csv)
-        rc := ll_emit_shared_runtime_file(rt_out, safety, !freestanding, freestanding, unit_list)
+        rc := ll_emit_shared_runtime_file_ex(rt_out, safety, !freestanding, freestanding, unit_list, host_streams)
         if rc != 0:
             exit(rc)
         return

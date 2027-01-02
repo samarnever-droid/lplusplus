@@ -350,6 +350,13 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
         "__c2lpp_ga_in6addr_loopback",
         "__c2lpp_ga__ZSt7nothrow",
         "__c2lpp_ga__r_debug",
+        "__c2lpp_ga_stdin",
+        "__c2lpp_ga_stdout",
+        "__c2lpp_ga_stderr",
+        "__c2lpp_ga__ZSt3cin",
+        "__c2lpp_ga__ZSt4cout",
+        "__c2lpp_ga__ZSt4cerr",
+        "__c2lpp_ga__ZSt4clog",
         "_c2lpp_cpuid",
         "_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE",
     }
@@ -359,6 +366,12 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
     weak_defined = set()
     paths = [path for path in obj_and_archives if os.path.isfile(path)]
     # Amortize nm startup without passing the entire link line to one subprocess.
+    def is_host_cxx_global(sym: str) -> bool:
+        if not sym.startswith("__c2lpp_ga_"):
+            return False
+        raw = sym[len("__c2lpp_ga_"):]
+        return raw.startswith(("_ZSt", "_ZTVSt", "_ZTVNSt", "_ZTISt", "_ZTINSt", "_ZNSt"))
+
     for first in range(0, len(paths), 64):
         res = subprocess.run(
             ["nm", "-g", *paths[first:first + 64]], capture_output=True, text=True
@@ -377,14 +390,14 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
                 continue
             kind, sym = parts[-2:]
             if kind == "U":
-                if sym in native:
+                if sym in native or is_host_cxx_global(sym):
                     needed.add(sym)
                 elif sym.startswith("_ZTH") or sym.startswith("ZSTD_trace_"):
                     weak_needed.add(sym)
                 continue
             if len(parts) < 3:
                 continue
-            if sym in native:
+            if sym in native or is_host_cxx_global(sym):
                 defined.add(sym)
             elif sym.startswith("_ZTH") or sym.startswith("ZSTD_trace_"):
                 weak_defined.add(sym)
@@ -451,7 +464,7 @@ def main():
             # Return the address of libc/libstdc++ real data, preserving pointer identity,
             # provide weak no-op fallbacks for extern_weak C++/zstd hooks,
             # and bridge libstdc++ std::thread::_M_start_thread through c2lpp CFI xcall.
-            bridge = "#include <netinet/in.h>\n#include <link.h>\n"
+            bridge = "#include <stdio.h>\n#include <netinet/in.h>\n#include <link.h>\n"
             if "_c2lpp_cpuid" in native_globals:
                 bridge += (
                     "#if defined(__x86_64__) || defined(__i386__)\n"
@@ -495,8 +508,8 @@ def main():
                 if accessor in ("_c2lpp_cpuid", std_thread_sym):
                     continue
                 symbol = accessor[len("__c2lpp_ga_"):]
-                if symbol == "_ZSt7nothrow":
-                    bridge += f"extern const char {symbol}[];\n"
+                if symbol.startswith("_Z"):
+                    bridge += f"extern char {symbol}[];\n"
                     bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
                 else:
                     bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
@@ -517,6 +530,7 @@ def main():
                 c2lpp_bin,
                 "--emit-runtime", str(rt_lpp),
                 "--units", ",".join(units),
+                "--host-streams",
                 safety_flag,
             ])
             rt_cmd = [lpp_bin, str(rt_lpp), "--emit-object", "-o", str(rt_obj)]

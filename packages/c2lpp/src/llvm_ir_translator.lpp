@@ -148,11 +148,23 @@ def ll_parse_const_vec_lanes(val_in: Str, cnt: Int) -> List[Str]:
 # and let the integer bitcast path extract its lanes, even after later stores.
 def ll_lower_vector_memory(lines: List[Str]) -> List[Str]:
     mut out := list_new()
+    mut sv_seq := 0
     for line in lines:
         tr := str_trim(line)
-        load := str_find(tr, " = load volatile <")
+        load_v := str_find(tr, " = load volatile <")
+        load_n := str_find(tr, " = load <")
+        mut load := -1
+        mut load_kw := ""
+        if load_v > 0:
+            load = load_v
+            load_kw = "load volatile "
+        elif load_n > 0:
+            load = load_n
+            load_kw = "load "
+        is_store_v := str_starts_with(tr, "store volatile <")
+        is_store_n := str_starts_with(tr, "store <")
         is_data := str_starts_with(tr, "@") && (str_contains(tr, " global <") || str_contains(tr, " constant <"))
-        if load > 0 || is_data:
+        if load > 0 || is_store_v || is_store_n || is_data:
             lp := str_find(tr, "<")
             rp := str_find(tr, ">")
             if rp > lp:
@@ -170,11 +182,27 @@ def ll_lower_vector_memory(lines: List[Str]) -> List[Str]:
                         list_push(out, prefix + tail)
                         continue
                     if width == 32 || width == 64 || width == 128:
-                        lhs := str_substr(tr, 0, load)
                         bits := "i" + int_to_str(width)
-                        list_push(out, "  " + lhs + ".bits = load volatile " + bits + str_substr(tr, rp + 1, str_len(tr) - rp - 1))
-                        list_push(out, "  " + lhs + " = bitcast " + bits + " " + lhs + ".bits to " + ty)
-                        continue
+                        if load > 0:
+                            lhs := str_substr(tr, 0, load)
+                            list_push(out, "  " + lhs + ".bits = " + load_kw + bits + str_substr(tr, rp + 1, str_len(tr) - rp - 1))
+                            list_push(out, "  " + lhs + " = bitcast " + bits + " " + lhs + ".bits to " + ty)
+                            continue
+                        if is_store_v || is_store_n:
+                            after := str_trim(str_substr(tr, rp + 1, str_len(tr) - rp - 1))
+                            cm := str_find(after, ",")
+                            if cm > 0:
+                                val_s := str_trim(str_substr(after, 0, cm))
+                                rest_s := str_substr(after, cm, str_len(after) - cm)
+                                sv := "%_c2lpp_sv_" + int_to_str(sv_seq)
+                                sv_seq = sv_seq + 1
+                                skw := "store volatile "
+                                mut sk := "store "
+                                if is_store_v:
+                                    sk = skw
+                                list_push(out, "  " + sv + " = bitcast " + ty + " " + val_s + " to " + bits)
+                                list_push(out, "  " + sk + bits + " " + sv + rest_s)
+                                continue
         list_push(out, line)
     return out
 
@@ -5655,7 +5683,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                     m.uses_bsearch = true
                     ll_register_ind_sig(m, "i_ii")
                 is_prelude_alloc := safety_mode && (sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free")
-                is_prelude_fn := is_thread_start || sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free" || sym == "@memcpy" || sym == "@memmove" || sym == "@memset" || sym == "@memcmp" || sym == "@exp" || sym == "@exp2" || sym == "@log" || sym == "@log10" || sym == "@rint" || sym == "@round" || sym == "@trunc" || sym == "@lrint" || sym == "@llrint" || sym == "@fabs" || sym == "@fdopen" || sym == "@vprintf" || sym == "@vfprintf" || sym == "@vsnprintf" || sym == "@vsprintf" || sym == "@__isoc99_vsscanf" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@__isoc99_sscanf" || sym == "@pthread_create" || sym == "@pthread_once" || sym == "@qsort" || sym == "@bsearch" || sym == "@sigaction" || sym == "@__sysv_signal" || sym == "@exit" || sym == "@floor" || sym == "@ceil" || sym == "@pow" || sym == "@sqrt" || sym == "@abs" || sym == "@min" || sym == "@max" || sym == "@cos" || sym == "@sin" || sym == "@tan" || sym == "@fmod" || ll_is_cpp_abi_fn(sym) || ll_is_f32_libm_fn(sym)
+                is_prelude_fn := is_thread_start || (!no_runtime && !freestanding && sym == "@dlsym") || sym == "@malloc" || sym == "@calloc" || sym == "@realloc" || sym == "@free" || sym == "@memcpy" || sym == "@memmove" || sym == "@memset" || sym == "@memcmp" || sym == "@exp" || sym == "@exp2" || sym == "@log" || sym == "@log10" || sym == "@rint" || sym == "@round" || sym == "@trunc" || sym == "@lrint" || sym == "@llrint" || sym == "@fabs" || sym == "@fdopen" || sym == "@vprintf" || sym == "@vfprintf" || sym == "@vsnprintf" || sym == "@vsprintf" || sym == "@__isoc99_vsscanf" || sym == "@printf" || sym == "@fprintf" || sym == "@snprintf" || sym == "@sprintf" || sym == "@__isoc99_sscanf" || sym == "@pthread_create" || sym == "@pthread_once" || sym == "@qsort" || sym == "@bsearch" || sym == "@sigaction" || sym == "@__sysv_signal" || sym == "@exit" || sym == "@floor" || sym == "@ceil" || sym == "@pow" || sym == "@sqrt" || sym == "@abs" || sym == "@min" || sym == "@max" || sym == "@cos" || sym == "@sin" || sym == "@tan" || sym == "@fmod" || ll_is_cpp_abi_fn(sym) || ll_is_f32_libm_fn(sym)
                 if !str_starts_with(sym, "@llvm."):
                     if !map_has(m.extern_defined, sym):
                         map_put(m.extern_defined, sym, 1)
