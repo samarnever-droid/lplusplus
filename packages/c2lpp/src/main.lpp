@@ -495,6 +495,26 @@ def run_selftest() -> Int:
         print_str("FAIL: per-unit TLS or std::thread state dispatch")
         return 1
 
+    # Scalar and aggregate ABI regressions. Exercise the same normalization
+    # entry point as --from-ll, including compact definitions.
+    compat := ll_normalize_llvm_compat_lines(["  %c = icmp samesign ult i8 %x, 1"])
+    if str_contains(compat[0], "samesign") || ll_sanitize_name("fn") == "fn":
+        print_str("FAIL: modern icmp flags or reserved function name")
+        return 1
+    mut wide_ir := "define i64 @fn(i64 %x) { ret i64 %x }\n"
+    wide_ir = wide_ir + "declare i128 @llvm.ctpop.i128(i128)\ndefine i64 @wide(ptr %p, i1 %c, {i64,i64} %a, i256 %b) {\n"
+    wide_ir = wide_ir + "  %v = load {i64,i64}, ptr %p\n  %s = select i1 %c, {i64,i64} %a, {i64,i64} %v\n  %x = extractvalue {i64,i64} %s, 1\n"
+    wide_ir = wide_ir + "  %r = atomicrmw nand ptr %p, i8 1 seq_cst\n  %q = cmpxchg ptr %p, i16 1, i16 2 seq_cst seq_cst\n  %f = atomicrmw fsub ptr %p, float 1.0 seq_cst\n"
+    wide_ir = wide_ir + "  %l = load atomic i128, ptr %p seq_cst, align 16\n  %k = call i128 @llvm.ctpop.i128(i128 %l)\n  switch i128 %k, label %miss [i128 18446744073709551616, label %hit]\nhit:\n  ret i64 %x\nmiss:\n  ret i64 0\n}\n"
+    write_file(s2_ll, wide_ir)
+    wide_rc := translate_ir_module_unit(s2_ll, s2_out, true, false, "wide", true)
+    wide_txt := read_file(s2_out)
+    cleanup_paths([s2_ll, s2_out])
+    for expected in ["def _c_fn(", "_va_1: Int", "_vb_3: Int", "_vv_1 = _ld64", "_atomic_rmw8(6,", "_atomic_cmpxchg16(", " = _ldf32(", "_atomic_lock()\n", " + ctpop64(_vl_1)", "_hi == 1", "@export_name(\"_c2lpp_ctors_wide\")"]:
+        if wide_rc != 0 || !str_contains(wide_txt, expected):
+            print_str("FAIL: missing wide IR lowering " + expected)
+            return 1
+
     # Set C2LPP_CC to the wrapper path to include the native object/link check.
     wrapper := env_get("C2LPP_CC")
     if str_len(wrapper) > 0:

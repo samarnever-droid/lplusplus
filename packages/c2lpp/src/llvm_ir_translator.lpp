@@ -287,7 +287,7 @@ def ll_ir_has_modern_syntax(lines: List[Str]) -> Bool:
     n := len(lines)
     while i < n:
         ln := lines[i]
-        if str_contains(ln, "captures(") || str_contains(ln, "splat (") || str_contains(ln, "range(") || str_contains(ln, "initializes(") || str_contains(ln, "nocreateundeforpoison") || str_contains(ln, "getelementptr inbounds nuw ") || str_contains(ln, "getelementptr nuw ") || str_contains(ln, "getelementptr nusw ") || str_contains(ln, "trunc nuw ") || str_contains(ln, "trunc nsw ") || str_contains(ln, "@llvm.lifetime.start.p0(ptr") || str_contains(ln, "@llvm.lifetime.end.p0(ptr"):
+        if str_contains(ln, "icmp samesign ") || str_contains(ln, "!\"branch_weights\", !\"expected\"") || str_contains(ln, "captures(") || str_contains(ln, "splat (") || str_contains(ln, "range(") || str_contains(ln, "initializes(") || str_contains(ln, "nocreateundeforpoison") || str_contains(ln, "getelementptr inbounds nuw ") || str_contains(ln, "getelementptr nuw ") || str_contains(ln, "getelementptr nusw ") || str_contains(ln, "trunc nuw ") || str_contains(ln, "trunc nsw ") || str_contains(ln, "@llvm.lifetime.start.p0(ptr") || str_contains(ln, "@llvm.lifetime.end.p0(ptr"):
             return true
         i = i + 1
     return false
@@ -298,6 +298,10 @@ def ll_normalize_llvm_compat_lines(lines: List[Str]) -> List[Str]:
     n := len(lines)
     while i < n:
         mut ln := lines[i]
+        if str_starts_with(ln, "!") && str_contains(ln, "!\"branch_weights\", !\"expected\""):
+            ln = str_replace(ln, ", !\"expected\"", "")
+        if str_contains(ln, " = icmp samesign "):
+            ln = str_replace(ln, " = icmp samesign ", " = icmp ")
         if str_contains(ln, "captures("):
             ln = ll_strip_attr_parens(ln, "captures(")
         if str_contains(ln, "range("):
@@ -1128,7 +1132,9 @@ def ll_type_sig_ch(ty_in: Str) -> Str:
     ty := str_trim(ty_in)
     if ty == "void":
         return "v"
-    if ty == "i128":
+    if ty == "i256":
+        return "iiii"
+    if ty == "i128" || str_starts_with(ty, "{"):
         return "ii"
     if ty == "double" || ty == "float" || ty == "x86_fp80":
         return "f"
@@ -1136,7 +1142,7 @@ def ll_type_sig_ch(ty_in: Str) -> Str:
 
 def ll_ret_sig_ch(ty_in: Str) -> Str:
     ty := str_trim(ty_in)
-    if ty == "i128":
+    if ty == "i128" || str_starts_with(ty, "{"):
         return "i"
     return ll_type_sig_ch(ty)
 
@@ -1218,6 +1224,7 @@ struct LLModule:
     alias_targets: List[Str]
     extern_max_args: Map[Str, Int]
     safety_mode: Bool
+    uses_atomics: Bool
     uses_pthreads: Bool
     uses_pthread_once: Bool
     uses_qsort: Bool
@@ -1269,7 +1276,7 @@ def ll_module_new(safety_mode: Bool, freestanding: Bool) -> LLModule:
     list_push(is_priv, 0)
     mut is_def := list_new()
     list_push(is_def, 0)
-    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new(), disp_ids, is_priv, is_def, map_new(), map_new(), map_new(), list_new(), env_get("C2LPP_READABLE") == "1", env_get("C2LPP_EMIT_MAP"), map_new(), list_new(), list_new(), map_new(), 0)
+    return LLModule(ll_type_env_new(), map_new(), map_new(), list_new(), list_new(), list_new(), 16, map_new(), lpp_names, sigs, map_new(), ret_tys, id_to_name, map_new(), list_new(), list_new(), map_new(), map_new(), map_new(), list_new(), map_new(), list_new(), list_new(), list_new(), list_new(), map_new(), safety_mode, false, false, false, false, false, freestanding, 0, 0, 0, 0, 0, map_new(), map_new(), "", false, map_new(), list_new(), map_new(), list_new(), list_new(), map_new(), list_new(), disp_ids, is_priv, is_def, map_new(), map_new(), map_new(), list_new(), env_get("C2LPP_READABLE") == "1", env_get("C2LPP_EMIT_MAP"), map_new(), list_new(), list_new(), map_new(), 0)
 
 def ll_parse_di_local_var(m: LLModule, line: Str):
     if !str_starts_with(line, "!") || !str_contains(line, "!DILocalVariable("):
@@ -1391,6 +1398,28 @@ def ll_parse_i128_pair(s_in: Str) -> List[Str]:
         lo = lo_neg
     list_push(out, ll_i64_str(lo as Int))
     list_push(out, ll_i64_str(hi as Int))
+    return out
+
+# Parse decimal LLVM constants modulo 2^256 in base 2^32.
+def ll_i256_limbs(m: LLModule, val: Str) -> List[Str]:
+    mut out := list_new()
+    if str_starts_with(val, "%"):
+        for i in 0..4:
+            list_push(out, ll_field_name(ll_ssa_lookup(m, val), i))
+        return out
+    mut words := [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..str_len(val):
+        ch := str_substr(val, i, 1)
+        if ll_is_digit(ch):
+            mut carry := str_to_int(ch)
+            if str_starts_with(val, "-"):
+                carry = 0 - carry
+            for j in 0..8:
+                v := words[j] * 10 + carry
+                words[j] = v & 4294967295
+                carry = v >> 32
+    for j in 0..4:
+        list_push(out, ll_i64_str(words[j * 2] | (words[j * 2 + 1] << 32)))
     return out
 
 def ll_field_name(base: Str, index: Int) -> Str:
@@ -2052,7 +2081,9 @@ def ll_line_uses_global(m: LLModule, s: Str) -> Bool:
             i = i + 1
     return false
 
-def ll_access_size(ty: Str) -> Int:
+def ll_access_size(m: LLModule, ty: Str) -> Int:
+    if str_starts_with(ty, "{") || ty == "i256":
+        return ll_sizeof(m.tenv, ty)
     if ty == "i1" || ty == "i8":
         return 1
     if ty == "i16":
@@ -2395,7 +2426,7 @@ def ll_compute_seg_max_span(m: LLModule, body_lines: List[Str], start_idx: Int, 
                     root := ll_resolve_gep_root(m, p_raw, gep_base_sym, gep_base_off, ro)
                     off := ro[0]
                     if str_starts_with(root, "%") && off >= 0 && off <= 4096:
-                        req := off + ll_access_size(vv[0])
+                        req := off + ll_access_size(m, vv[0])
                         mut prev := 0
                         if map_has(spans, root):
                             prev = map_get(spans, root)
@@ -2429,7 +2460,7 @@ def ll_compute_seg_max_span(m: LLModule, body_lines: List[Str], start_idx: Int, 
                         root := ll_resolve_gep_root(m, p_raw, gep_base_sym, gep_base_off, ro)
                         off := ro[0]
                         if str_starts_with(root, "%") && off >= 0 && off <= 4096:
-                            req := off + ll_access_size(lty)
+                            req := off + ll_access_size(m, lty)
                             mut prev := 0
                             if map_has(spans, root):
                                 prev = map_get(spans, root)
@@ -2775,7 +2806,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
         if str_starts_with(s, "ret "):
             ret_rest := str_trim(str_substr(s, 4, str_len(s) - 4))
             if frame_size > 0:
-                if (m.uses_pthreads || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
+                if (m.uses_pthreads || m.uses_atomics || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
                     list_push(out, str_concat(ind, "_sp_free(_sp)\n"))
                 else:
                     list_push(out, str_concat(ind, "ptr_write[Int](_sp_slot, _sp_off)\n"))
@@ -2801,7 +2832,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
 
         if s == "unreachable":
             if frame_size > 0:
-                if (m.uses_pthreads || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
+                if (m.uses_pthreads || m.uses_atomics || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
                     list_push(out, str_concat(ind, "_sp_free(_sp)\n"))
                 else:
                     list_push(out, str_concat(ind, "ptr_write[Int](_sp_slot, _sp_off)\n"))
@@ -2835,7 +2866,12 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
             sw_ty := sv[0]
             sw_val := ll_sign_ext_expr(sw_ty, ll_resolve_operand(m, sw_ty, sv[1]))
             sw_name := "_switch" + int_to_str(bbi)
-            list_push(out, sw_name + " := " + sw_val + "\n")
+            if sw_ty == "i128":
+                pair := ll_resolve_pair_operand(m, sw_ty, sv[1])
+                list_push(out, sw_name + " := " + pair[0] + "\n")
+                list_push(out, sw_name + "_hi := " + pair[1] + "\n")
+            else:
+                list_push(out, sw_name + " := " + sw_val + "\n")
             mut arm_i := 1
             while arm_i < len(sw_lines):
                 al := str_trim(sw_lines[arm_i])
@@ -2846,7 +2882,11 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                 if len(ap) >= 2:
                     cv := ll_split_type_and_val(ap[0])
                     cval := ll_sign_ext_expr(sw_ty, ll_resolve_operand(m, sw_ty, cv[1]))
-                    list_push(cases, sw_name + " == " + cval)
+                    if sw_ty == "i128":
+                        pair := ll_parse_i128_pair(cv[1])
+                        list_push(cases, sw_name + " == " + pair[0] + " && " + sw_name + "_hi == " + pair[1])
+                    else:
+                        list_push(cases, sw_name + " == " + cval)
             continue
 
         # --- Store ---
@@ -2867,11 +2907,31 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                 if psp > 0 && (str_starts_with(p_raw, "%") || str_starts_with(p_raw, "@")):
                     p_raw = str_substr(p_raw, 0, psp)
                 sptr := ll_resolve_operand(m, pv[0], p_raw)
-                st_sz := ll_access_size(sty)
+                st_sz := ll_access_size(m, sty)
                 st_safe := ll_is_statically_safe_ptr(m, facts, sptr, p_raw, st_sz, frame_size, checked_ptrs, known_stack_off, known_global_off, gep_base_sym, gep_base_off, stack_derived)
                 if !st_safe:
                     ll_emit_coalesced_chk(m, facts, num_bbs, sptr, p_raw, st_sz, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, record_entry, entry_checked, entry_checked_keys, out)
-                if sty == "i1" || sty == "i8":
+                if str_starts_with(s, "store atomic "):
+                    list_push(out, ind + "_atomic_lock()\n")
+                if str_starts_with(sty, "{") || sty == "i256":
+                    mut fields := ll_struct_fields(m.tenv, sty)
+                    mut values := list_new()
+                    if sty == "i256":
+                        fields = ["i64", "i64", "i64", "i64"]
+                        values = ll_i256_limbs(m, vv[1])
+                    for fi in 0..len(fields):
+                        mut offset := fi * 8
+                        mut value := "0"
+                        if sty == "i256":
+                            value = values[fi]
+                        else:
+                            offset = ll_field_offset(m.tenv, sty, fi)
+                            value = ll_aggregate_field(m, vv[1], fi)
+                        width := int_to_str(8 * ll_sizeof(m.tenv, fields[fi]))
+                        if fields[fi] == "float":
+                            value = "f64_to_f32_bits(_i64_to_f64(" + value + "))"
+                        list_push(out, ind + "_st" + width + "((" + sptr + ") + " + int_to_str(offset) + ", " + value + ")\n")
+                elif sty == "i1" || sty == "i8":
                     list_push(out, str_concat(ind, str_concat("ptr_write[U8]((", str_concat(sptr, str_concat(") as Ptr[U8], ((", str_concat(sval, ") & 255) as U8)\n"))))))
                 elif sty == "i16":
                     list_push(out, str_concat(ind, str_concat("ptr_write[U16]((", str_concat(sptr, str_concat(") as Ptr[U16], ((", str_concat(sval, ") & 65535) as U16)\n"))))))
@@ -2893,6 +2953,8 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     list_push(out, str_concat(ind, str_concat("ptr_write[Float]((", str_concat(sptr, str_concat(") as Ptr[Float], ", str_concat(sval, ")\n"))))))
                 else:
                     list_push(out, str_concat(ind, str_concat("ptr_write[Int]((", str_concat(sptr, str_concat(") as Ptr[Int], ", str_concat(sval, ")\n"))))))
+                if str_starts_with(s, "store atomic "):
+                    list_push(out, ind + "_atomic_unlock()\n")
             continue
 
         # --- Void Call ---
@@ -2943,7 +3005,7 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     if psp > 0 && (str_starts_with(p_raw, "%") || str_starts_with(p_raw, "@")):
                         p_raw = str_substr(p_raw, 0, psp)
                     lptr := ll_resolve_operand(m, pv[0], p_raw)
-                    ld_sz := ll_access_size(lty)
+                    ld_sz := ll_access_size(m, lty)
                     ld_safe := ll_is_statically_safe_ptr(m, facts, lptr, p_raw, ld_sz, frame_size, checked_ptrs, known_stack_off, known_global_off, gep_base_sym, gep_base_off, stack_derived)
                     if !ld_safe:
                         ll_emit_coalesced_chk(m, facts, num_bbs, lptr, p_raw, ld_sz, checked_ptrs, checked_keys, seg_max_span, gep_base_sym, gep_base_off, alloca_offs, cross_bb, cur_bb_defs, record_entry, entry_checked, entry_checked_keys, out)
@@ -2955,7 +3017,22 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                             map_put(known_u_max, ld_tok, 255)
                         elif lty == "i16":
                             map_put(known_u_max, ld_tok, 65535)
-                    if lty == "i1":
+                    if str_starts_with(rhs, "load atomic "):
+                        list_push(out, ind + "_atomic_lock()\n")
+                    if str_starts_with(lty, "{") || lty == "i256":
+                        mut fields := ll_struct_fields(m.tenv, lty)
+                        if lty == "i256":
+                            fields = ["i64", "i64", "i64", "i64"]
+                        for fi in 0..len(fields):
+                            mut offset := fi * 8
+                            if lty != "i256":
+                                offset = ll_field_offset(m.tenv, lty, fi)
+                            width := int_to_str(8 * ll_sizeof(m.tenv, fields[fi]))
+                            mut value := "_ld" + width + "((" + lptr + ") + " + int_to_str(offset) + ")"
+                            if fields[fi] == "float":
+                                value = "_f64_to_i64(f32_bits_to_f64(" + value + "))"
+                            list_push(out, ind + ll_field_name(lhs, fi) + " = " + value + "\n")
+                    elif lty == "i1":
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = (ptr_read[U8]((", str_concat(lptr, ") as Ptr[U8]) as Int) & 1\n")))))
                     elif lty == "i8":
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ptr_read[U8]((", str_concat(lptr, ") as Ptr[U8]) as Int\n")))))
@@ -2976,6 +3053,8 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ptr_read[Float]((", str_concat(lptr, ") as Ptr[Float])\n")))))
                     else:
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ptr_read[Int]((", str_concat(lptr, ") as Ptr[Int])\n")))))
+                    if str_starts_with(rhs, "load atomic "):
+                        list_push(out, ind + "_atomic_unlock()\n")
                 continue
 
             if str_starts_with(rhs, "getelementptr "):
@@ -3439,7 +3518,9 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     if nsp > 0:
                         nval_s = str_substr(nval_s, 0, nsp)
                     ne := ll_resolve_operand(m, nty, nval_s)
-                    mut cx_fn := "_atomic_cmpxchg32("
+                    if m.safety_mode:
+                        ll_emit_guard(m, facts, pe, ll_access_size(m, nty), out)
+                    mut cx_fn := "_atomic_cmpxchg" + int_to_str(ll_access_size(m, nty) * 8) + "("
                     if nty == "i64" || nty == "ptr":
                         cx_fn = "_atomic_cmpxchg64("
                     list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(cx_fn, str_concat(pe, str_concat(", ", str_concat(ce, str_concat(", ", str_concat(ne, ")\n"))))))))))
@@ -3492,7 +3573,21 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                             if vsp2 > 0:
                                 vr2 = str_substr(vr2, 0, vsp2)
                             vval = ll_resolve_operand(m, vty, vr2)
-                        mut rmw_fn := "_atomic_rmw32("
+                        if m.safety_mode:
+                            ll_emit_guard(m, facts, pe, ll_access_size(m, vty), out)
+                        width := int_to_str(ll_access_size(m, vty) * 8)
+                        if ll_is_float_type(vty):
+                            mut nv := vval
+                            if aop == "fadd":
+                                nv = lhs + " + (" + vval + ")"
+                            elif aop == "fsub":
+                                nv = lhs + " - (" + vval + ")"
+                            list_push(out, ind + "_atomic_lock()\n")
+                            list_push(out, ind + lhs + " = _ldf" + width + "(" + pe + ")\n")
+                            list_push(out, ind + "_stf" + width + "(" + pe + ", " + nv + ")\n")
+                            list_push(out, ind + "_atomic_unlock()\n")
+                            continue
+                        mut rmw_fn := "_atomic_rmw" + width + "("
                         if vty == "i64" || vty == "ptr":
                             rmw_fn = "_atomic_rmw64("
                         list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ", str_concat(rmw_fn, str_concat(int_to_str(op_code), str_concat(", ", str_concat(pe, str_concat(", ", str_concat(vval, ")\n"))))))))))
@@ -3572,6 +3667,21 @@ def ll_emit_single_bb(m: LLModule, facts: LLGuardFacts, bbi: Int, num_bbs: Int, 
                     mut shift := "((" + be + ") & 63)"
                     if (op == "shl" || op == "ashr" || op == "lshr") && int_to_str(str_to_int(be)) == be:
                         shift = int_to_str(str_to_int(be) & 63)
+                    if bty == "i256" && (op == "add" || op == "sub"):
+                        a := ll_i256_limbs(m, av[1])
+                        b := ll_i256_limbs(m, str_trim(bparts[1]))
+                        mut carry := "0"
+                        for limb in 0..4:
+                            slot := ll_field_name(lhs, limb)
+                            list_push(out, ind + slot + " = _i128_" + op + "(" + a[limb] + ", 0, " + b[limb] + ", 0)\n")
+                            if limb > 0:
+                                list_push(out, ind + slot + "_carry := _ret1_get()\n")
+                                list_push(out, ind + slot + " = _i128_add(" + slot + ", 0, " + carry + ", " + carry + " >> 63)\n")
+                                list_push(out, ind + "_ret1_set(" + slot + "_carry + _ret1_get())\n")
+                            if limb < 3:
+                                carry = slot + "_next"
+                                list_push(out, ind + carry + " := _ret1_get()\n")
+                        continue
                     if bty == "i128":
                         ap128 := ll_resolve_pair_operand(m, "i128", av[1])
                         bp128 := ll_resolve_pair_operand(m, "i128", str_trim(bparts[1]))
@@ -4027,11 +4137,11 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                         map_put(stack_derived, str_concat(pname, ""), 1)
                 vname := ll_ssa_var(pname)
                 lpp_pty := ll_lpp_type_for(pty)
-                if pty == "i128":
-                    list_push(param_decls, str_concat(vname, ": Int"))
-                    list_push(param_decls, str_concat(vname, "_1: Int"))
-                    map_put(param_set, vname, 1)
-                    map_put(param_set, str_concat(vname, "_1"), 1)
+                if pty == "i128" || pty == "i256" || str_starts_with(pty, "{"):
+                    for field in 0..str_len(ll_type_sig_ch(pty)):
+                        slot := ll_field_name(vname, field)
+                        list_push(param_decls, slot + ": Int")
+                        map_put(param_set, slot, 1)
                     map_put(var_is_pair, vname, 1)
                 else:
                     list_push(param_decls, str_concat(vname, str_concat(": ", lpp_pty)))
@@ -4152,9 +4262,20 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
                     map_put(def_bb, lhs, bbi)
                     list_push(all_vars, str_concat(lhs, ""))
                     list_push(all_var_bbs, bbi)
-                if str_starts_with(rhs, "insertvalue ") || str_starts_with(rhs, "cmpxchg ") || str_starts_with(rhs, "atomicrmw "):
+                if str_starts_with(rhs, "load {") || str_starts_with(rhs, "load volatile {"):
+                    agg_ty := ll_split_top_level(str_substr(rhs, str_find(rhs, "{"), str_len(rhs)))[0]
+                    map_put(var_is_pair, lhs, 1)
+                    map_put(cross_bb, lhs, 1)
+                    map_put(aggregate_arity, lhs, ll_aggregate_arity(agg_ty))
+                elif (str_contains(rhs, " i256 ") && (str_starts_with(rhs, "add ") || str_starts_with(rhs, "sub "))) || str_starts_with(rhs, "load i256,"):
+                    map_put(var_is_pair, lhs, 1)
+                    map_put(cross_bb, lhs, 1)
+                    map_put(aggregate_arity, lhs, 4)
+                elif str_starts_with(rhs, "insertvalue ") || str_starts_with(rhs, "cmpxchg ") || str_starts_with(rhs, "atomicrmw "):
                     if str_starts_with(rhs, "cmpxchg ") || str_starts_with(rhs, "atomicrmw "):
                         is_leaf_fn = false
+                    if str_starts_with(rhs, "atomicrmw ") && (str_contains(rhs, ", float ") || str_contains(rhs, ", double ")):
+                        map_put(var_is_float, lhs, 1)
                     if !str_starts_with(rhs, "atomicrmw "):
                         map_put(var_is_pair, lhs, 1)
                         map_put(cross_bb, lhs, 1)
@@ -4427,7 +4548,7 @@ def ll_emit_function(m: LLModule, hdr: Str, body_lines: List[Str], fp: RawPtr) -
     # Allocate shadow stack frame if needed (inline .bss offset when single-threaded/freestanding)
     frame_size = ll_align_up(frame_size, 16)
     if frame_size > 0:
-        if (m.uses_pthreads || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
+        if (m.uses_pthreads || m.uses_atomics || m.tls_size > 0 || str_len(m.unit_id) > 0) && !m.freestanding:
             fputs(str_concat("        _sp := _sp_alloc(", str_concat(int_to_str(frame_size), ")\n")), fp)
         else:
             if m.freestanding:
@@ -4696,8 +4817,12 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
         while ai < len(aparts):
             cleaned := ll_strip_attrs(aparts[ai])
             tv := ll_split_type_and_val(cleaned)
-            if tv[0] == "i128":
-                p128 := ll_resolve_pair_operand(m, "i128", tv[1])
+            if tv[0] == "i256":
+                for limb in ll_i256_limbs(m, tv[1]):
+                    list_push(arg_tys, "i64")
+                    list_push(arg_exprs, limb)
+            elif tv[0] == "i128" || str_starts_with(tv[0], "{"):
+                p128 := ll_resolve_pair_operand(m, tv[0], tv[1])
                 list_push(arg_tys, "i64")
                 list_push(arg_exprs, p128[0])
                 list_push(arg_tys, "i64")
@@ -4886,6 +5011,11 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
             else:
                 list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _bitreverse64(", str_concat(arg_exprs[0], ")\n")))))
         return
+    if callee == "@llvm.ctpop.i128":
+        if str_len(lhs) > 0:
+            list_push(out, ind + lhs + " = ctpop64(" + arg_exprs[0] + ") + ctpop64(" + arg_exprs[1] + ")\n")
+            list_push(out, ind + lhs + "_1 = 0\n")
+        return
     if str_starts_with(callee, "@llvm.ctpop."):
         if str_len(lhs) > 0:
             list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = ctpop64(", str_concat(ll_zero_ext_expr(arg_tys[0], arg_exprs[0]), ")\n")))))
@@ -4900,6 +5030,12 @@ def ll_emit_call_stmt(m: LLModule, lhs: Str, stmt: Str, ind: Str, out: List[Str]
                 list_push(out, lhs + " = ctlz64(" + arg_exprs[0] + ")\n")
             else:
                 list_push(out, str_concat(ind, str_concat(lhs, str_concat(" = _ctlz64(", str_concat(arg_exprs[0], ")\n")))))
+        return
+    if callee == "@llvm.cttz.i16" || callee == "@llvm.cttz.i8":
+        if str_len(lhs) > 0:
+            # The sentinel bit gives the defined result for zero.
+            sentinel := int_to_str(1 << ll_int_bit_width(arg_tys[0]))
+            list_push(out, ind + lhs + " = _cttz32((" + arg_exprs[0] + ") | " + sentinel + ")\n")
         return
     if str_starts_with(callee, "@llvm.cttz.i32"):
         if str_len(lhs) > 0:
@@ -5430,6 +5566,9 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     mut vi_chk := 0
     while vi_chk < len(raw_lines):
         rln := raw_lines[vi_chk]
+        # Let LLVM canonicalize compact function bodies before the line parser.
+        if str_starts_with(rln, "define ") && str_ends_with(str_trim(rln), "}"):
+            return LL_NEEDS_SCALARIZATION
         if ll_vector_type(rln) && !ll_is_abi_only_vec_line(rln):
             return LL_NEEDS_SCALARIZATION
         vi_chk = vi_chk + 1
@@ -5461,6 +5600,8 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
                 cur_def_fn = ""
                 i = i + 1
                 continue
+            if !freestanding && (str_contains(ln, " atomic ") || str_contains(ln, " atomicrmw ") || str_contains(ln, " cmpxchg ")):
+                m.uses_atomics = true
             op_line := ll_strip_trailing_meta(str_trim(ln))
             if str_len(op_line) > 0:
                 mut cg_op := op_line
@@ -5823,9 +5964,9 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
 
     # Emit runtime prelude or shared-runtime imports for separate-compilation units
     if no_runtime:
-        ll_emit_unit_runtime_imports(fp, m.global_total, safety_mode, m.uses_pthreads || m.tls_size > 0, freestanding, str_concat(unit_id, ""))
+        ll_emit_unit_runtime_imports(fp, m.global_total, safety_mode, m.uses_pthreads || m.uses_atomics || m.tls_size > 0, freestanding, str_concat(unit_id, ""))
     else:
-        ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads || m.tls_size > 0, freestanding, def_fn_defined)
+        ll_emit_runtime_prelude_ex(fp, m.global_total, safety_mode, m.uses_pthreads || m.uses_atomics || m.tls_size > 0, freestanding, def_fn_defined)
 
     # Also record float32 libm calls in declare lines so extern "C" emits wrappers
     mut fi_chk := 0
@@ -6033,7 +6174,7 @@ def ll_translate_file_unit(ll_path: Str, out_path: Str, safety_mode: Bool, frees
     # The shared runtime merges these sorted lists after all data is initialized.
     shared_ctors := str_len(unit_id) > 0 && no_runtime && !freestanding
     if shared_ctors:
-        fputs("\ndef _c2lpp_ctors_" + unit_id + "(priority: Int) -> Int:\n", fp)
+        fputs("\n@export_name(\"_c2lpp_ctors_" + unit_id + "\")\ndef _c2lpp_ctors_" + unit_id + "(priority: Int) -> Int:\n", fp)
     mut cti := 0
     while cti < len(m.ctor_fns):
         cfn := m.ctor_fns[cti]
