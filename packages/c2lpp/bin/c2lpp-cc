@@ -24,6 +24,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from c2lpp_abi import adapt_ir
+
 C_EXTS = {".c", ".i"}
 CXX_EXTS = {".cpp", ".cc", ".cxx", ".C", ".ii", ".c++"}
 ASM_EXTS = {".s", ".S"}
@@ -285,6 +288,11 @@ def compile_source_to_obj(
             run_cmd([compiler, "-x", "ir", "-c", "-O2", "-fPIC", str(ll_path), "-o", obj])
             return
 
+    source = ll_path.read_text()
+    rewritten, bridge = adapt_ir(source, uid)
+    if rewritten != source:
+        ll_path.write_text(rewritten)
+
     safety_flag = "--safety=true" if safety == "1" else "--safety=false"
     run_cmd([
         c2lpp_bin,
@@ -327,6 +335,19 @@ def compile_source_to_obj(
             if res.returncode != 0:
                 sys.exit(res.returncode)
 
+    # Cranelift numbers string constants independently in each object.
+    if "_host_symbol_" in lpp_path.read_text():
+        run_cmd([shutil.which("llvm-objcopy") or "objcopy", "--wildcard",
+                 "--localize-symbol=lpp_str_*", obj])
+
+    if bridge:
+        helper = tmpdir / f"{uid}.abi.o"
+        run_cmd(["clang", "-x", "c", "-O2", "-fPIC", "-c", "-", "-o", str(helper)],
+                input=bridge, text=True)
+        combined = tmpdir / f"{uid}.combined.o"
+        run_cmd(["ld", "-r", obj, str(helper), "-o", str(combined)])
+        shutil.move(combined, obj)
+
     # L++ emits strong exports. Restore LLVM weak_odr linkage on the object
     # so explicit instantiations coalesce and extern-template callers resolve.
     weak_odr = []
@@ -346,6 +367,8 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
     has_c_main = False
     # Only bridge known platform data, never guess at unresolved program symbols.
     native = {
+        *("__c2lpp_ga_" + name for name in ("optarg", "optind", "opterr", "optopt",
+                                              "__libc_single_threaded")),
         "__c2lpp_ga_in6addr_any",
         "__c2lpp_ga_in6addr_loopback",
         "__c2lpp_ga__ZSt7nothrow",
@@ -370,7 +393,7 @@ def scan_c2lpp_symbols(obj_and_archives: list[str]):
         if not sym.startswith("__c2lpp_ga_"):
             return False
         raw = sym[len("__c2lpp_ga_"):]
-        return raw.startswith(("_ZSt", "_ZTVSt", "_ZTVNSt", "_ZTISt", "_ZTINSt", "_ZNSt"))
+        return raw.startswith(("_ZSt", "_ZTVSt", "_ZTVNSt", "_ZTI", "_ZNSt"))
 
     for first in range(0, len(paths), 64):
         res = subprocess.run(
@@ -504,17 +527,22 @@ def main():
                     "    pthread_create(tid, (void *)0, _c2lpp_std_thread_run, st);\n"
                     "}\n"
                 )
+            bridge += "#include <unistd.h>\n#include <sys/single_threaded.h>\n"
             for accessor in native_globals:
                 if accessor in ("_c2lpp_cpuid", std_thread_sym):
                     continue
                 symbol = accessor[len("__c2lpp_ga_"):]
                 if symbol.startswith("_Z"):
-                    bridge += f"extern char {symbol}[];\n"
+                    storage = "_Thread_local " if symbol in ("_ZSt15__once_callable", "_ZSt11__once_call") else ""
+                    bridge += f"extern {storage}char {symbol}[];\n"
                     bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
                 else:
                     bridge += f"const void *{accessor}(void) {{ return &{symbol}; }}\n"
             for wsym in weak_externs:
-                bridge += f"__attribute__((weak)) void {wsym}(void) {{}}\n"
+                if wsym.startswith("_c2lpp_ctors_"):
+                    bridge += f"__attribute__((weak)) long {wsym}(long p) {{ return 4294967296L; }}\n"
+                else:
+                    bridge += f"__attribute__((weak)) void {wsym}(void) {{}}\n"
             bridge_obj = tmpdir / "native_globals.o"
             run_cmd(
                 ["clang", "-x", "c", "-fPIC", "-c", "-", "-o", str(bridge_obj)],

@@ -910,9 +910,8 @@ def ll_emit_cpp_abi_helpers(fp: RawPtr, safety_mode: Bool, freestanding: Bool, d
         fputs("def _ZdaPvm(p: Int, sz: Int):\n", fp)
         fputs("    if p != 0:\n", fp)
         fputs(str_concat("        ", str_concat(free_fn, "(p)\n\n")), fp)
-    if !map_has(defined_syms, "@__cxa_atexit"):
-        fputs("def __cxa_atexit(fn_ptr: Int, arg: Int, dso: Int) -> Int:\n", fp)
-        fputs("    return 0\n\n", fp)
+    if !freestanding && !map_has(defined_syms, "@__cxa_atexit"):
+        fputs("extern \"C\":\n    def __cxa_atexit(fn_ptr: Int, arg: Int, dso: Int) -> Int\n\n", fp)
     if !map_has(defined_syms, "@__dso_handle"):
         # A single stable, self-referencing identity for this translated image.
         fputs("def __c2lpp_ga___dso_handle() -> Int:\n    unsafe:\n        return static_zero_buf(9020, 8)\n\n", fp)
@@ -1087,8 +1086,6 @@ def ll_emit_unit_runtime_imports(fp: RawPtr, total_global_bytes: Int, safety_mod
         fputs("    def _atomic_cmpxchg64(addr: Int, cmpv: Int, newv: Int) -> Int\n", fp)
         fputs("    def _va_init(ap: Int, va_ptr: Int)\n", fp)
         fputs("    def _c2lpp_alloc_runtime()\n", fp)
-        fputs("    def _c2lpp_sigaction(sig: Int, act: Int, oldact: Int) -> Int\n", fp)
-        fputs("    def _c2lpp_signal(sig: Int, handler: Int) -> Int\n", fp)
         fputs("    def _c2lpp_cpuid(leaf: Int, subleaf: Int, out_ptr: Int)\n", fp)
         fputs("    def _c2lpp_build_argv() -> Int\n", fp)
         fputs("    def _Znwm(sz: Int) -> Int\n", fp)
@@ -1907,12 +1904,6 @@ def ll_emit_runtime_prelude_ex(fp: RawPtr, total_global_bytes: Int, safety_mode:
     fputs("    return old\n\n", fp)
 
     if !freestanding:
-        fputs("def _c2lpp_sigaction(sig: Int, act: Int, oldact: Int) -> Int:\n", fp)
-        fputs("    return 0\n\n", fp)
-
-        fputs("def _c2lpp_signal(sig: Int, handler: Int) -> Int:\n", fp)
-        fputs("    return 0\n\n", fp)
-
         fputs("def _copy_str(dst: Int, s: Str, n: Int):\n", fp)
         fputs("    mut i := 0\n", fp)
         fputs("    while i < n:\n", fp)

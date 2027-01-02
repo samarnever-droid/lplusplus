@@ -509,10 +509,24 @@ def run_selftest() -> Int:
     write_file(s2_ll, wide_ir)
     wide_rc := translate_ir_module_unit(s2_ll, s2_out, true, false, "wide", true)
     wide_txt := read_file(s2_out)
-    cleanup_paths([s2_ll, s2_out])
+    cleanup_paths([str_concat(s2_ll, ""), str_concat(s2_out, "")])
     for expected in ["def _c_fn(", "_va_1: Int", "_vb_3: Int", "_vv_1 = _ld64", "_atomic_rmw8(6,", "_atomic_cmpxchg16(", " = _ldf32(", "_atomic_lock()\n", " + ctpop64(_vl_1)", "_hi == 1", "@export_name(\"_c2lpp_ctors_wide\")"]:
         if wide_rc != 0 || !str_contains(wide_txt, expected):
             print_str("FAIL: missing wide IR lowering " + expected)
+            return 1
+
+    # Keep ABI callbacks distinct from integer dispatch IDs, including on
+    # threads whose ordinary shadow stack has already been released.
+    mut callbacks := "declare i32 @pthread_key_create(ptr, ptr)\ndeclare i32 @pthread_setspecific(i32, ptr)\ndeclare ptr @signal(i32, ptr)\n"
+    callbacks = callbacks + "declare {i8,i1} @llvm.sadd.with.overflow.i8(i8,i8)\ndefine weak void @cleanup(ptr %p) {\n  ret void\n}\n"
+    callbacks = callbacks + "define i8 @probe_callback(ptr %p) {\n  %k = call i32 @pthread_key_create(ptr %p, ptr @cleanup)\n  %r = call {i8,i1} @llvm.sadd.with.overflow.i8(i8 127,i8 1)\n  %v = extractvalue {i8,i1} %r, 0\n  ret i8 %v\n}\n"
+    write_file(s2_ll, callbacks)
+    cb_rc := ll_translate_file_unit(s2_ll, s2_out, true, false, "cb", true)
+    cb_text := read_file(s2_out)
+    cleanup_paths([str_concat(s2_ll, ""), str_concat(s2_out, "")])
+    for expected in ["# c2lpp-weak-odr cleanup", "def _dtor_cb_", "pthread_key_create(_vp, _native_cbthread_dtor(", "_vr > 127", "_vr = ((_vr) & 255)"]:
+        if cb_rc != 0 || !str_contains(cb_text, expected):
+            print_str("FAIL: missing callback or overflow lowering " + expected)
             return 1
 
     # Set C2LPP_CC to the wrapper path to include the native object/link check.
@@ -531,12 +545,23 @@ def run_selftest() -> Int:
             payload = payload + payload
         write_file(data_c, "const char blob[] = \"" + payload + "\";\n")
         write_file(use_c, "extern const char blob[]; extern const char *__c2lpp_ga_blob(void);\nint main(void){return __c2lpp_ga_blob()!=blob || blob[262143]!='h';}\n")
-        mut check := exec_argv(["env", "C2LPP_BIN=" + args_get(0), wrapper, "-c", str_concat(data_c, ""), "-o", str_concat(data_o, "")])
+        mut check := exec_argv(["env", "C2LPP_BIN=" + args_get(0), str_concat(wrapper, ""), "-c", str_concat(data_c, ""), "-o", str_concat(data_o, "")])
         if check == 0:
             check = exec_argv(["clang", "-fPIE", "-pie", str_concat(use_c, ""), str_concat(data_o, ""), "-o", str_concat(pie, "")])
         if check == 0:
             check = exec_argv([str_concat(pie, "")])
-        cleanup_paths([data_c, data_o, use_c, pie])
+        cleanup_paths([data_c, data_o, str_concat(use_c, ""), str_concat(pie, "")])
+        if check == 0 && str_len(env_get("LPP_BIN")) > 0:
+            # Exercise the real SysV pair return and callback boundaries.
+            write_file(use_c, "#include <stdlib.h>\n#include <signal.h>\nstatic volatile sig_atomic_t seen;\nstatic void handler(int n){seen=n;}\nint main(void){ldiv_t r=ldiv(17,5); signal(SIGUSR1,handler); raise(SIGUSR1); return r.quot!=3 || r.rem!=2 || seen!=SIGUSR1;}\n")
+            check = exec_argv(["env", "C2LPP_BIN=" + args_get(0), str_concat(wrapper, ""), "-O0", str_concat(use_c, ""), "-o", str_concat(pie, "")])
+            if check == 0:
+                check = exec_argv(["timeout", "10", str_concat(pie, "")])
+            cleanup_paths([use_c, pie])
+            if check != 0:
+                rmdir(test_dir)
+                print_str("FAIL: native aggregate return or signal callback")
+                return 1
         rmdir(test_dir)
         if check != 0:
             print_str("FAIL: large read-only data accessor in a PIE")
